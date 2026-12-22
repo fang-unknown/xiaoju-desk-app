@@ -27,6 +27,15 @@ async function refreshSummary() {
       rows.push(`<div class="q-row"><span>Antigravity</span><span>今日 ${q.antigravity.runs_today ?? 0} 次</span></div>`);
     }
     qEl.innerHTML = rows.length ? rows.join('') : '<div class="q-row"><span>暂未检测到本机用量</span><span>--</span></div>';
+
+    const mEl = document.getElementById('music-now');
+    const m = s.music || {};
+    if (m.title && m.state !== 'stopped') {
+      const tag = m.state === 'playing' ? '▶' : '⏸';
+      mEl.textContent = `${tag} ${m.title}${m.artist ? ' - ' + m.artist : ''}`;
+    } else {
+      mEl.textContent = '未在播放';
+    }
   } catch (e) {
     console.error(e);
   }
@@ -71,6 +80,16 @@ document.getElementById('hooks-list')?.addEventListener('click', async (ev) => {
   }
 });
 
+document.querySelectorAll('button[data-music-cmd]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const action = btn.getAttribute('data-music-cmd');
+    if (action) {
+      await invoke?.('music_control', { action });
+      setTimeout(refreshSummary, 350);
+    }
+  });
+});
+
 document.getElementById('btn-copy')?.addEventListener('click', async () => {
   const txt = document.getElementById('lan-url').textContent;
   try { await navigator.clipboard.writeText(txt); } catch (_) {}
@@ -92,4 +111,4 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
 
 refreshSummary();
 refreshHooks();
-setInterval(refreshSummary, 2500);
+setInterval(refreshSummary, 2000);

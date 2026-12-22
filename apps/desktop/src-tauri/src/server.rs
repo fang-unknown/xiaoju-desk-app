@@ -8,7 +8,7 @@ use axum::{
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use std::time::Duration;
-use xiaoju_core::{ApprovalRequest, FollowupHint, PetEvent};
+use xiaoju_core::{ApprovalRequest, FollowupHint, LiveBeat, MusicState, PetEvent};
 
 use crate::state::{now_secs, AppState};
 
@@ -109,6 +109,42 @@ async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
         "followup_hint": fh,
         "task_flash": null
     }))
+}
+
+async fn get_music_state(State(st): State<AppState>) -> Json<MusicState> {
+    Json(st.get_music_state())
+}
+
+async fn get_music_cover(State(st): State<AppState>) -> Response {
+    let bytes = st.get_music_cover();
+    if bytes.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ct = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response()
+}
+
+#[derive(Deserialize)]
+struct MusicCmdPayload {
+    action: String,
+}
+
+async fn post_music_cmd(Json(body): Json<MusicCmdPayload>) -> Json<serde_json::Value> {
+    let ok = crate::media::send_media_command(&body.action);
+    Json(serde_json::json!({ "ok": ok, "action": body.action }))
+}
+
+async fn get_live_beat(State(st): State<AppState>) -> Json<LiveBeat> {
+    Json(st.get_live_beat())
+}
+
+async fn post_live_beat(State(st): State<AppState>, Json(body): Json<LiveBeat>) -> &'static str {
+    st.set_live_beat(body);
+    "ok"
 }
 
 #[derive(Deserialize)]
@@ -294,6 +330,10 @@ pub async fn run_server(state: AppState) {
         .route("/api/app_icon/:name", get(app_icon))
         .route("/api/data", get(get_data))
         .route("/api/presence", get(get_presence))
+        .route("/api/music_state", get(get_music_state))
+        .route("/api/music_cover", get(get_music_cover))
+        .route("/api/music_cmd", post(post_music_cmd))
+        .route("/api/live_beat", get(get_live_beat).post(post_live_beat))
         .route("/api/agent_busy", post(post_agent_busy))
         .route("/api/ai_quotas", post(post_ai_quotas))
         .route("/api/agent_followup_hint", post(post_followup_hint))

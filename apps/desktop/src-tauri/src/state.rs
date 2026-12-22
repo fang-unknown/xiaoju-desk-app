@@ -3,7 +3,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use xiaoju_core::{
-    AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint, PetEvent,
+    AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint, LiveBeat,
+    MusicState, PetEvent,
 };
 
 pub fn now_secs() -> f64 {
@@ -23,6 +24,9 @@ pub struct InnerState {
     pub approval_decisions: HashMap<String, ApprovalDecision>,
     pub followup_hint: FollowupHint,
     pub latest_pet_event: Option<PetEvent>,
+    pub music_state: MusicState,
+    pub music_cover: Vec<u8>,
+    pub live_beat: LiveBeat,
 }
 
 impl Default for InnerState {
@@ -37,6 +41,9 @@ impl Default for InnerState {
             approval_decisions: HashMap::new(),
             followup_hint: FollowupHint::default(),
             latest_pet_event: None,
+            music_state: MusicState::default(),
+            music_cover: Vec::new(),
+            live_beat: LiveBeat::default(),
         }
     }
 }
@@ -75,6 +82,45 @@ impl AppState {
             guard.idle_sec = idle_sec;
             guard.sit_sec = sit_sec;
         }
+    }
+
+    pub fn set_music_state(&self, ms: MusicState) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.music_state = ms;
+        }
+    }
+
+    pub fn get_music_state(&self) -> MusicState {
+        self.inner
+            .read()
+            .map(|g| g.music_state.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_music_cover(&self, bytes: Vec<u8>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.music_cover = bytes;
+        }
+    }
+
+    pub fn get_music_cover(&self) -> Vec<u8> {
+        self.inner
+            .read()
+            .map(|g| g.music_cover.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_live_beat(&self, beat: LiveBeat) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.live_beat = beat;
+        }
+    }
+
+    pub fn get_live_beat(&self) -> LiveBeat {
+        self.inner
+            .read()
+            .map(|g| g.live_beat.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_app_busy(&self, app: &str, active: bool, ttl: f64) {

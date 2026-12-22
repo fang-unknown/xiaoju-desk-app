@@ -1,5 +1,6 @@
 mod agents;
 mod hooks;
+mod media;
 mod presence;
 mod server;
 mod state;
@@ -36,7 +37,7 @@ fn open_or_focus_settings(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("XiaoJu Desk 控制台")
-        .inner_size(840.0, 580.0)
+        .inner_size(840.0, 640.0)
         .resizable(true)
         .build();
 }
@@ -45,17 +46,24 @@ fn open_or_focus_settings(app: &AppHandle) {
 fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
     let lan_url = state.lan_url();
     let busy = state.active_busy_state();
-    let (ai_quotas, pending_approval) = state
+    let (ai_quotas, pending_approval, music) = state
         .inner
         .read()
-        .map(|g| (g.ai_quotas.clone(), g.pending_approval.clone()))
-        .unwrap_or_else(|_| (serde_json::json!({}), None));
+        .map(|g| {
+            (
+                g.ai_quotas.clone(),
+                g.pending_approval.clone(),
+                g.music_state.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (serde_json::json!({}), None, Default::default()));
     DesktopSummary {
         qr_svg: make_qr_svg(&lan_url),
         lan_url,
         active_apps: busy.apps,
         ai_quotas,
         pending_approval,
+        music,
         port: state.port,
     }
 }
@@ -73,6 +81,11 @@ fn install_tool_hook(tool: String) -> Result<String, String> {
 #[tauri::command]
 fn uninstall_tool_hook(tool: String) -> Result<String, String> {
     hooks::uninstall_hook(&tool)
+}
+
+#[tauri::command]
+fn music_control(action: String) -> bool {
+    media::send_media_command(&action)
 }
 
 #[tauri::command]
@@ -127,6 +140,7 @@ pub fn run() {
     let busy_state = app_state.clone();
     let quota_state = app_state.clone();
     let presence_state = app_state.clone();
+    let media_state = app_state.clone();
 
     tauri::Builder::default()
         .manage(app_state)
@@ -138,6 +152,7 @@ pub fn run() {
                 agents::spawn_busy_watcher(busy_state);
                 agents::spawn_quota_watcher(quota_state);
                 presence::spawn_presence_watcher(presence_state);
+                media::spawn_media_watchers(media_state);
             });
 
             let open_item =
@@ -171,6 +186,7 @@ pub fn run() {
             get_hook_statuses,
             install_tool_hook,
             uninstall_tool_hook,
+            music_control,
             open_mini_oled_window,
             test_vr_icons,
             test_approval_popup,
