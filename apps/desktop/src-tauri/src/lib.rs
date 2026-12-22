@@ -1,5 +1,6 @@
 mod agents;
 mod config;
+mod discovery;
 mod dispatch;
 mod hooks;
 mod mcp;
@@ -283,6 +284,7 @@ pub fn run() {
                 agents::spawn_quota_watcher(quota_state);
                 presence::spawn_presence_watcher(presence_state);
                 media::spawn_media_watchers(media_state);
+                discovery::spawn_mdns_advertiser(8088);
             });
 
             let open_item =

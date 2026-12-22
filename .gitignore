@@ -8,3 +8,7 @@ target/
 .env.local
 apps/desktop/src-tauri/target/
 apps/desktop/dist/
+apps/mobile-android/.gradle/
+apps/mobile-android/build/
+apps/mobile-android/app/build/
+apps/mobile-android/app/src/main/assets/oled-display/

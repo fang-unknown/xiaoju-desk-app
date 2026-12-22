@@ -27,6 +27,6 @@
 - [x] `voice/model_manager.rs` 双源按需下载 `sherpa-onnx` 唤醒词、SenseVoice Int8 与 Silero VAD 模型（不进安装包，支持国内镜像优先 + 自动回退 + 自定义局域网镜像）
 - [x] `voice/pipeline.rs` 离线意图路由（语音审批放行/拒绝、音乐切歌/暂停、后台派活与原会话续接）+ macOS 原生免费 TTS + 播后 6 秒追问窗 SSE 实时倒计时广播与控制台面板
 
-## Step 6：Phase 4 — 手机端极薄原生 App（单机可用 + 双端合体）
-- [ ] 建 3–5 MB Android Kotlin 原生壳（内嵌 `apps/oled-display` + `window.XiaoJuNative` Bridge）
-- [ ] 落地单机伴侣模式（本地语音、原生相机识物、环境音 FFT、远程 MCP）与 mDNS 自动合体（物理亮度、免证书相机、震动审批、无线拾音）
+## Step 6：Phase 4 — 手机端极薄原生 App（单机可用 + 双端合体，骨架已全部完成）
+- [x] 建 3–5 MB Android Kotlin 极薄原生壳（`apps/mobile-android`：`MainActivity.kt` 纯黑沉浸式 WebView + `WebViewAssetLoader` 离线内嵌 `apps/oled-display` + `XiaoJuNativeBridge.kt` 暴露 `window.XiaoJuNative`）
+- [x] 落地单机伴侣模式（`AmbientAudioMeter.kt` 环境音律动、物理亮度、常亮护屏、线性马达震动）与 mDNS 自动合体（`DesktopDiscovery.kt` + 桌面端 `discovery.rs` Bonjour `_xiaoju-desk._tcp` 广播 + `bridge.js` 无感切换与 CORS 放行）

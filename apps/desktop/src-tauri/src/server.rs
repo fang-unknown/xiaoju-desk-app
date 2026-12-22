@@ -1,6 +1,7 @@
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, StatusCode},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -434,6 +435,32 @@ async fn post_voice_utterance(
     Json(serde_json::to_value(vs).unwrap_or_default())
 }
 
+async fn cors_middleware(req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        return (
+            StatusCode::NO_CONTENT,
+            [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")),
+                (header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS")),
+                (header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type")),
+            ],
+        )
+            .into_response();
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type"),
+    );
+    resp
+}
+
 pub async fn run_server(state: AppState) {
     let port = state.port;
     let app = Router::new()
@@ -468,6 +495,7 @@ pub async fn run_server(state: AppState) {
         .route("/api/voice/models/delete", post(post_voice_model_delete))
         .route("/api/voice/state", get(get_voice_state_api))
         .route("/api/voice/utterance", post(post_voice_utterance))
+        .layer(middleware::from_fn(cors_middleware))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port);
