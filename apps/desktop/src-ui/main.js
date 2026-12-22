@@ -1,6 +1,54 @@
 const invoke = window.__TAURI__?.core?.invoke;
 let currentPreset = 'gemini';
 
+// 左侧导航切换
+function initNavigation() {
+  const nav = document.getElementById('sidebar-nav');
+  if (!nav) return;
+  nav.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-tab]');
+    if (!btn) return;
+    const tab = btn.getAttribute('data-tab');
+    document.querySelectorAll('.nav-item').forEach((el) => {
+      el.classList.toggle('active', el.getAttribute('data-tab') === tab);
+    });
+    document.querySelectorAll('.panel').forEach((el) => {
+      el.classList.toggle('active', el.getAttribute('data-panel') === tab);
+    });
+  });
+}
+
+// 浅色 / 深色主题切换（默认浅色）
+function initTheme() {
+  const root = document.documentElement;
+  const btn = document.getElementById('btn-theme');
+  const saved = localStorage.getItem('xiaoju_console_theme') || 'light';
+  const apply = (mode) => {
+    if (mode === 'dark') {
+      root.setAttribute('data-theme', 'dark');
+      if (btn) btn.textContent = '切换浅色外观';
+    } else {
+      root.removeAttribute('data-theme');
+      if (btn) btn.textContent = '切换深色外观';
+    }
+    localStorage.setItem('xiaoju_console_theme', mode);
+  };
+  apply(saved);
+  btn?.addEventListener('click', () => {
+    const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    apply(next);
+  });
+}
+
+function flashButtonText(btn, text) {
+  if (!btn) return;
+  const orig = btn.textContent;
+  btn.textContent = text;
+  setTimeout(() => {
+    btn.textContent = orig;
+  }, 1200);
+}
+
 async function refreshSummary() {
   if (!invoke) return;
   try {
@@ -28,7 +76,7 @@ async function refreshSummary() {
     if (q.antigravity) {
       rows.push(`<div class="q-row"><span>Antigravity</span><span>今日 ${q.antigravity.runs_today ?? 0} 次</span></div>`);
     }
-    qEl.innerHTML = rows.length ? rows.join('') : '<div class="q-row"><span>暂未检测到本机用量</span><span>--</span></div>';
+    qEl.innerHTML = rows.length ? rows.join('') : '<div class="q-row"><span class="muted">暂未检测到本机用量</span><span class="muted">--</span></div>';
 
     const mEl = document.getElementById('music-now');
     const m = s.music || {};
@@ -45,9 +93,9 @@ async function refreshSummary() {
       if (lt && lt.summary) {
         const badge = lt.ok ? '✅' : '⚠️';
         const sidTag = lt.session_id ? ` · 会话 ${lt.session_id.slice(0, 8)}` : '';
-        ltEl.innerHTML = `<div style="font-weight:600;">${badge} ${lt.summary}</div><div style="font-size:11px;color:#94a3b8;">${lt.agent}${sidTag} · ${lt.workdir}</div>`;
+        ltEl.innerHTML = `<div class="item-title">${badge} ${lt.summary}</div><div class="item-sub">${lt.agent}${sidTag} · ${lt.workdir}</div>`;
       } else {
-        ltEl.innerHTML = '<span style="color:#94a3b8;">暂无最近后台任务</span>';
+        ltEl.innerHTML = '<span class="muted">暂无最近后台任务</span>';
       }
     }
 
@@ -58,8 +106,8 @@ async function refreshSummary() {
       const statusText = vs.status === 'followup_window'
         ? `播后追问窗（剩余 ${vs.followup_remaining_sec}s）`
         : vs.status;
-      vsEl.innerHTML = `<div style="display:flex;justify-content:space-between;"><span style="font-weight:600;">状态：${statusText}</span><span style="font-size:11px;color:#38bdf8;">${readyTag}</span></div>` +
-        (vs.last_reply ? `<div style="font-size:11px;color:#94a3b8;">最近回复：${vs.last_reply}</div>` : '');
+      vsEl.innerHTML = `<div style="display:flex;justify-content:space-between;gap:8px;"><span class="item-title">状态：${statusText}</span><span class="text-accent" style="font-size:11px;">${readyTag}</span></div>` +
+        (vs.last_reply ? `<div class="item-sub">最近回复：${vs.last_reply}</div>` : '');
     }
   } catch (e) {
     console.error(e);
@@ -73,14 +121,14 @@ async function refreshHooks() {
     const el = document.getElementById('hooks-list');
     el.innerHTML = list.map((item) => {
       const actionBtn = item.tool === 'antigravity'
-        ? '<span style="color:#69f0ae;font-size:11px;">自动监听</span>'
+        ? '<span class="text-ok" style="font-size:12px;font-weight:600;">自动监听</span>'
         : (item.installed
           ? `<button class="btn" data-hook-action="uninstall" data-tool="${item.tool}">还原</button>`
           : `<button class="btn primary" data-hook-action="install" data-tool="${item.tool}">一键接入</button>`);
-      return `<div class="q-row" style="align-items:center;">
+      return `<div class="q-row">
         <div>
-          <div style="font-weight:600;">${item.label}</div>
-          <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${item.detail}</div>
+          <div class="item-title">${item.label}</div>
+          <div class="item-sub">${item.detail}</div>
         </div>
         ${actionBtn}
       </div>`;
@@ -99,17 +147,17 @@ async function refreshVoiceModels() {
     el.innerHTML = list.map((m) => {
       let btn = '';
       if (m.downloading) {
-        btn = `<span style="color:#38bdf8;font-size:11px;">下载中 ${m.progress_pct}%</span>`;
+        btn = `<span class="text-accent" style="font-size:12px;font-weight:600;">下载中 ${m.progress_pct}%</span>`;
       } else if (m.installed) {
         btn = `<button class="btn" data-voice-action="delete" data-model-id="${m.id}">清理</button>`;
       } else {
         btn = `<button class="btn primary" data-voice-action="download" data-model-id="${m.id}">下载 (${m.size_mb}MB)</button>`;
       }
-      const errHtml = m.error ? `<div style="font-size:11px;color:#f87171;margin-top:2px;">${m.error}</div>` : '';
-      return `<div class="q-row" style="align-items:center;">
+      const errHtml = m.error ? `<div class="item-sub text-err">${m.error}</div>` : '';
+      return `<div class="q-row">
         <div>
-          <div style="font-weight:600;">${m.name}</div>
-          <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${m.installed ? '已就绪' : '未安装'} · ${m.kind.toUpperCase()}</div>
+          <div class="item-title">${m.name}</div>
+          <div class="item-sub">${m.installed ? '已就绪' : '未安装'} · ${m.kind.toUpperCase()}</div>
           ${errHtml}
         </div>
         ${btn}
@@ -124,19 +172,19 @@ function renderMcpServers(list) {
   const el = document.getElementById('mcp-servers-list');
   if (!el) return;
   if (!list || list.length === 0) {
-    el.innerHTML = '<div class="q-row"><span>暂未导入外部 MCP Server</span><span>0</span></div>';
+    el.innerHTML = '<div class="q-row"><span class="muted">暂未导入外部 MCP Server</span><span class="muted">0</span></div>';
     return;
   }
   el.innerHTML = list.map((s) => {
     const detail = s.transport === 'http'
       ? (s.url || '')
       : `${s.command || ''} ${(s.args || []).join(' ')}`.trim();
-    return `<div class="q-row" style="flex-direction:column;gap:2px;">
-      <div style="display:flex;justify-content:space-between;">
-        <span style="font-weight:600;">${s.name}</span>
-        <span style="color:#38bdf8;">${s.transport}</span>
+    return `<div class="q-row col">
+      <div style="display:flex;justify-content:space-between;width:100%;">
+        <span class="item-title">${s.name}</span>
+        <span class="text-accent" style="font-weight:600;">${s.transport}</span>
       </div>
-      <div style="font-size:11px;color:#94a3b8;word-break:break-all;">${detail}</div>
+      <div class="item-sub">${detail}</div>
     </div>`;
   }).join('');
 }
@@ -304,10 +352,10 @@ document.getElementById('btn-dispatch')?.addEventListener('click', async () => {
   try {
     await invoke('dispatch_agent_task', { agent, prompt, workdir: null });
     promptEl.value = '';
-    ltEl.innerHTML = `<span style="color:#38bdf8;">已派发给 ${agent} 后台执行中…</span>`;
+    ltEl.innerHTML = `<span class="text-accent">已派发给 ${agent} 后台执行中…</span>`;
     setTimeout(refreshSummary, 500);
   } catch (err) {
-    ltEl.innerHTML = `<span style="color:#f87171;">${String(err)}</span>`;
+    ltEl.innerHTML = `<span class="text-err">${String(err)}</span>`;
   }
 });
 
@@ -320,21 +368,27 @@ document.getElementById('btn-followup')?.addEventListener('click', async () => {
   try {
     await invoke('followup_agent_task', { prompt });
     promptEl.value = '';
-    ltEl.innerHTML = '<span style="color:#38bdf8;">已续接原会话执行追问…</span>';
+    ltEl.innerHTML = '<span class="text-accent">已续接原会话执行追问…</span>';
     setTimeout(refreshSummary, 500);
   } catch (err) {
-    ltEl.innerHTML = `<span style="color:#f87171;">${String(err)}</span>`;
+    ltEl.innerHTML = `<span class="text-err">${String(err)}</span>`;
   }
 });
 
-document.getElementById('btn-copy')?.addEventListener('click', async () => {
+document.getElementById('btn-copy')?.addEventListener('click', async (ev) => {
   const txt = document.getElementById('lan-url').textContent;
-  try { await navigator.clipboard.writeText(txt); } catch (_) {}
+  try {
+    await navigator.clipboard.writeText(txt);
+    flashButtonText(ev.currentTarget, '已复制');
+  } catch (_) {}
 });
 
-document.getElementById('btn-copy-mcp')?.addEventListener('click', async () => {
+document.getElementById('btn-copy-mcp')?.addEventListener('click', async (ev) => {
   const txt = document.getElementById('mcp-url').textContent;
-  try { await navigator.clipboard.writeText(txt); } catch (_) {}
+  try {
+    await navigator.clipboard.writeText(txt);
+    flashButtonText(ev.currentTarget, '已复制');
+  } catch (_) {}
 });
 
 document.getElementById('btn-mini')?.addEventListener('click', () => invoke?.('open_mini_oled_window'));
@@ -351,6 +405,8 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
   refreshSummary();
 });
 
+initNavigation();
+initTheme();
 loadAppConfig();
 refreshSummary();
 refreshHooks();
