@@ -12,19 +12,25 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
     private let onStartAmbientFft: () -> Bool
     private let onStopAmbientFft: () -> Void
     private let onCaptureCamera: () -> Void
+    private let onStartMicStream: () -> Bool
+    private let onStopMicStream: () -> Void
 
     init(
         modeProvider: @escaping () -> String,
         desktopUrlProvider: @escaping () -> String,
         onStartAmbientFft: @escaping () -> Bool,
         onStopAmbientFft: @escaping () -> Void,
-        onCaptureCamera: @escaping () -> Void
+        onCaptureCamera: @escaping () -> Void,
+        onStartMicStream: @escaping () -> Bool,
+        onStopMicStream: @escaping () -> Void
     ) {
         self.modeProvider = modeProvider
         self.desktopUrlProvider = desktopUrlProvider
         self.onStartAmbientFft = onStartAmbientFft
         self.onStopAmbientFft = onStopAmbientFft
         self.onCaptureCamera = onCaptureCamera
+        self.onStartMicStream = onStartMicStream
+        self.onStopMicStream = onStopMicStream
         super.init()
         UIDevice.current.isBatteryMonitoringEnabled = true
     }
@@ -52,6 +58,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             startAmbientFft() { post("startAmbientFft", true); return true; },
             stopAmbientFft() { post("stopAmbientFft", true); },
             captureCameraFrame() { post("captureCameraFrame", true); return ""; },
+            startMicStream() { post("startMicStream", true); return true; },
+            stopMicStream() { post("stopMicStream", true); },
             getDeviceInfo() { return JSON.stringify(window.__xiaojuNativeState); }
           };
         })();
@@ -94,6 +102,10 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
                 self.onStopAmbientFft()
             case "captureCameraFrame":
                 self.onCaptureCamera()
+            case "startMicStream":
+                _ = self.onStartMicStream()
+            case "stopMicStream":
+                self.onStopMicStream()
             default:
                 break
             }

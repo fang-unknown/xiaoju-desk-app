@@ -46,6 +46,7 @@ struct OledWebView: UIViewRepresentable {
         private var bridge: XiaoJuNativeBridge?
         private var discovery: DesktopDiscovery?
         private var ambientMeter: AmbientAudioMeter?
+        private var micStreamer: MicStreamHelper?
         private let cameraHelper = CameraSnapshotHelper()
 
         private var currentMode: String = "standalone"
@@ -67,6 +68,9 @@ struct OledWebView: UIViewRepresentable {
             }
             self.ambientMeter = meter
 
+            let streamer = MicStreamHelper { [weak self] in self?.desktopBaseUrl ?? "" }
+            self.micStreamer = streamer
+
             let b = XiaoJuNativeBridge(
                 modeProvider: { [weak self] in self?.currentMode ?? "standalone" },
                 desktopUrlProvider: { [weak self] in self?.desktopBaseUrl ?? "" },
@@ -82,7 +86,9 @@ struct OledWebView: UIViewRepresentable {
                             self.webView?.evaluateJavaScript(js, completionHandler: nil)
                         }
                     }
-                }
+                },
+                onStartMicStream: { [weak self] in self?.micStreamer?.start() ?? false },
+                onStopMicStream: { [weak self] in self?.micStreamer?.stop() }
             )
             self.bridge = b
             return b
@@ -104,6 +110,7 @@ struct OledWebView: UIViewRepresentable {
                     guard let self else { return }
                     self.currentMode = "standalone"
                     self.desktopBaseUrl = ""
+                    self.micStreamer?.stop()
                     self.notifyModeToWebView()
                 }
             )
@@ -118,6 +125,7 @@ struct OledWebView: UIViewRepresentable {
         func stopAll() {
             discovery?.stop()
             ambientMeter?.stop()
+            micStreamer?.stop()
             UIApplication.shared.isIdleTimerDisabled = false
         }
 

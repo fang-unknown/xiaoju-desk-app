@@ -477,6 +477,13 @@ async fn post_camera_upload(
     Json(serde_json::json!({ "ok": true, "bytes_len": len }))
 }
 
+async fn post_audio_chunk(
+    State(st): State<AppState>,
+    body: axum::body::Bytes,
+) -> Json<serde_json::Value> {
+    Json(crate::voice::audio_stream::ingest_pcm_chunk(st, &body))
+}
+
 #[derive(Deserialize)]
 struct McpClientListPayload {
     server_name: String,
@@ -575,6 +582,7 @@ pub async fn run_server(state: AppState) {
         .route("/api/llm/chat", post(post_llm_chat))
         .route("/api/llm/react", post(post_llm_react))
         .route("/api/camera/upload", post(post_camera_upload))
+        .route("/api/audio/chunk", post(post_audio_chunk))
         .route("/api/mcp/client/list", post(post_mcp_client_list))
         .route("/api/mcp/client/call", post(post_mcp_client_call))
         .layer(middleware::from_fn(cors_middleware))

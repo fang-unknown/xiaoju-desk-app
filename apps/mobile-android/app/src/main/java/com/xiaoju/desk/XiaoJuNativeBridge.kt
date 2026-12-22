@@ -24,6 +24,8 @@ class XiaoJuNativeBridge(
     private val desktopUrlProvider: () -> String,
     private val onStartAmbientFft: () -> Boolean,
     private val onStopAmbientFft: () -> Unit,
+    private val onStartMicStream: () -> Boolean,
+    private val onStopMicStream: () -> Unit,
 ) {
     @JavascriptInterface
     fun setKeepScreenOn(enabled: Boolean) {
@@ -87,6 +89,14 @@ class XiaoJuNativeBridge(
     @JavascriptInterface
     fun captureCameraFrame(): String {
         return CameraSnapshotHelper(activity).captureJpegBase64(8)
+    }
+
+    @JavascriptInterface
+    fun startMicStream(): Boolean = onStartMicStream()
+
+    @JavascriptInterface
+    fun stopMicStream() {
+        onStopMicStream()
     }
 
     @JavascriptInterface

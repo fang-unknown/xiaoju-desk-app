@@ -24,6 +24,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var discovery: DesktopDiscovery
     private lateinit var ambientMeter: AmbientAudioMeter
+    private lateinit var micStreamer: MicStreamHelper
 
     @Volatile
     private var currentMode: String = "standalone"
@@ -62,12 +63,16 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { webView.evaluateJavascript(js, null) }
         }
 
+        micStreamer = MicStreamHelper(this) { desktopBaseUrl }
+
         val bridge = XiaoJuNativeBridge(
             activity = this,
             modeProvider = { currentMode },
             desktopUrlProvider = { desktopBaseUrl },
             onStartAmbientFft = { ambientMeter.start() },
             onStopAmbientFft = { ambientMeter.stop() },
+            onStartMicStream = { micStreamer.start() },
+            onStopMicStream = { micStreamer.stop() },
         )
         webView.addJavascriptInterface(bridge, "XiaoJuNative")
 
@@ -106,6 +111,7 @@ class MainActivity : AppCompatActivity() {
             onDesktopLost = {
                 currentMode = "standalone"
                 desktopBaseUrl = ""
+                micStreamer.stop()
                 notifyModeToWebView()
             },
         )
@@ -121,6 +127,7 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         discovery.stop()
         ambientMeter.stop()
+        micStreamer.stop()
     }
 
     private fun configureImmersiveOledWindow() {

@@ -127,5 +127,11 @@
     stopAmbientFft() {
       try { window.XiaoJuNative?.stopAmbientFft?.(); } catch (_) {}
     },
+    startMicStream() {
+      return Boolean(window.XiaoJuNative?.startMicStream?.());
+    },
+    stopMicStream() {
+      try { window.XiaoJuNative?.stopMicStream?.(); } catch (_) {}
+    },
   };
 })();
