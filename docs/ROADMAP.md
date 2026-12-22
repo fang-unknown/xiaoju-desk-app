@@ -9,10 +9,10 @@
 - [x] 实现 `< 5ms` 审批与事件子命令（`main.rs`：`hook claude-permission` / `claude-pre` / `claude-stop` / `agy-pre` / `agy-stop` / `codex-done`）
 - [x] 实现本机在座与久坐检测（`presence.rs`，macOS `CGEvent` 驱动离座自动护屏与久坐提醒）
 
-## Step 2：Phase 2 — 音乐舞台同步与零驱动 FFT 律动
+## Step 2：Phase 2 — 音乐舞台同步与零驱动 FFT 律动（已全部完成）
 - [x] macOS MediaRemote 实时同步系统音乐（封面、进度、本地 LRC 歌词解析、原生 MediaRemote 切歌/暂停控制）
-- [x] 接入 ScreenCaptureKit + Accelerate vDSP 零驱动 FFT 律动桥接（`/api/live_beat` 双向读写）
-- [ ] 高频状态与 60fps 律动切至 WebSocket 推送（待 Step 3 真机验收后迭代）
+- [x] ScreenCaptureKit + Accelerate vDSP 零驱动 FFT 律动自动按需拉起与 30fps 广播（`/api/live_beat` 双向读写）
+- [x] 长连接实时推送流（`GET /api/stream` SSE + `bridge.js` 自动订阅，实时推送律动、音乐、VR 图标与审批弹窗）
 
 ## Step 3：v0.1.0 首次真机验收与极简包体达标
 - [ ] `cargo tauri build` 输出首个 Release `.dmg`，实测包体（目标 8–12 MB）与常驻内存（目标 20–40 MB）

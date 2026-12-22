@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use xiaoju_core::{LiveBeat, MusicState};
 
@@ -12,6 +13,11 @@ const LIVE_BEAT_JSON: &str = "/tmp/xiaoju_live_beat.json";
 
 #[cfg(target_os = "macos")]
 const NOWPLAYING_SWIFT_SRC: &str = include_str!("../native/macos/nowplaying_watch.swift");
+#[cfg(target_os = "macos")]
+const SYSBEAT_SWIFT_SRC: &str = include_str!("../native/macos/sysbeat_watch.swift");
+
+static NOWPLAYING_SPAWNED: AtomicBool = AtomicBool::new(false);
+static SYSBEAT_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Deserialize)]
 struct RawNowPlaying {
@@ -49,7 +55,8 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
             if let Some(end) = rest.find(']') {
                 let tag = &rest[1..end];
                 if let Some((m_str, s_str)) = tag.split_once(':') {
-                    if let (Ok(m), Ok(s)) = (m_str.trim().parse::<f64>(), s_str.trim().parse::<f64>()) {
+                    if let (Ok(m), Ok(s)) = (m_str.trim().parse::<f64>(), s_str.trim().parse::<f64>())
+                    {
                         timestamps.push(m * 60.0 + s);
                     }
                 }
@@ -142,6 +149,9 @@ pub fn send_media_command(_action: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn ensure_nowplaying_helper_running() {
+    if NOWPLAYING_SPAWNED.load(Ordering::Relaxed) {
+        return;
+    }
     let need_spawn = match fs::read_to_string(NOW_PLAYING_JSON)
         .ok()
         .and_then(|s| serde_json::from_str::<RawNowPlaying>(&s).ok())
@@ -154,20 +164,59 @@ fn ensure_nowplaying_helper_running() {
     }
     let script_path = PathBuf::from("/tmp/xiaoju_nowplaying_watch.swift");
     if fs::write(&script_path, NOWPLAYING_SWIFT_SRC).is_ok() {
-        let _ = std::process::Command::new("/usr/bin/swift")
+        if std::process::Command::new("/usr/bin/swift")
             .arg(&script_path)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+            .is_ok()
+        {
+            NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_sysbeat_helper_running() {
+    if SYSBEAT_SPAWNED.load(Ordering::Relaxed) {
+        return;
+    }
+    let need_spawn = match fs::read_to_string(LIVE_BEAT_JSON)
+        .ok()
+        .and_then(|s| serde_json::from_str::<LiveBeat>(&s).ok())
+    {
+        Some(b) => b.ts <= 0.0 || (now_secs() - b.ts).abs() > 8.0,
+        None => true,
+    };
+    if !need_spawn {
+        return;
+    }
+    let script_path = PathBuf::from("/tmp/xiaoju_sysbeat_watch.swift");
+    if fs::write(&script_path, SYSBEAT_SWIFT_SRC).is_ok() {
+        if std::process::Command::new("/usr/bin/swift")
+            .arg(&script_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            SYSBEAT_SPAWNED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn ensure_nowplaying_helper_running() {}
 
+#[cfg(not(target_os = "macos"))]
+fn ensure_sysbeat_helper_running() {}
+
 pub fn spawn_media_watchers(state: AppState) {
     ensure_nowplaying_helper_running();
+    ensure_sysbeat_helper_running();
 
+    // 1. Metadata & cover sync (500ms)
+    let st_meta = state.clone();
     tokio::spawn(async move {
         let mut last_art_hash = String::new();
         let mut last_track_key = String::new();
@@ -178,7 +227,6 @@ pub fn spawn_media_watchers(state: AppState) {
             interval.tick().await;
             let now = now_secs();
 
-            // 1. Sync macOS Now Playing metadata + cover + local lyrics
             if let Ok(raw_txt) = fs::read_to_string(NOW_PLAYING_JSON) {
                 if let Ok(raw) = serde_json::from_str::<RawNowPlaying>(&raw_txt) {
                     let stale = raw.updated_at > 0.0 && (now - raw.updated_at) > 30.0;
@@ -210,7 +258,7 @@ pub fn spawn_media_watchers(state: AppState) {
                     if has_cover && raw.art_hash != last_art_hash {
                         if let Ok(bytes) = fs::read(NOW_PLAYING_ART) {
                             if !bytes.is_empty() {
-                                state.set_music_cover(bytes);
+                                st_meta.set_music_cover(bytes);
                                 last_art_hash = raw.art_hash.clone();
                             } else {
                                 has_cover = false;
@@ -220,7 +268,7 @@ pub fn spawn_media_watchers(state: AppState) {
                         }
                     }
 
-                    state.set_music_state(MusicState {
+                    st_meta.set_music_state(MusicState {
                         state: m_state.into(),
                         title: raw.title,
                         artist: raw.artist,
@@ -237,11 +285,23 @@ pub fn spawn_media_watchers(state: AppState) {
                     });
                 }
             }
+        }
+    });
 
-            // 2. Sync live FFT beat file (written by ScreenCaptureKit + vDSP watcher)
+    // 2. High-frequency FFT beat sync (30fps push into broadcast channel)
+    tokio::spawn(async move {
+        let mut last_beat_ts: f64 = 0.0;
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        loop {
+            interval.tick().await;
+            let now = now_secs();
             if let Ok(beat_txt) = fs::read_to_string(LIVE_BEAT_JSON) {
                 if let Ok(beat) = serde_json::from_str::<LiveBeat>(&beat_txt) {
-                    if beat.ts > 0.0 && (now - beat.ts).abs() <= 5.0 {
+                    if beat.ts > 0.0
+                        && (beat.ts - last_beat_ts).abs() > 0.001
+                        && (now - beat.ts).abs() <= 5.0
+                    {
+                        last_beat_ts = beat.ts;
                         state.set_live_beat(beat);
                     }
                 }

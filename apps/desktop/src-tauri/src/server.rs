@@ -1,12 +1,17 @@
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
+use futures_util::stream::{self, Stream};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
+use std::convert::Infallible;
 use std::time::Duration;
 use xiaoju_core::{ApprovalRequest, FollowupHint, LiveBeat, MusicState, PetEvent};
 
@@ -318,6 +323,22 @@ async fn get_pet_event_next(
     Json(ev)
 }
 
+async fn get_event_stream(
+    State(st): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = st.events_tx.subscribe();
+    let stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => return Some((Ok(Event::default().data(msg)), rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
 pub async fn run_server(state: AppState) {
     let port = state.port;
     let app = Router::new()
@@ -330,6 +351,7 @@ pub async fn run_server(state: AppState) {
         .route("/api/app_icon/:name", get(app_icon))
         .route("/api/data", get(get_data))
         .route("/api/presence", get(get_presence))
+        .route("/api/stream", get(get_event_stream))
         .route("/api/music_state", get(get_music_state))
         .route("/api/music_cover", get(get_music_cover))
         .route("/api/music_cmd", post(post_music_cmd))

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, Notify};
 use xiaoju_core::{
     AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint, LiveBeat,
     MusicState, PetEvent,
@@ -55,17 +55,28 @@ pub struct AppState {
     pub inner: Arc<RwLock<InnerState>>,
     pub approval_notify: Arc<Notify>,
     pub pet_notify: Arc<Notify>,
+    pub events_tx: broadcast::Sender<String>,
 }
 
 impl AppState {
     pub fn new(port: u16, lan_ip: String) -> Self {
+        let (events_tx, _) = broadcast::channel(128);
         Self {
             port,
             lan_ip,
             inner: Arc::new(RwLock::new(InnerState::default())),
             approval_notify: Arc::new(Notify::new()),
             pet_notify: Arc::new(Notify::new()),
+            events_tx,
         }
+    }
+
+    pub fn broadcast(&self, kind: &str, data: serde_json::Value) {
+        if self.events_tx.receiver_count() == 0 {
+            return;
+        }
+        let msg = serde_json::json!({ "type": kind, "data": data }).to_string();
+        let _ = self.events_tx.send(msg);
     }
 
     pub fn lan_url(&self) -> String {
@@ -86,7 +97,10 @@ impl AppState {
 
     pub fn set_music_state(&self, ms: MusicState) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.music_state = ms;
+            guard.music_state = ms.clone();
+        }
+        if let Ok(v) = serde_json::to_value(&ms) {
+            self.broadcast("music", v);
         }
     }
 
@@ -112,7 +126,10 @@ impl AppState {
 
     pub fn set_live_beat(&self, beat: LiveBeat) {
         if let Ok(mut guard) = self.inner.write() {
-            guard.live_beat = beat;
+            guard.live_beat = beat.clone();
+        }
+        if let Ok(v) = serde_json::to_value(&beat) {
+            self.broadcast("beat", v);
         }
     }
 
@@ -143,6 +160,10 @@ impl AppState {
             } else {
                 guard.agent_busy_apps.remove(&key);
             }
+        }
+        let st = self.active_busy_state();
+        if let Ok(v) = serde_json::to_value(&st) {
+            self.broadcast("agent_busy", v);
         }
     }
 
@@ -176,7 +197,10 @@ impl AppState {
     pub fn push_approval(&self, req: ApprovalRequest) {
         if let Ok(mut guard) = self.inner.write() {
             guard.approval_decisions.remove(&req.id);
-            guard.pending_approval = Some(req);
+            guard.pending_approval = Some(req.clone());
+        }
+        if let Ok(v) = serde_json::to_value(&req) {
+            self.broadcast("approval", v);
         }
     }
 
@@ -200,6 +224,7 @@ impl AppState {
                 guard.pending_approval = None;
             }
         }
+        self.broadcast("approval", serde_json::Value::Null);
         self.approval_notify.notify_waiters();
     }
 }

@@ -1,6 +1,6 @@
 // XiaoJu Desk progressive enhancement bridge:
 // - Native mobile app (window.XiaoJuNative): physical brightness, haptics, camera, wake lock
-// - Browser / PWA / Desktop Mini Window: Screen Wake Lock API + graceful fallback
+// - Browser / PWA / Desktop Mini Window: Screen Wake Lock API + SSE real-time push stream
 (function () {
   let wakeLock = null;
 
@@ -25,6 +25,29 @@
     if (!wakeLock) acquireWakeLock();
   }, { passive: true });
   acquireWakeLock();
+
+  // Persistent real-time push stream (SSE) for instant beat, music, VR icons, and approval updates
+  if (typeof EventSource !== 'undefined') {
+    try {
+      const es = new EventSource('/api/stream');
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (!msg || !msg.type) return;
+          if (msg.type === 'beat' && typeof window.liveBeat === 'object' && msg.data) {
+            Object.assign(window.liveBeat, msg.data);
+          } else if (msg.type === 'music' && typeof window.M === 'object' && msg.data) {
+            Object.assign(window.M, msg.data);
+          } else if (msg.type === 'agent_busy' && typeof window.P === 'object') {
+            window.P.agent_busy = msg.data;
+          } else if (msg.type === 'approval' && typeof window.P === 'object') {
+            window.P.approval = msg.data;
+            if (msg.data) window.XiaoJuBridge?.haptic('heavy');
+          }
+        } catch (_) {}
+      };
+    } catch (_) {}
+  }
 
   window.XiaoJuBridge = {
     isNative() {
