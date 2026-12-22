@@ -1,0 +1,24 @@
+[package]
+name = "xiaoju-desk-app"
+version = "0.1.0"
+edition = "2021"
+description = "XiaoJu Desk minimal Tauri v2 desktop hub"
+
+[lib]
+name = "xiaoju_desk_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+xiaoju-core = { path = "../../../crates/xiaoju-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rust-embed = "8"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+local-ip-address = "0.6"
+dirs = "5"

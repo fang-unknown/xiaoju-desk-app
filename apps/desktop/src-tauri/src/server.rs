@@ -1,0 +1,296 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use std::time::Duration;
+use xiaoju_core::{ApprovalRequest, FollowupHint, PetEvent};
+
+use crate::state::{now_secs, AppState};
+
+#[derive(RustEmbed)]
+#[folder = "../../oled-display"]
+struct OledAssets;
+
+fn static_resp(path: &str, content_type: &'static str) -> Response {
+    match OledAssets::get(path) {
+        Some(f) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type)],
+            f.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn index_html() -> Response {
+    static_resp("index.html", "text/html; charset=utf-8")
+}
+async fn bridge_js() -> Response {
+    static_resp("bridge.js", "application/javascript; charset=utf-8")
+}
+async fn manifest_json() -> Response {
+    static_resp("manifest.json", "application/manifest+json; charset=utf-8")
+}
+async fn sw_js() -> Response {
+    static_resp("sw.js", "application/javascript; charset=utf-8")
+}
+async fn icon_192() -> Response {
+    static_resp("icon-192.png", "image/png")
+}
+async fn icon_512() -> Response {
+    static_resp("icon-512.png", "image/png")
+}
+
+async fn app_icon(Path(name): Path<String>) -> Response {
+    let key = name.split('.').next().unwrap_or("").trim().to_lowercase();
+    let asset_path = format!("assets/app_icons/{}.png", key);
+    static_resp(&asset_path, "image/png")
+}
+
+async fn get_data() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "netOk": true,
+        "svcOk": true,
+        "pve": { "ok": true, "cpu": 12, "mem": 34, "memUsed": 11, "memTot": 32 },
+        "hwPve": { "cpu_temp": 42, "nvme_temp": 38, "board_temp": 36, "cpu_ghz": 3.2, "load1": 0.45 },
+        "hwAi": { "cpu": 10, "cpu_temp": 44, "gpu_temp": 40, "mem_pct": 28, "mem_used": 9, "mem_tot": 32, "disk_pct": 35, "free_gb": 512, "net_rx_bps": 0, "net_tx_bps": 0 },
+        "nets": [{ "name": "LAN", "ok": true, "ms": 1 }],
+        "services": [],
+        "alerts": []
+    }))
+}
+
+async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let busy = st.active_busy_state();
+    let now = now_secs();
+    let (quotas, approval, fh) = if let Ok(mut guard) = st.inner.write() {
+        if let Some(ref ap) = guard.pending_approval {
+            if (now - ap.ts) > 90.0 {
+                guard.pending_approval = None;
+            }
+        }
+        let mut f = guard.followup_hint.clone();
+        if f.active && (now - f.ts) > 25.0 {
+            f.active = false;
+        }
+        (guard.ai_quotas.clone(), guard.pending_approval.clone(), f)
+    } else {
+        (serde_json::json!({}), None, FollowupHint::default())
+    };
+
+    Json(serde_json::json!({
+        "present": true,
+        "idle_sec": 0,
+        "sit_sec": 0,
+        "agent_busy": busy,
+        "ai_quotas": quotas,
+        "approval": approval,
+        "followup_hint": fh,
+        "task_flash": null
+    }))
+}
+
+#[derive(Deserialize)]
+struct BusyPayload {
+    active: Option<bool>,
+    app: Option<String>,
+    apps: Option<Vec<String>>,
+    ttl: Option<f64>,
+}
+
+async fn post_agent_busy(
+    State(st): State<AppState>,
+    Json(body): Json<BusyPayload>,
+) -> &'static str {
+    let ttl = body.ttl.unwrap_or(180.0);
+    if let Some(apps) = body.apps {
+        st.set_app_busy("", false, ttl);
+        for a in apps {
+            st.set_app_busy(&a, true, ttl);
+        }
+    } else {
+        let app = body.app.unwrap_or_default();
+        let active = body.active.unwrap_or(false);
+        st.set_app_busy(&app, active, ttl);
+    }
+    "ok"
+}
+
+async fn post_ai_quotas(
+    State(st): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> &'static str {
+    if let Ok(mut guard) = st.inner.write() {
+        guard.ai_quotas = body;
+    }
+    "ok"
+}
+
+async fn post_followup_hint(
+    State(st): State<AppState>,
+    Json(body): Json<FollowupHint>,
+) -> &'static str {
+    if let Ok(mut guard) = st.inner.write() {
+        guard.followup_hint = FollowupHint {
+            active: body.active,
+            app: body.app,
+            summary: body.summary,
+            ts: if body.ts > 0.0 { body.ts } else { now_secs() },
+        };
+    }
+    "ok"
+}
+
+#[derive(Deserialize)]
+struct ApprovalReqPayload {
+    id: Option<String>,
+    app: Option<String>,
+    tool: Option<String>,
+    summary: Option<String>,
+}
+
+async fn post_approval_request(
+    State(st): State<AppState>,
+    Json(body): Json<ApprovalReqPayload>,
+) -> Json<serde_json::Value> {
+    let id = body
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ap-{}", (now_secs() * 1000.0) as u64));
+    st.push_approval(ApprovalRequest {
+        id: id.clone(),
+        app: body.app.unwrap_or_else(|| "claude".into()),
+        tool: body.tool.unwrap_or_else(|| "Bash".into()),
+        summary: body.summary.unwrap_or_default(),
+        ts: now_secs(),
+    });
+    Json(serde_json::json!({ "ok": true, "id": id }))
+}
+
+#[derive(Deserialize)]
+struct ApprovalWaitQuery {
+    id: String,
+    wait: Option<u64>,
+}
+
+async fn get_approval_wait(
+    State(st): State<AppState>,
+    Query(q): Query<ApprovalWaitQuery>,
+) -> Json<serde_json::Value> {
+    let wait_sec = q.wait.unwrap_or(60).clamp(1, 90);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_sec);
+    loop {
+        if let Ok(guard) = st.inner.read() {
+            if let Some(dec) = guard.approval_decisions.get(&q.id) {
+                return Json(serde_json::to_value(dec).unwrap_or_default());
+            }
+        }
+        let notified = st.approval_notify.notified();
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return Json(serde_json::json!({ "status": "timeout", "decision": "" }));
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApprovalDecidePayload {
+    id: Option<String>,
+    decision: String,
+}
+
+async fn post_approval_decide(
+    State(st): State<AppState>,
+    Json(body): Json<ApprovalDecidePayload>,
+) -> Json<serde_json::Value> {
+    let target_id = body.id.or_else(|| {
+        st.inner
+            .read()
+            .ok()
+            .and_then(|g| g.pending_approval.as_ref().map(|p| p.id.clone()))
+    });
+    if let Some(id) = target_id {
+        st.decide_approval(&id, &body.decision);
+        Json(serde_json::json!({ "ok": true, "id": id, "decision": body.decision }))
+    } else {
+        Json(serde_json::json!({ "ok": false, "error": "no pending approval" }))
+    }
+}
+
+#[derive(Deserialize)]
+struct PetEventPayload {
+    event: String,
+    count: Option<u32>,
+}
+
+async fn post_pet_event(
+    State(st): State<AppState>,
+    Json(body): Json<PetEventPayload>,
+) -> &'static str {
+    if let Ok(mut guard) = st.inner.write() {
+        guard.latest_pet_event = Some(PetEvent {
+            event: body.event,
+            count: body.count.unwrap_or(1),
+            ts: now_secs(),
+        });
+    }
+    st.pet_notify.notify_waiters();
+    "ok"
+}
+
+#[derive(Deserialize)]
+struct PetNextQuery {
+    wait: Option<u64>,
+}
+
+async fn get_pet_event_next(
+    State(st): State<AppState>,
+    Query(q): Query<PetNextQuery>,
+) -> Json<Option<PetEvent>> {
+    let wait_sec = q.wait.unwrap_or(15).clamp(1, 30);
+    if let Ok(mut guard) = st.inner.write() {
+        if let Some(ev) = guard.latest_pet_event.take() {
+            return Json(Some(ev));
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(wait_sec), st.pet_notify.notified()).await;
+    let ev = st
+        .inner
+        .write()
+        .ok()
+        .and_then(|mut g| g.latest_pet_event.take());
+    Json(ev)
+}
+
+pub async fn run_server(state: AppState) {
+    let port = state.port;
+    let app = Router::new()
+        .route("/", get(index_html))
+        .route("/bridge.js", get(bridge_js))
+        .route("/manifest.json", get(manifest_json))
+        .route("/sw.js", get(sw_js))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/api/app_icon/:name", get(app_icon))
+        .route("/api/data", get(get_data))
+        .route("/api/presence", get(get_presence))
+        .route("/api/agent_busy", post(post_agent_busy))
+        .route("/api/ai_quotas", post(post_ai_quotas))
+        .route("/api/agent_followup_hint", post(post_followup_hint))
+        .route("/api/approval/request", post(post_approval_request))
+        .route("/api/approval/wait", get(get_approval_wait))
+        .route("/api/approval/decide", post(post_approval_decide))
+        .route("/api/pet_event", post(post_pet_event))
+        .route("/api/pet_event/next", get(get_pet_event_next))
+        .with_state(state);
+
+    let addr = format!("0.0.0.0:{}", port);
+    if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
+        let _ = axum::serve(listener, app).await;
+    }
+}

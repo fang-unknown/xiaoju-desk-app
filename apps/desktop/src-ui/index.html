@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>XiaoJu Desk 控制台</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="wrap">
+    <header class="top">
+      <div>
+        <h1>XiaoJu Desk</h1>
+        <p class="sub">旧手机 30 秒变身 AI Agent 桌面实体控制台</p>
+      </div>
+      <button id="btn-mini" class="btn primary">打开桌面迷你小窗</button>
+    </header>
+
+    <section class="grid">
+      <div class="card qr-card">
+        <h2>手机扫码连副屏（0 安装 PWA）</h2>
+        <div id="qr-box" class="qr-box">加载二维码中…</div>
+        <div class="url-row">
+          <code id="lan-url">--</code>
+          <button id="btn-copy" class="btn">复制</button>
+        </div>
+        <p class="hint">同 Wi-Fi 下用旧手机浏览器扫码，点「添加到主屏幕」即可全屏常亮运行。</p>
+      </div>
+
+      <div class="card">
+        <h2>AI Agent 实时状态</h2>
+        <div id="active-apps" class="chips">当前无活跃 Agent</div>
+
+        <h2 style="margin-top:18px;">订阅额度概览</h2>
+        <div id="quotas" class="quotas">正在读取本机用量…</div>
+
+        <h2 style="margin-top:18px;">快速联调测试</h2>
+        <div class="actions">
+          <button id="btn-test-vr" class="btn">测试 VR 多图标</button>
+          <button id="btn-test-approval" class="btn">测试审批弹窗</button>
+          <button id="btn-test-clear" class="btn">清除测试状态</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="./main.js"></script>
+</body>
+</html>

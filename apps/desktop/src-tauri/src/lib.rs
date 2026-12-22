@@ -1,0 +1,155 @@
+mod agents;
+mod server;
+mod state;
+
+use qrcode::render::svg;
+use qrcode::QrCode;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder,
+};
+use xiaoju_core::{ApprovalRequest, DesktopSummary};
+
+use crate::state::{now_secs, AppState};
+
+fn make_qr_svg(url: &str) -> String {
+    match QrCode::new(url.as_bytes()) {
+        Ok(code) => code
+            .render::<svg::Color>()
+            .min_dimensions(180, 180)
+            .dark_color(svg::Color("#111111"))
+            .light_color(svg::Color("#ffffff"))
+            .build(),
+        Err(_) => String::new(),
+    }
+}
+
+fn open_or_focus_settings(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("settings") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+        .title("XiaoJu Desk 控制台")
+        .inner_size(820.0, 520.0)
+        .resizable(true)
+        .build();
+}
+
+#[tauri::command]
+fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
+    let lan_url = state.lan_url();
+    let busy = state.active_busy_state();
+    let (ai_quotas, pending_approval) = state
+        .inner
+        .read()
+        .map(|g| (g.ai_quotas.clone(), g.pending_approval.clone()))
+        .unwrap_or_else(|_| (serde_json::json!({}), None));
+    DesktopSummary {
+        qr_svg: make_qr_svg(&lan_url),
+        lan_url,
+        active_apps: busy.apps,
+        ai_quotas,
+        pending_approval,
+        port: state.port,
+    }
+}
+
+#[tauri::command]
+fn open_mini_oled_window(app: AppHandle, state: State<AppState>) {
+    if let Some(win) = app.get_webview_window("mini-oled") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    if let Ok(parsed) = state.local_url().parse() {
+        let _ = WebviewWindowBuilder::new(&app, "mini-oled", WebviewUrl::External(parsed))
+            .title("XiaoJu OLED")
+            .inner_size(460.0, 220.0)
+            .always_on_top(true)
+            .resizable(true)
+            .build();
+    }
+}
+
+#[tauri::command]
+fn test_vr_icons(state: State<AppState>) {
+    state.set_app_busy("antigravity", true, 60.0);
+    state.set_app_busy("codex", true, 60.0);
+    state.set_app_busy("gemini", true, 60.0);
+}
+
+#[tauri::command]
+fn test_approval_popup(state: State<AppState>) {
+    state.push_approval(ApprovalRequest {
+        id: format!("demo-{}", now_secs() as u64),
+        app: "claude".into(),
+        tool: "Bash".into(),
+        summary: "git push origin main".into(),
+        ts: now_secs(),
+    });
+}
+
+#[tauri::command]
+fn clear_test_state(state: State<AppState>) {
+    state.set_app_busy("", false, 60.0);
+    if let Ok(mut guard) = state.inner.write() {
+        guard.pending_approval = None;
+    }
+}
+
+pub fn run() {
+    let lan_ip = local_ip_address::local_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let app_state = AppState::new(8088, lan_ip);
+    let srv_state = app_state.clone();
+    let busy_state = app_state.clone();
+    let quota_state = app_state.clone();
+
+    tauri::Builder::default()
+        .manage(app_state)
+        .setup(move |app| {
+            tauri::async_runtime::spawn(async move {
+                server::run_server(srv_state).await;
+            });
+            tauri::async_runtime::spawn(async move {
+                agents::spawn_busy_watcher(busy_state);
+                agents::spawn_quota_watcher(quota_state);
+            });
+
+            let open_item = MenuItem::with_id(app, "open_settings", "打开控制台与二维码", true, None::<&str>)?;
+            let mini_item = MenuItem::with_id(app, "open_mini", "打开桌面迷你 OLED 小窗", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 XiaoJu Desk", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &mini_item, &quit_item])?;
+
+            let mut tray = TrayIconBuilder::new().menu(&menu);
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.on_menu_event(|app_handle, event| match event.id.as_ref() {
+                "open_settings" => open_or_focus_settings(app_handle),
+                "open_mini" => {
+                    let st = app_handle.state::<AppState>();
+                    open_mini_oled_window(app_handle.clone(), st);
+                }
+                "quit" => app_handle.exit(0),
+                _ => {}
+            })
+            .build(app)?;
+
+            open_or_focus_settings(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_desktop_summary,
+            open_mini_oled_window,
+            test_vr_icons,
+            test_approval_popup,
+            clear_test_state
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running XiaoJu Desk");
+}

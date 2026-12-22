@@ -1,0 +1,3951 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="color-scheme" content="dark" />
+<meta name="theme-color" content="#000000" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<link rel="manifest" href="/manifest.json" />
+<link rel="icon" type="image/png" href="/icon-192.png" />
+<title>Homelab Cat StandBy</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    background: #000000 !important;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    user-select: none;
+    touch-action: none;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", monospace;
+  }
+  canvas#stage {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: #000000;
+  }
+  .fs-btn {
+    position: fixed;
+    top: 10px;
+    right: 14px;
+    z-index: 30;
+    background: #000;
+    color: rgba(255,255,255,0.32);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  :fullscreen .fs-btn, :-webkit-full-screen .fs-btn { opacity: 0; pointer-events: none; }
+  @media (display-mode: fullscreen), (display-mode: standalone) { .fs-btn { opacity: 0; pointer-events: none; } }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<button class="fs-btn" onclick="toggleFS()">FULLSCREEN</button>
+
+<script>
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, DPR = 1, PORTRAIT_ROT = false, PHYS_W = 0, PHYS_H = 0;
+
+function applyCanvasTransform() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (PORTRAIT_ROT) {
+    ctx.translate(0, PHYS_H);
+    ctx.rotate(-Math.PI / 2);
+  }
+}
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  PHYS_W = window.innerWidth;
+  PHYS_H = window.innerHeight;
+  PORTRAIT_ROT = (PHYS_H > PHYS_W);
+  W = PORTRAIT_ROT ? PHYS_H : PHYS_W;
+  H = PORTRAIT_ROT ? PHYS_W : PHYS_H;
+  canvas.width = Math.floor(PHYS_W * DPR);
+  canvas.height = Math.floor(PHYS_H * DPR);
+  applyCanvasTransform();
+}
+window.addEventListener('resize', resize);
+resize();
+
+function toggleFS() {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+  } else {
+    (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
+  }
+}
+
+// PWA Service Worker + 任意轻点自动兜底恢复全屏
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+function ensureFS() {
+  const isPwaFS = window.matchMedia && (window.matchMedia('(display-mode: fullscreen)').matches || window.matchMedia('(display-mode: standalone)').matches);
+  if (!isPwaFS && !document.fullscreenElement && !document.webkitFullscreenElement) {
+    const el = document.documentElement;
+    (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el)?.catch?.(() => {});
+  }
+}
+window.addEventListener('touchstart', ensureFS, { passive: true });
+window.addEventListener('mousedown', ensureFS, { passive: true });
+
+// ===== 实时遥测数据 =====
+let D = {
+  pve: { cpu: 4, mem: 89, memUsed: 13.7, memTot: 15.4, freeGb: 114.6, stPct: 86, uptime: '230天', upDays: 230, ok: true },
+  hwPve: { cpu_temp: 45, nvme_temp: 50, board_temp: 28, cpu_ghz: 2.4, load1: 0.4 },
+  hwNas: { cpu: 2, mem_pct: 30, mem_used: 2.9, mem_tot: 9.7, disk_pct: 93, free_gb: 13, net_rx_bps: 0, net_tx_bps: 0, docker_up: 12, docker_tot: 13 },
+  hwAi:  { cpu: 2, mem_pct: 27, mem_used: 2.1, mem_tot: 7.6, disk_pct: 24, free_gb: 322, cpu_temp: 43, gpu_temp: 40, net_rx_bps: 0, net_tx_bps: 0 },
+  nets: [], services: [], vms: [], runVms: 3,
+  netOk: true, svcOk: true,
+  weather: { kind: 'cloudy', label: '阴', temp_c: '10' },
+  alerts: []
+};
+
+function fmtSpd(bps) {
+  if (!bps || bps < 1024) return '0K';
+  if (bps >= 1048576) return (bps / 1048576).toFixed(1) + 'M';
+  return Math.round(bps / 1024) + 'K';
+}
+
+let localAppVer = null;
+let eyeTheme = 'cyan';
+const EYE_THEMES = {
+  cyan: ['#29e3ff', '#0077cc'],
+  pink: ['#ff6b9d', '#b81d5b'],
+  amber: ['#ffb340', '#b35c00'],
+  green: ['#4dffb5', '#008f5a'],
+  purple: ['#c084fc', '#6b21a8'],
+};
+async function fetchStatus() {
+  try {
+    const j = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    if (j.app_ver) {
+      if (!localAppVer) localAppVer = j.app_ver;
+      else if (localAppVer !== j.app_ver) { location.reload(); return; }
+    }
+    if (j.eye_theme && EYE_THEMES[j.eye_theme]) eyeTheme = j.eye_theme;
+    const p = j.pve || {}, nets = j.net || [], svcs = j.services || [];
+    D.pve.ok = !!(p.configured && p.ok);
+    D.netOk = nets.length > 0 && nets.every(x => x.ok);
+    D.svcOk = svcs.length === 0 || svcs.every(x => x.ok);
+    D.nets = nets;
+    D.services = svcs;
+    D.vms = p.vms || [];
+    D.runVms = D.vms.filter(v => v.status === 'running').length;
+
+    if (D.pve.ok && p.nodes && p.nodes[0]) {
+      const n = p.nodes[0];
+      D.pve.cpu = n.cpu || 0; D.pve.mem = n.mem_pct || 0;
+      D.pve.memUsed = n.mem_used || 0; D.pve.memTot = n.mem_tot || 16;
+      D.pve.uptime = n.uptime || '--'; D.pve.upDays = n.uptime_days || 0;
+    }
+    if (D.pve.ok && p.storages && p.storages[0]) {
+      D.pve.freeGb = p.storages[0].free_gb || 0; D.pve.stPct = p.storages[0].pct || 0;
+    }
+    if (j.hw_pve && Object.keys(j.hw_pve).length) D.hwPve = j.hw_pve;
+    if (j.hw_nas && Object.keys(j.hw_nas).length) D.hwNas = j.hw_nas;
+    if (j.hw_ai && Object.keys(j.hw_ai).length) D.hwAi = j.hw_ai;
+    if (j.weather && j.weather.kind) D.weather = j.weather;
+    if (j.pomodoro) D.pomodoro = j.pomodoro;
+    if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
+
+    const al = [];
+    if (!D.pve.ok) al.push('PVE离线');
+    if (!D.netOk) al.push('网络波动');
+    if (!D.svcOk) al.push('服务异常');
+    if ((D.hwNas.disk_pct || 0) >= 90) al.push(`.20盘${D.hwNas.disk_pct}%(剩${D.hwNas.free_gb}G)`);
+    if ((D.hwPve.cpu_temp || 0) >= 75) al.push(`PVE高温${D.hwPve.cpu_temp}°C`);
+    if ((D.hwAi.cpu_temp || 0) >= 75) al.push(`.21高温${D.hwAi.cpu_temp}°C`);
+    D.alerts = al;
+  } catch (e) {}
+}
+fetchStatus();
+setInterval(fetchStatus, 5000);
+
+// ===== 实时存在感（Mac 键鼠 + 麦克风声音 + 按需25秒前置摄像头追脸 + 久坐喝水提醒 + 10分钟全黑休息）=====
+let P = { idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 };
+let seenReturnTs = 0;
+let seenHydrateTs = 0;
+let seenTaskFlashTs = -1;
+let taskFlashStartAt = 0;
+let activeTaskFlash = null;
+const appIconImgs = {};
+['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor'].forEach(k => {
+  const im = new Image();
+  im.src = '/api/app_icon/' + k + '.png';
+  appIconImgs[k] = im;
+});
+function handleIncomingTaskFlash(tf) {
+  if (!tf || !tf.ts) return;
+  if (seenTaskFlashTs === -1) {
+    seenTaskFlashTs = tf.ts;
+    return;
+  }
+  if (tf.ts !== seenTaskFlashTs) {
+    seenTaskFlashTs = tf.ts;
+    activeTaskFlash = tf;
+    taskFlashStartAt = performance.now();
+  }
+}
+let hydrateActive = false;
+let eyeWelcomeUntil = 0;
+let lastNoteAt = 0;
+const zzzList = [];
+const noteList = [];
+
+// 按需前置摄像头（平时彻底关闭，仅触发时开 12 秒后自动 stop 降温）
+let camActiveUntil = 0, camStream = null, camVideo = null, camPrev = null;
+let camTrackX = 0, camTrackY = 0, camHasTarget = false, lastCamAutoAt = 0;
+let camPrevSkinCnt = 0, camLastLoomAt = 0, camLastWaveAt = 0, camWaveHits = 0, camLoomHits = 0, camWarmupUntil = 0;
+const camCvs = document.createElement('canvas');
+camCvs.width = 64; camCvs.height = 48;
+const camCtx = camCvs.getContext('2d', { willReadFrequently: true });
+
+async function wakeFrontCamera(durationMs = 12000) {
+  const now = performance.now();
+  camActiveUntil = Math.max(camActiveUntil, now + durationMs);
+  if (camStream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: 160, height: 120 }, audio: false
+    });
+    camVideo = document.createElement('video');
+    camVideo.srcObject = camStream;
+    camVideo.muted = true;
+    camVideo.playsInline = true;
+    await camVideo.play();
+    camPrev = null;
+    camWarmupUntil = performance.now() + 1600;
+    camWaveHits = 0;
+    camLoomHits = 0;
+  } catch (e) {
+    camStream = null;
+  }
+}
+
+function stopFrontCamera() {
+  if (camStream) {
+    camStream.getTracks().forEach(tr => tr.stop());
+    if (camVideo) {
+      try { camVideo.pause(); camVideo.srcObject = null; } catch (e) {}
+    }
+    camStream = null;
+    camVideo = null;
+    camPrev = null;
+    camWarmupUntil = performance.now() + 1600;
+    camWaveHits = 0;
+    camLoomHits = 0;
+    camHasTarget = false;
+  }
+}
+
+setInterval(() => {
+  const now = performance.now();
+  if (camStream && now > camActiveUntil) {
+    stopFrontCamera();
+    return;
+  }
+  if (!camVideo || camVideo.readyState < 2) return;
+  try {
+    camCtx.drawImage(camVideo, 0, 0, 64, 48);
+    const cur = camCtx.getImageData(0, 0, 64, 48).data;
+    let mx = 0, my = 0, mCnt = 0; // 运动重心
+    let sx = 0, sy = 0, sCnt = 0; // 肤色人脸重心（YCbCr 模型）
+    let smCnt = 0; // 肤色且发生运动的像素数
+    for (let y = 2; y < 46; y += 2) {
+      for (let x = 2; x < 62; x += 2) {
+        const i = (y * 64 + x) * 4;
+        const r = cur[i], g = cur[i+1], b = cur[i+2];
+        // YCbCr 肤色区间（兼容室内暖/冷光）
+        const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+        const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+        const isSkin = (r > 60 && r > g && r > b && cb >= 77 && cb <= 127 && cr >= 133 && cr <= 175);
+        if (isSkin) {
+          sx += x; sy += y; sCnt++;
+        }
+        if (camPrev) {
+          const diff = Math.abs(r - camPrev[i]) + Math.abs(g - camPrev[i+1]) + Math.abs(b - camPrev[i+2]);
+          if (diff > 48) {
+            mx += x; my += y; mCnt++;
+            if (isSkin) smCnt++;
+          }
+        }
+      }
+    }
+    let tx = null, ty = null;
+    if (mCnt > 10 && sCnt > 12) {
+      tx = ((mx / mCnt) * 0.55 + (sx / sCnt) * 0.45) / 64;
+      ty = ((my / mCnt) * 0.55 + (sy / sCnt) * 0.45) / 48;
+    } else if (mCnt > 10) {
+      tx = (mx / mCnt) / 64; ty = (my / mCnt) / 48;
+    } else if (sCnt > 16) {
+      tx = (sx / sCnt) / 64; ty = (sy / sCnt) / 48;
+    }
+    if (tx !== null) {
+      // 如果横屏下摄像头返回的是竖屏帧 (videoHeight > videoWidth)，自动矫正坐标系
+      let hx = tx, hy = ty;
+      if (camVideo.videoHeight > camVideo.videoWidth) {
+        hx = ty;
+        hy = 1 - tx;
+      }
+      // 镜像水平方向，大幅放大转向灵敏度
+      const nx = 1 - hx;
+      camTrackX = Math.max(-160, Math.min(160, (nx - 0.5) * 420));
+      camTrackY = Math.max(-65, Math.min(65, (hy - 0.5) * 200));
+      camHasTarget = true;
+    }
+    // 仅保留静音视线追踪（camTrackX/Y），不再基于像素差误报伸手/挥手语音
+    camPrevSkinCnt = sCnt;
+    camPrev = new Uint8ClampedArray(cur);
+  } catch (e) {}
+}, 100);
+
+async function fetchPresence() {
+  try {
+    const j = await (await fetch('/api/presence', { cache: 'no-store' })).json();
+    if (!j || typeof j.idle_sec !== 'number') return;
+    P = j;
+    const now = performance.now();
+    // 1. 刚回到桌前：开心迎接 + 按需开启 25 秒前置摄像头追脸
+    if (j.return_ts && j.return_ts !== seenReturnTs) {
+      if (seenReturnTs !== 0) {
+        eyeWelcomeUntil = now + 3600;
+        wakeFrontCamera(25000);
+      }
+      seenReturnTs = j.return_ts;
+    }
+    // 1.5 连续久坐满 1 小时：像素小猫端水杯出来提醒喝水休息！
+    if (j.hydrate_ts && j.hydrate_ts !== seenHydrateTs) {
+      if (seenHydrateTs !== 0 || j.seated_min >= 60) {
+        hydrateActive = true;
+      }
+      seenHydrateTs = j.hydrate_ts;
+    }
+    if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
+    if (j.deep_sleep) {
+      hydrateActive = false;
+      stopFrontCamera();
+    }
+    // 2. 正在说话/拍手：顺延互动时间，如果在猫眼态且距上次开摄像头 > 35s，按需开 25 秒看你说话
+    if (j.talking) {
+      if (scene === 'camp') {
+        lastInteract = now;
+        if (now - lastNoteAt > 900) {
+          lastNoteAt = now;
+          noteList.push({ x: W * 0.31 + (Math.random() - 0.5) * 30, y: H * 0.48, vy: -0.75, life: 1 });
+        }
+      } else if (scene === 'eyes' && now - lastCamAutoAt > 35000) {
+        lastCamAutoAt = now;
+        wakeFrontCamera(25000);
+      }
+    }
+  } catch (e) {}
+}
+fetchPresence();
+setInterval(fetchPresence, 800);
+
+// ===== 小橘子语音助手状态轮询（字幕同步，Mac mini 扬声器实时发声）+ 按需单帧识物抓拍 =====
+let V = { phase: 'idle', text: '', utterance_id: 0, ts: 0 };
+let seenUtteranceId = 0;
+let voiceSubHideAt = 0;
+let seenVisionReqId = '';
+let visionBusy = false;
+let visionScanUntil = 0;
+let visionShutterAt = 0;
+
+async function captureVisionFrame(reqId, camera = 'user') {
+  if (visionBusy || !reqId) return;
+  visionBusy = true;
+  visionScanUntil = performance.now() + 4000;
+  let vStream = null;
+  let vEl = null;
+  try {
+    // 避免与低清追脸流冲突：先释放追脸摄像头并留 120ms 给 Android Camera2 HAL 回收
+    if (camStream) {
+      stopFrontCamera();
+      await new Promise(r => setTimeout(r, 120));
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('浏览器不支持摄像头采集');
+    }
+    const facing = (camera === 'environment') ? 'environment' : 'user';
+    try {
+      vStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facing, width: { ideal: 1024 }, height: { ideal: 768 } },
+        audio: false,
+      });
+    } catch (e1) {
+      vStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facing },
+        audio: false,
+      });
+    }
+    vEl = document.createElement('video');
+    vEl.srcObject = vStream;
+    vEl.muted = true;
+    vEl.playsInline = true;
+    await vEl.play();
+    // 等待自动曝光/对焦稳定（约 450ms）
+    for (let i = 0; i < 15; i++) {
+      if (vEl.readyState >= 2 && vEl.videoWidth > 0) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    await new Promise(r => setTimeout(r, 420));
+    const vw = vEl.videoWidth || 640;
+    const vh = vEl.videoHeight || 480;
+    const maxSide = 960;
+    const scale = Math.min(1, maxSide / Math.max(vw, vh));
+    const tw = Math.max(160, Math.round(vw * scale));
+    const th = Math.max(120, Math.round(vh * scale));
+    const snap = document.createElement('canvas');
+    snap.width = tw;
+    snap.height = th;
+    snap.getContext('2d').drawImage(vEl, 0, 0, tw, th);
+    const dataUrl = snap.toDataURL('image/jpeg', 0.82);
+    const b64 = dataUrl.includes(',') ? dataUrl.split(',', 2)[1] : dataUrl;
+    visionShutterAt = performance.now();
+    // 拍完立刻关灯/断流，确保隐私与零功耗
+    vStream.getTracks().forEach(tr => tr.stop());
+    vStream = null;
+    if (vEl) { try { vEl.pause(); vEl.srcObject = null; } catch (e) {} vEl = null; }
+    await fetch('/api/vision/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: reqId, image_b64: b64, mime_type: 'image/jpeg', width: tw, height: th }),
+    });
+  } catch (err) {
+    try {
+      await fetch('/api/vision/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: reqId, error: String(err && err.message ? err.message : err) }),
+      });
+    } catch (e2) {}
+  } finally {
+    if (vStream) { try { vStream.getTracks().forEach(tr => tr.stop()); } catch (e) {} }
+    if (vEl) { try { vEl.pause(); vEl.srcObject = null; } catch (e) {} }
+    visionBusy = false;
+  }
+}
+
+async function fetchVoiceState() {
+  try {
+    const j = await (await fetch('/api/voice_state', { cache: 'no-store' })).json();
+    if (!j || !j.phase) return;
+    V = j;
+    if (j.phase === 'speaking' && j.utterance_id && j.utterance_id !== seenUtteranceId) {
+      seenUtteranceId = j.utterance_id;
+      voiceSubHideAt = performance.now() + Math.max(5500, (j.text || '').length * 240 + 2500);
+    }
+    if (j.vision_req && j.vision_req.id && j.vision_req.id !== seenVisionReqId && !visionBusy) {
+      seenVisionReqId = j.vision_req.id;
+      captureVisionFrame(j.vision_req.id, j.vision_req.camera || 'user');
+    }
+  } catch (e) {}
+}
+setInterval(fetchVoiceState, 350);
+
+function isVoiceStageActive(t) {
+  return V.phase === 'listening' || V.phase === 'looking' || V.phase === 'thinking' || V.phase === 'speaking' || (t < voiceSubHideAt && !!V.text);
+}
+
+function wrapVoiceLines(text, maxW, maxLines) {
+  const lines = [];
+  let cur = '';
+  for (const ch of String(text || '')) {
+    const nxt = cur + ch;
+    if (ctx.measureText(nxt).width > maxW && cur) {
+      lines.push(cur);
+      cur = ch;
+      if (lines.length >= maxLines) break;
+    } else {
+      cur = nxt;
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  else if (cur && lines.length === maxLines) lines[maxLines - 1] = lines[maxLines - 1].slice(0, -1) + '…';
+  return lines;
+}
+
+function drawVoiceStage(t) {
+  const phase = V.phase === 'listening' ? 'listening'
+    : (V.phase === 'looking' ? 'looking'
+    : (V.phase === 'thinking' ? 'thinking' : 'speaking'));
+  const cx = W * 0.5;
+  const cy = H * 0.34;
+  const micNorm = Math.max(0.08, Math.min(1.0, ((Number(P.sound_db) || -58) + 56) / 30));
+  const talkAmp = phase === 'listening'
+    ? (0.28 + micNorm * 0.72)
+    : (phase === 'speaking' ? (0.45 + 0.45 * Math.abs(Math.sin(t * 0.011))) : 0.25);
+
+  // 状态配色（与待机猫眼 & Vision Pro 同套现代赛博极光色系）
+  const pal = phase === 'looking'
+    ? { main: '#4dffb5', end: '#0ea5e9', aura1: 'rgba(77, 255, 181, 0.26)', aura2: 'rgba(56, 189, 248, 0.22)', text: '#a7f3d0' }
+    : phase === 'thinking'
+    ? { main: '#a78bfa', end: '#4f46e5', aura1: 'rgba(139, 92, 246, 0.30)', aura2: 'rgba(56, 189, 248, 0.22)', text: '#e0e7ff' }
+    : phase === 'speaking'
+    ? { main: '#fbbf24', end: '#ea580c', aura1: 'rgba(251, 191, 36, 0.26)', aura2: 'rgba(56, 189, 248, 0.20)', text: '#fef3c7' }
+    : { main: '#29e3ff', end: '#0077ff', aura1: 'rgba(41, 227, 255, 0.28)', aura2: 'rgba(99, 102, 241, 0.22)', text: '#bae6fd' };
+
+  ctx.save();
+
+  // 1. Apple Intelligence 风格屏幕四周极淡流光边缘（柔光呼吸，不抢主体）
+  const edgeA = 0.22 + 0.16 * Math.sin(t * 0.004) + (phase === 'listening' ? micNorm * 0.22 : 0.10);
+  ctx.save();
+  ctx.globalAlpha = Math.min(0.65, edgeA);
+  ctx.shadowColor = pal.main;
+  ctx.shadowBlur = 24;
+  ctx.strokeStyle = pal.main;
+  ctx.lineWidth = 2.5;
+  roundRect(6, 6, W - 12, H - 12, 22);
+  ctx.stroke();
+  ctx.restore();
+
+  // 2. 猫眼背后的 Vision Pro 同款流动极光环（两团径向柔光旋转混合，零硬边）
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const orbitR = phase === 'thinking' ? 74 : 58;
+  const spd = phase === 'thinking' ? 0.0032 : 0.0016;
+  const o1x = cx + Math.cos(t * spd) * orbitR;
+  const o1y = cy + Math.sin(t * spd) * (orbitR * 0.42);
+  const g1 = ctx.createRadialGradient(o1x, o1y, 10, o1x, o1y, Math.min(W * 0.32, 220));
+  g1.addColorStop(0, pal.aura1);
+  g1.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, W, H * 0.72);
+
+  const o2x = cx - Math.cos(t * spd * 0.85) * orbitR;
+  const o2y = cy - Math.sin(t * spd * 0.85) * (orbitR * 0.42);
+  const g2 = ctx.createRadialGradient(o2x, o2y, 10, o2x, o2y, Math.min(W * 0.30, 205));
+  g2.addColorStop(0, pal.aura2);
+  g2.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, W, H * 0.72);
+  ctx.restore();
+
+  // 3. 无缝延续的高颜值现代大猫眼（与待机页同一套渲染语言）
+  const ew = Math.min(W * 0.145, 118);
+  const eh = Math.min(H * 0.34, 128);
+  const gap = ew * 1.46;
+  const blink = (t % 4200) > 4060 ? 0.12 : 1.0;
+  const bobY = phase === 'speaking' ? Math.sin(t * 0.012) * 3.5 : Math.sin(t * 0.0035) * 2.5;
+  const gazeX = phase === 'looking' ? Math.sin(t * 0.008) * 14 : (phase === 'thinking' ? Math.sin(t * 0.0025) * 10 : 0);
+  const gazeY = phase === 'thinking' ? -10 : (phase === 'listening' ? 2 : 0);
+
+  [-1, 1].forEach(side => {
+    const ex = cx + side * gap * 0.56;
+    const ey = cy + bobY;
+    const h = eh * blink * (phase === 'speaking' ? 0.90 : 1.0);
+    const w = ew;
+    const rad = Math.min(w * 0.42, h * 0.48);
+
+    ctx.save();
+    ctx.shadowColor = pal.main;
+    ctx.shadowBlur = phase === 'listening' ? (26 + micNorm * 16) : 28;
+    const eg = ctx.createLinearGradient(ex, ey - h / 2, ex, ey + h / 2);
+    eg.addColorStop(0, '#ffffff');
+    eg.addColorStop(0.18, pal.main);
+    eg.addColorStop(1, pal.end);
+    ctx.fillStyle = eg;
+    roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+    ctx.fill();
+
+    if (h > 30) {
+      ctx.save();
+      roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+      ctx.clip();
+      ctx.shadowBlur = 0;
+      // 细腻光学扫描纹
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.12)';
+      for (let sy = ey - h / 2; sy < ey + h / 2; sy += 6) ctx.fillRect(ex - w / 2, sy, w, 1.8);
+      if (phase === 'looking') {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.fillRect(ex - w / 2, ey - h / 2 + ((t * 0.24) % h), w, 3.5);
+      }
+      // 深邃大瞳孔 + 灵动双高光
+      const pRadX = w * (phase === 'listening' ? 0.27 : 0.24);
+      const pRadY = h * (phase === 'listening' ? 0.29 : 0.26);
+      const pupX = ex + gazeX;
+      const pupY = ey + gazeY;
+      const pg = ctx.createRadialGradient(pupX, pupY, 2, pupX, pupY, Math.max(pRadX, pRadY));
+      pg.addColorStop(0, '#02060c');
+      pg.addColorStop(0.78, '#041224');
+      pg.addColorStop(1, 'rgba(4, 18, 36, 0.2)');
+      ctx.fillStyle = pg;
+      ctx.beginPath();
+      ctx.ellipse(pupX, pupY, pRadX, pRadY, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.beginPath();
+      ctx.arc(pupX - pRadX * 0.35, pupY - pRadY * 0.34, Math.max(3.5, pRadX * 0.27), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.beginPath();
+      ctx.arc(pupX + pRadX * 0.26, pupY + pRadY * 0.28, Math.max(2, pRadX * 0.13), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 说话时底部柔和笑眼弧遮罩（温柔弯眼质感）
+    if (phase === 'speaking' && h > 40) {
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = '#000000';
+      ctx.beginPath();
+      ctx.ellipse(ex, ey + h * 0.56, w * 0.54, h * 0.24, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  });
+
+  // 识物模式专属光学快门脉冲环
+  if (phase === 'looking') {
+    const ringR = Math.min(W, H) * 0.32;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(77, 255, 181, 0.45)';
+    ctx.lineWidth = 2;
+    const rot = t * 0.002;
+    ctx.beginPath(); ctx.arc(cx, cy, ringR, rot, rot + Math.PI * 0.45); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, ringR, rot + Math.PI, rot + Math.PI * 1.45); ctx.stroke();
+    if (visionShutterAt && (t - visionShutterAt) < 420) {
+      const sp = (t - visionShutterAt) / 420;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - sp) * 0.85})`;
+      ctx.lineWidth = 3 * (1 - sp) + 1;
+      ctx.beginPath(); ctx.arc(cx, cy, ringR * (0.6 + sp * 0.7), 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 4. Apple Siri 风格多层渐变液态极光声浪（半透明渐变填充波峰 + 霓虹边缘丝带 + 中心微光轴）
+  const waveY = H * 0.59;
+  const waveW = Math.min(W * 0.72, 520);
+  const waveLeft = cx - waveW * 0.5;
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+
+  // 中心极细渐变光轴
+  const axisG = ctx.createLinearGradient(waveLeft, waveY, waveLeft + waveW, waveY);
+  axisG.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
+  axisG.addColorStop(0.25, pal.aura1);
+  axisG.addColorStop(0.5, 'rgba(255, 255, 255, 0.45)');
+  axisG.addColorStop(0.75, pal.aura2);
+  axisG.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+  ctx.strokeStyle = axisG;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(waveLeft, waveY);
+  ctx.lineTo(waveLeft + waveW, waveY);
+  ctx.stroke();
+
+  // 4 层叠加液态渐变填充声浪（上下镜像柔光山峰 + 发光丝带脊线）
+  const layers = phase === 'speaking'
+    ? [
+        { c1: 'rgba(251, 191, 36, 0.44)', c2: 'rgba(249, 115, 22, 0.24)', edge: '#fde68a', amp: 26 * talkAmp, f1: 0.020, f2: 0.037, sp: 0.0082, ph: 0.0 },
+        { c1: 'rgba(56, 189, 248, 0.36)', c2: 'rgba(99, 102, 241, 0.20)', edge: '#7dd3fc', amp: 20 * talkAmp, f1: 0.026, f2: 0.015, sp: -0.0068, ph: 1.7 },
+        { c1: 'rgba(244, 114, 182, 0.30)', c2: 'rgba(168, 85, 247, 0.16)', edge: '#f9a8d4', amp: 15 * talkAmp, f1: 0.031, f2: 0.021, sp: 0.0105, ph: 3.1 },
+      ]
+    : [
+        { c1: 'rgba(41, 227, 255, 0.46)', c2: 'rgba(59, 130, 246, 0.24)', edge: '#67e8f9', amp: 28 * talkAmp, f1: 0.019, f2: 0.035, sp: 0.0085, ph: 0.0 },
+        { c1: 'rgba(129, 140, 248, 0.38)', c2: 'rgba(168, 85, 247, 0.20)', edge: '#c4b5fd', amp: 22 * talkAmp, f1: 0.025, f2: 0.014, sp: -0.0065, ph: 1.8 },
+        { c1: 'rgba(236, 72, 153, 0.30)', c2: 'rgba(56, 189, 248, 0.16)', edge: '#f472b6', amp: 16 * talkAmp, f1: 0.032, f2: 0.022, sp: 0.0110, ph: 3.4 },
+        { c1: 'rgba(255, 255, 255, 0.24)', c2: 'rgba(186, 230, 253, 0.10)', edge: '#ffffff', amp: 10 * talkAmp, f1: 0.040, f2: 0.018, sp: -0.0095, ph: 4.9 },
+      ];
+
+  layers.forEach(ly => {
+    const ptsTop = [];
+    const ptsBot = [];
+    for (let x = 0; x <= waveW; x += 6) {
+      const u = x / waveW;
+      const env = Math.pow(Math.sin(u * Math.PI), 1.65); // 两端丝滑归零
+      const h1 = Math.sin(x * ly.f1 + t * ly.sp + ly.ph);
+      const h2 = Math.cos(x * ly.f2 - t * ly.sp * 0.72 + ly.ph * 0.6);
+      const mag = (0.35 + 0.65 * Math.abs(h1 * 0.65 + h2 * 0.35)) * ly.amp * env;
+      const shift = Math.sin(x * ly.f1 * 0.6 + t * ly.sp * 0.8 + ly.ph) * ly.amp * 0.22 * env;
+      ptsTop.push([waveLeft + x, waveY - mag + shift]);
+      ptsBot.push([waveLeft + x, waveY + mag * 0.78 + shift]);
+    }
+    // 闭合半透明渐变液态声浪体
+    ctx.beginPath();
+    ptsTop.forEach(([px, py], i) => { if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+    for (let i = ptsBot.length - 1; i >= 0; i--) ctx.lineTo(ptsBot[i][0], ptsBot[i][1]);
+    ctx.closePath();
+    const fillG = ctx.createLinearGradient(waveLeft, waveY - ly.amp, waveLeft + waveW, waveY + ly.amp);
+    fillG.addColorStop(0.0, 'rgba(0, 0, 0, 0)');
+    fillG.addColorStop(0.25, ly.c1);
+    fillG.addColorStop(0.55, ly.c2);
+    fillG.addColorStop(0.80, ly.c1);
+    fillG.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = fillG;
+    ctx.fill();
+
+    // 顶部锐利发光丝带边缘
+    ctx.beginPath();
+    ptsTop.forEach(([px, py], i) => { if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+    const edgeG = ctx.createLinearGradient(waveLeft, waveY, waveLeft + waveW, waveY);
+    edgeG.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
+    edgeG.addColorStop(0.2, ly.edge);
+    edgeG.addColorStop(0.8, ly.edge);
+    edgeG.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+    ctx.strokeStyle = edgeG;
+    ctx.lineWidth = 1.6;
+    ctx.shadowColor = ly.edge;
+    ctx.shadowBlur = 10;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  });
+  ctx.restore();
+
+  // 5. 极简无框居中字幕区（与流体声波层次分明）
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (phase === 'listening' || phase === 'looking' || phase === 'thinking') {
+    const defLbl = phase === 'looking' ? '正在睁眼看看…' : (phase === 'listening' ? '我在听，请说…' : '小橘子思考中…');
+    const label = (V.text && V.text.trim()) ? V.text.trim() : defLbl;
+    ctx.fillStyle = pal.text;
+    ctx.font = '600 19px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillText(label, cx, H * 0.78);
+  } else if (V.text) {
+    ctx.font = '500 18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const lines = wrapVoiceLines(V.text, Math.min(640, W - 72), 3);
+    const startY = H * 0.78 - ((lines.length - 1) * 28) * 0.5;
+    ctx.fillStyle = '#f8fafc';
+    lines.forEach((ln, idx) => ctx.fillText(ln, cx, startY + idx * 28));
+  }
+  ctx.restore();
+}
+
+// ===== 小橘子音乐播放纯黑 OLED 舞台（左侧/上方戴耳机猫眼 + 右侧/下方曲目/频谱/触控） =====
+let M = { state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0 };
+let musicBtns = [];
+let musicPausedAt = 0;
+const MUSIC_PAUSE_HIDE_MS = 20000;
+let coverImg = new Image();
+let loadedCoverId = 0;
+let coverReady = false;
+coverImg.onload = () => { coverReady = true; };
+coverImg.onerror = () => { coverReady = false; };
+
+async function fetchMusicState() {
+  try {
+    const j = await (await fetch('/api/music_state', { cache: 'no-store' })).json();
+    if (j && j.state) {
+      const wasActive = isMusicStageActive();
+      M = j;
+      if (j.state === 'paused') {
+        if (!musicPausedAt) musicPausedAt = performance.now();
+      } else {
+        musicPausedAt = 0;
+      }
+      if (wasActive && !isMusicStageActive()) {
+        scene = 'eyes';
+      }
+      if (j.has_cover && j.cover_id && j.cover_id !== loadedCoverId) {
+        loadedCoverId = j.cover_id;
+        coverReady = false;
+        coverImg.src = '/api/music_cover?v=' + encodeURIComponent(j.cover_id);
+      } else if (!j.has_cover) {
+        loadedCoverId = 0;
+        coverReady = false;
+      }
+    }
+  } catch (e) {}
+}
+setInterval(fetchMusicState, 900);
+fetchMusicState();
+
+let liveBeat = { energy: 0, beat: 0, bands: [], ts: 0 };
+let dispBars = new Array(18).fill(0.14);
+let barFloor = new Array(18).fill(0.02);
+let barCeil = new Array(18).fill(0.25);
+let lowBeatAvg = 0.15;
+let smoothBeat = 0;
+let smoothEnergy = 0.2;
+let partyEnergy = 0;
+async function pollLiveBeat() {
+  try {
+    if (isMusicStageActive() && M.state === 'playing') {
+      const j = await (await fetch('/api/live_beat', { cache: 'no-store' })).json();
+      if (j && typeof j.energy === 'number') liveBeat = j;
+    }
+  } catch (e) {}
+  setTimeout(pollLiveBeat, 45);
+}
+pollLiveBeat();
+
+function isMusicStageActive() {
+  if (M.state === 'playing' || M.state === 'voice_paused') return true;
+  if (M.state === 'paused') {
+    if (!musicPausedAt) musicPausedAt = performance.now();
+    const active = (performance.now() - musicPausedAt) < MUSIC_PAUSE_HIDE_MS;
+    if (!active && scene !== 'eyes') scene = 'eyes';
+    return active;
+  }
+  return false;
+}
+
+function sendMusicCmd(action) {
+  if (action === 'pause') { M.state = 'paused'; musicPausedAt = performance.now(); }
+  else if (action === 'resume') { M.state = 'playing'; M.ts = Date.now() / 1000; musicPausedAt = 0; }
+  else if (action === 'stop') { M.state = 'stopped'; musicPausedAt = 0; }
+  fetch('/api/music_cmd', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  }).catch(() => {});
+}
+
+function fmtSec(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+
+function findLyricIndex(lyrics, elapsedSec) {
+  if (!Array.isArray(lyrics) || !lyrics.length) return -1;
+  let idx = -1;
+  for (let i = 0; i < lyrics.length; i++) {
+    if (Number(lyrics[i][0]) <= elapsedSec + 0.15) idx = i;
+    else break;
+  }
+  return idx;
+}
+
+let musicCatHit = null;
+let musicCatReactUntil = 0;
+let musicCatReactMode = 'shy';
+const musicBurstParticles = [];
+
+function triggerMusicCatReact(tx, ty) {
+  const now = performance.now();
+  musicCatReactMode = (musicCatReactMode === 'shy') ? 'wink' : 'shy';
+  musicCatReactUntil = now + 1800;
+  const syms = ['♪', '♫', '✦', '♥'];
+  const cols = ['#ff8a3d', '#29e3ff', '#fb7185', '#fef08a'];
+  for (let i = 0; i < 10; i++) {
+    const ang = (Math.PI * 2 * i) / 10 + (Math.random() - 0.5) * 0.35;
+    const spd = 1.4 + Math.random() * 2.0;
+    musicBurstParticles.push({
+      x: tx, y: ty,
+      vx: Math.cos(ang) * spd,
+      vy: Math.sin(ang) * spd - 1.2,
+      life: 1,
+      sym: syms[i % syms.length],
+      col: cols[i % cols.length],
+    });
+  }
+}
+
+function getMusicBeat(M, elapsed, isPlaying) {
+  if (!isPlaying) return { energy: 0.12, beat: 0, bands: null, real: false };
+  if (liveBeat.ts && (Date.now() / 1000 - Number(liveBeat.ts)) < 1.2 && Array.isArray(liveBeat.bands) && liveBeat.bands.length >= 9) {
+    const low = ((Number(liveBeat.bands[0] || 0) + Number(liveBeat.bands[1] || 0)) / 200);
+    lowBeatAvg = lowBeatAvg * 0.90 + low * 0.10;
+    const kickDelta = Math.max(0, (low - lowBeatAvg) * 10.0);
+    const rawBeat = Math.max(Number(liveBeat.beat || 0) / 100, kickDelta);
+    const rawEnergy = Math.max(0.08, Math.min(1, Number(liveBeat.energy || 0) / 100));
+    smoothEnergy += (rawEnergy - smoothEnergy) * 0.22;
+    smoothBeat += (Math.min(1, rawBeat) - smoothBeat) * (rawBeat > smoothBeat ? 0.35 : 0.12);
+    const instantParty = Math.min(1, smoothEnergy * 0.65 + smoothBeat * 0.85);
+    partyEnergy += (instantParty - partyEnergy) * (instantParty > partyEnergy ? 0.08 : 0.025);
+    return {
+      energy: smoothEnergy,
+      beat: smoothBeat,
+      party: partyEnergy,
+      bands: liveBeat.bands,
+      real: true,
+    };
+  }
+  if (Array.isArray(M.energy) && M.energy.length > 4) {
+    const dt = Math.max(0.05, Number(M.energy_dt) || 0.1);
+    const fIdx = Math.max(0, Math.min(M.energy.length - 1, elapsed / dt));
+    const i0 = Math.floor(fIdx);
+    const i1 = Math.min(M.energy.length - 1, i0 + 1);
+    const frac = fIdx - i0;
+    const cur = ((M.energy[i0] * (1 - frac)) + (M.energy[i1] * frac)) / 100;
+    let sum = 0, cnt = 0;
+    for (let k = Math.max(0, i0 - 4); k <= Math.min(M.energy.length - 1, i0 + 2); k++) {
+      sum += M.energy[k] / 100;
+      cnt++;
+    }
+    const avg = cnt ? (sum / cnt) : cur;
+    const beat = Math.max(0, Math.min(1, (cur - avg) * 3.8 + cur * 0.28));
+    return { energy: Math.max(0.15, Math.min(1, cur)), beat, bands: null, real: true };
+  }
+  return { energy: 0.55, beat: 0.35, bands: null, real: false };
+}
+
+function getBarHeights(bars, t, isPlaying, beatObj) {
+  const out = new Array(bars);
+  for (let i = 0; i < bars; i++) {
+    let target = 0.10;
+    if (isPlaying) {
+      if (beatObj && Array.isArray(beatObj.bands) && beatObj.bands.length >= 9) {
+        const fPos = (i / Math.max(1, bars - 1)) * (beatObj.bands.length - 1);
+        const b0 = Math.floor(fPos);
+        const b1 = Math.min(beatObj.bands.length - 1, b0 + 1);
+        const fr = fPos - b0;
+        const val = (beatObj.bands[b0] * (1 - fr) + beatObj.bands[b1] * fr) / 100;
+        barFloor[i] += (val - barFloor[i]) * (val < barFloor[i] ? 0.15 : 0.02);
+        barCeil[i] += (val - barCeil[i]) * (val > barCeil[i] ? 0.40 : 0.04);
+        if (barFloor[i] > barCeil[i] - 0.04) barFloor[i] = Math.max(0.0, barCeil[i] - 0.04);
+        if (barCeil[i] < barFloor[i] + 0.04) barCeil[i] = Math.min(1.0, barFloor[i] + 0.04);
+        const norm = Math.max(0, Math.min(1, (val - barFloor[i]) / Math.max(0.04, barCeil[i] - barFloor[i])));
+        const baseTarget = Math.max(0.08, Math.min(1.0, 0.08 + 0.92 * Math.pow(norm, 1.35)));
+        target = Math.max(0.08, Math.min(1.0, baseTarget * (0.94 + 0.06 * Math.sin(t * 0.013 + i * 0.7))));
+      } else {
+        const rawWave = 0.25 + 0.75 * Math.abs(Math.sin(t * 0.0085 + i * 0.65) * Math.cos(t * 0.0038 + i * 0.35));
+        target = (beatObj && beatObj.real)
+          ? Math.min(1.0, (0.18 + beatObj.energy * 0.55 + beatObj.beat * 0.35) * (0.55 + 0.55 * rawWave))
+          : rawWave;
+      }
+    }
+    dispBars[i] = dispBars[i] + (target - dispBars[i]) * (target > dispBars[i] ? 0.24 : 0.10);
+    out[i] = dispBars[i];
+  }
+  return out;
+}
+
+function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
+  const react = t < musicCatReactUntil;
+  const bEn = beatObj ? beatObj.energy : 0.4;
+  const bHit = beatObj ? beatObj.beat : 0.2;
+  const party = isPlaying && !react && beatObj && (beatObj.party || 0) > 0.56;
+  const bob = react
+    ? Math.sin(t * 0.022) * (u * 0.55)
+    : (isPlaying ? (Math.sin(t * (party ? 0.011 : 0.0065)) * (u * (party ? 0.45 : 0.28 + bEn * 0.32)) - bHit * u * (party ? 1.05 : 0.75)) : Math.sin(t * 0.0025) * (u * 0.15));
+  const cy0 = cy + bob;
+  musicCatHit = { x: cx - u * 7.2, y: cy0 - u * 9.5, w: u * 14.4, h: u * 13.5 };
+  const pulse = isPlaying ? (0.45 + 0.55 * Math.max(bHit, 0.5 + 0.5 * Math.sin(t * 0.009))) : 0.2;
+  const partyCols = ['#29e3ff', '#fb7185', '#ffe57f', '#a78bfa'];
+  const bandCol = party ? partyCols[Math.floor(t / 320) % partyCols.length] : '#ff8a3d';
+
+  ctx.save();
+  // 1. 像素耳机头梁（快歌蹦迪时随节拍炫彩变色）
+  ctx.strokeStyle = bandCol;
+  ctx.lineWidth = Math.max(4, u * 0.78);
+  ctx.lineCap = 'round';
+  ctx.shadowColor = bandCol;
+  ctx.shadowBlur = isPlaying ? (party ? 16 : 10) * pulse : 3;
+  ctx.beginPath();
+  ctx.arc(cx, cy0 - u * 0.2, u * 5.6, Math.PI * 1.07, Math.PI * 1.93);
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#ffd8a8';
+  ctx.lineWidth = Math.max(2, u * 0.22);
+  ctx.beginPath();
+  ctx.arc(cx, cy0 - u * 0.2, u * 5.8, Math.PI * 1.2, Math.PI * 1.8);
+  ctx.stroke();
+
+  // 2. 左右发光耳罩
+  for (const side of [-1, 1]) {
+    const ex = cx + side * u * 5.8 - u * 0.8;
+    const ey = cy0 - u * 1.7;
+    ctx.fillStyle = '#181e29';
+    ctx.fillRect(ex, ey, u * 1.6, u * 3.4);
+    ctx.strokeStyle = isPlaying ? '#ff8a3d' : '#64748b';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(ex, ey, u * 1.6, u * 3.4);
+    // 耳罩中心律动光条
+    ctx.fillStyle = isPlaying ? `rgba(41, 227, 255, ${0.45 + 0.55 * pulse})` : '#475569';
+    ctx.fillRect(ex + u * 0.45, ey + u * 0.8, u * 0.7, u * 1.8);
+  }
+
+  // 3. 中间小橘子的大眼睛（听歌摇摆 + 偶尔眨眼 + 点击隐藏表情）
+  const blink = (t % 3800) > 3680;
+  const eyeCol = react ? (musicCatReactMode === 'shy' ? '#fb7185' : '#4dffb5') : (isPlaying ? '#29e3ff' : '#fbbf24');
+  const eyeW = u * 1.95;
+  const eyeH = (!isPlaying || blink) ? u * 0.55 : u * 2.05;
+  const eyeY = cy0 - eyeH * 0.5 - u * 0.35;
+  const lookX = isPlaying ? Math.sin(t * 0.0022) * (u * 0.28) : 0;
+
+  ctx.shadowColor = eyeCol;
+  ctx.shadowBlur = (isPlaying || react) ? 16 : 8;
+  if (react && musicCatReactMode === 'shy') {
+    // 害羞月牙笑眼 ^ ^
+    ctx.strokeStyle = eyeCol;
+    ctx.lineWidth = Math.max(2.5, u * 0.48);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx - u * 2.1, cy0 - u * 0.1, u * 0.95, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + u * 2.1, cy0 - u * 0.1, u * 0.95, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  } else if (react && musicCatReactMode === 'wink') {
+    // 俏皮眨单眼 > □
+    ctx.strokeStyle = eyeCol;
+    ctx.lineWidth = Math.max(2.5, u * 0.48);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx - u * 2.9, cy0 - u * 0.9);
+    ctx.lineTo(cx - u * 1.3, cy0 - u * 0.35);
+    ctx.lineTo(cx - u * 2.9, cy0 + u * 0.2);
+    ctx.stroke();
+    ctx.fillStyle = eyeCol;
+    ctx.fillRect(cx + u * 1.15, eyeY, eyeW, eyeH);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(cx + u * 1.4, eyeY + u * 0.25, u * 0.45, u * 0.45);
+  } else {
+    ctx.fillStyle = eyeCol;
+    ctx.fillRect(cx - u * 3.1, eyeY, eyeW, eyeH);
+    ctx.fillRect(cx + u * 1.15, eyeY, eyeW, eyeH);
+    ctx.shadowBlur = 0;
+
+    if (isPlaying && !blink) {
+      ctx.fillStyle = '#030c18';
+      ctx.fillRect(cx - u * 2.4 + lookX, eyeY + u * 0.5, u * 0.75, u * 0.85);
+      ctx.fillRect(cx + u * 1.85 + lookX, eyeY + u * 0.5, u * 0.75, u * 0.85);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(cx - u * 2.85, eyeY + u * 0.25, u * 0.42, u * 0.42);
+      ctx.fillRect(cx + u * 1.4, eyeY + u * 0.25, u * 0.42, u * 0.42);
+    }
+    if (party) {
+      // 快歌蹦迪模式：戴上霓虹像素墨镜 + 四周蹦迪星点
+      ctx.fillStyle = '#090d16';
+      ctx.fillRect(cx - u * 3.5, eyeY - u * 0.1, u * 2.7, u * 1.85);
+      ctx.fillRect(cx + u * 0.8, eyeY - u * 0.1, u * 2.7, u * 1.85);
+      ctx.fillRect(cx - u * 0.8, eyeY + u * 0.4, u * 1.6, u * 0.45);
+      ctx.strokeStyle = bandCol;
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(cx - u * 3.5, eyeY - u * 0.1, u * 2.7, u * 1.85);
+      ctx.strokeRect(cx + u * 0.8, eyeY - u * 0.1, u * 2.7, u * 1.85);
+      // 镜片斜向亮光
+      ctx.fillStyle = 'rgba(255,255,255,0.65)';
+      ctx.fillRect(cx - u * 3.0, eyeY + u * 0.15, u * 0.55, u * 0.35);
+      ctx.fillRect(cx + u * 1.3, eyeY + u * 0.15, u * 0.55, u * 0.35);
+      // 强鼓点四周霓虹像素光点
+      if (bHit > 0.28) {
+        for (let k = 0; k < 4; k++) {
+          const ang = t * 0.008 + k * Math.PI * 0.5;
+          const sr = u * (6.8 + bHit * 2.0);
+          ctx.fillStyle = partyCols[k % partyCols.length];
+          ctx.fillRect(Math.round(cx + Math.cos(ang) * sr), Math.round(cy0 + Math.sin(ang) * sr * 0.72), 4, 4);
+        }
+      }
+    }
+  }
+  if (react) {
+    // 害羞红晕腮红
+    ctx.fillStyle = 'rgba(251, 113, 133, 0.55)';
+    ctx.fillRect(cx - u * 3.9, cy0 + u * 1.1, u * 1.1, u * 0.55);
+    ctx.fillRect(cx + u * 2.8, cy0 + u * 1.1, u * 1.1, u * 0.55);
+  }
+
+  // 4. 小粉鼻 + 轻哼小嘴
+  ctx.fillStyle = '#ff8a80';
+  ctx.fillRect(cx - u * 0.45, cy0 + u * 1.35, u * 0.9, u * 0.55);
+  if (isPlaying) {
+    ctx.fillStyle = '#fb7185';
+    const mw = u * (0.6 + 0.3 * Math.abs(Math.sin(t * 0.01)));
+    ctx.fillRect(cx - mw * 0.5, cy0 + u * 2.05, mw, u * 0.45);
+  }
+
+  // 5. 飘浮像素音符
+  if (isPlaying) {
+    const notes = ['♪', '♫', '♪'];
+    ctx.font = `700 ${Math.round(u * 1.5)}px -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    for (let i = 0; i < 3; i++) {
+      const p = ((t * 0.00055 + i * 0.33) % 1);
+      const nx = cx + (i - 1) * u * 3.8 + Math.sin(t * 0.004 + i) * u * 0.6;
+      const ny = cy0 - u * (5.8 + p * 3.6);
+      ctx.fillStyle = i % 2 === 0 ? `rgba(255, 138, 61, ${1 - p})` : `rgba(41, 227, 255, ${1 - p})`;
+      ctx.fillText(notes[i], nx, ny);
+    }
+  }
+  for (let i = musicBurstParticles.length - 1; i >= 0; i--) {
+    const pt = musicBurstParticles[i];
+    pt.x += pt.vx;
+    pt.y += pt.vy;
+    pt.vy += 0.04;
+    pt.life -= 0.025;
+    if (pt.life <= 0) { musicBurstParticles.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, pt.life);
+    ctx.fillStyle = pt.col;
+    ctx.font = `700 ${Math.round(u * 1.6)}px -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(pt.sym, pt.x, pt.y);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawRoundedCover(cx, top, size, isPlaying) {
+  const x = cx - size * 0.5;
+  const r = Math.max(10, size * 0.08);
+  ctx.save();
+  ctx.shadowColor = isPlaying ? '#ff8a3d' : '#334155';
+  ctx.shadowBlur = isPlaying ? 18 : 6;
+  ctx.beginPath();
+  ctx.moveTo(x + r, top);
+  ctx.arcTo(x + size, top, x + size, top + size, r);
+  ctx.arcTo(x + size, top + size, x, top + size, r);
+  ctx.arcTo(x, top + size, x, top, r);
+  ctx.arcTo(x, top, x + size, top, r);
+  ctx.closePath();
+  ctx.fillStyle = '#0f172a';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.save();
+  ctx.clip();
+  ctx.drawImage(coverImg, x, top, size, size);
+  ctx.restore();
+  ctx.strokeStyle = isPlaying ? 'rgba(255,138,61,0.65)' : 'rgba(148,163,184,0.3)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawMusicIcon(type, cx, cy, s, primary) {
+  ctx.save();
+  if (primary) {
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, s * 1.45, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.fillStyle = primary ? '#f8fafc' : (type === 'stop' ? '#64748b' : '#cbd5e1');
+  if (type === 'pause') {
+    const bw = s * 0.28, bh = s * 1.05, gap = s * 0.28;
+    ctx.fillRect(cx - gap * 0.5 - bw, cy - bh * 0.5, bw, bh);
+    ctx.fillRect(cx + gap * 0.5, cy - bh * 0.5, bw, bh);
+  } else if (type === 'resume') {
+    const r = s * 0.62;
+    ctx.beginPath();
+    ctx.moveTo(cx - r * 0.55, cy - r * 0.9);
+    ctx.lineTo(cx + r * 0.95, cy);
+    ctx.lineTo(cx - r * 0.55, cy + r * 0.9);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'prev') {
+    const h = s * 0.85, barW = s * 0.18;
+    ctx.fillRect(cx - s * 0.55, cy - h * 0.5, barW, h);
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.25, cy);
+    ctx.lineTo(cx + s * 0.55, cy - h * 0.5);
+    ctx.lineTo(cx + s * 0.55, cy + h * 0.5);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'next') {
+    const h = s * 0.85, barW = s * 0.18;
+    ctx.fillRect(cx + s * 0.37, cy - h * 0.5, barW, h);
+    ctx.beginPath();
+    ctx.moveTo(cx + s * 0.25, cy);
+    ctx.lineTo(cx - s * 0.55, cy - h * 0.5);
+    ctx.lineTo(cx - s * 0.55, cy + h * 0.5);
+    ctx.closePath();
+    ctx.fill();
+  } else if (type === 'stop') {
+    const sz = s * 0.72;
+    ctx.fillRect(cx - sz * 0.5, cy - sz * 0.5, sz, sz);
+  }
+  ctx.restore();
+}
+
+let lastLyricKey = '';
+let lyricSwitchT = 0;
+
+function drawTopLyrics(M, elapsed, W, H, driftX, driftY, t) {
+  if (!Array.isArray(M.lyrics) || !M.lyrics.length) return;
+  const lIdx = findLyricIndex(M.lyrics, elapsed);
+  const curTxt = lIdx >= 0 ? String(M.lyrics[lIdx][1] || '') : '♪ ♪ ♪';
+  const prevTxt = lIdx > 0 ? String(M.lyrics[lIdx - 1][1] || '') : '';
+  const nextTxt = (lIdx + 1 < M.lyrics.length) ? String(M.lyrics[lIdx + 1][1] || '') : '';
+
+  const key = (M.title || '') + '|' + lIdx;
+  if (key !== lastLyricKey) {
+    lastLyricKey = key;
+    lyricSwitchT = t;
+  }
+  const p = Math.min(1, Math.max(0, (t - lyricSwitchT) / 360));
+  const ease = 1 - Math.pow(1 - p, 3);
+  const slideY = (1 - ease) * 16;
+
+  const cx = W * 0.5 + driftX;
+  const topY = (W >= H ? Math.max(24, H * 0.08) : Math.max(36, H * 0.055)) + driftY;
+  const maxW = Math.min(W * 0.86, 680);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, topY - 18, W, 56);
+  ctx.clip();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  if (p < 1 && prevTxt) {
+    ctx.globalAlpha = (1 - ease) * 0.55;
+    ctx.font = '500 14px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(wrapVoiceLines(prevTxt, maxW, 1)[0] || '', cx, topY - 16 * ease);
+  }
+
+  ctx.globalAlpha = 0.25 + 0.75 * ease;
+  ctx.font = '600 16px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.fillStyle = '#fef3c7';
+  ctx.fillText(wrapVoiceLines(curTxt, maxW, 1)[0] || '', cx, topY + slideY);
+
+  if (nextTxt) {
+    ctx.globalAlpha = 0.55;
+    ctx.font = '400 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(wrapVoiceLines(nextTxt, maxW, 1)[0] || '', cx, topY + 21 + slideY * 0.6);
+  }
+  ctx.restore();
+}
+
+function drawMusicStage(t) {
+  const isPlaying = M.state === 'playing';
+  const driftX = Math.sin(t * 0.00018) * 10;
+  const driftY = Math.cos(t * 0.00013) * 6;
+  const landscape = W >= H;
+  musicBtns = [];
+
+  ctx.save();
+  // 计算实时进度
+  const nowSec = Date.now() / 1000;
+  const dur = Math.max(0, Number(M.duration) || 0);
+  let elapsed = Math.max(0, Number(M.elapsed) || 0);
+  if (isPlaying && M.ts) elapsed += Math.max(0, nowSec - Number(M.ts));
+  if (dur > 0) elapsed = Math.min(dur, elapsed);
+  const ratio = dur > 0 ? clamp01(elapsed / dur) : 0;
+
+  const hasLyrics = Array.isArray(M.lyrics) && M.lyrics.length > 0;
+  if (hasLyrics) {
+    drawTopLyrics(M, elapsed, W, H, driftX, driftY, t);
+  }
+
+  const beatObj = getMusicBeat(M, elapsed, isPlaying);
+
+  if (landscape) {
+    const u = Math.max(7, Math.floor(H / 34));
+    const lcx = W * 0.25 + driftX;
+    if (M.has_cover && coverReady) {
+      const covSize = Math.min(H * 0.48, W * 0.27);
+      const covTop = (H - covSize) * 0.5 + H * 0.04 + driftY;
+      drawRoundedCover(lcx, covTop, covSize, isPlaying);
+      drawHeadphoneEyes(lcx, covTop - u * 1.1, Math.max(5.2, u * 0.65), isPlaying, t, beatObj);
+    } else {
+      drawHeadphoneEyes(lcx, H * 0.50 + driftY, u, isPlaying, t, beatObj);
+    }
+
+    const rx = W * 0.47 + driftX;
+    const rw = W * 0.47;
+    ctx.font = '700 23px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const titleLines = wrapVoiceLines(M.title || '未知曲目', rw, 2);
+    const maxBh = Math.min(46, Math.max(24, H * 0.13));
+    const safeTop = hasLyrics ? (Math.max(24, H * 0.08) + 36) : 12;
+    const blockH = 7 + 32 + (titleLines.length * 29 + 6) + 28 + maxBh + 22 + 46 + 20;
+    const centerY = hasLyrics ? (safeTop + H - 10) * 0.5 : H * 0.5;
+    let y = Math.max(safeTop + 10, centerY - blockH * 0.5 + 7) + driftY;
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = isPlaying ? '#ff8a3d' : '#94a3b8';
+    const qInfo = M.queue_len ? `  ${M.index || 1} / ${M.queue_len}` : '';
+    ctx.fillText((isPlaying ? '♪ NOW PLAYING' : '⏸ PAUSED') + qInfo, rx, y);
+
+    y += 32;
+    ctx.font = '700 23px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    titleLines.forEach((ln, idx) => ctx.fillText(ln, rx, y + idx * 29));
+    y += titleLines.length * 29 + 6;
+
+    ctx.font = '500 15px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    const sub = [M.artist, M.album].filter(Boolean).join(' · ') || 'Navidrome 曲库';
+    const subLines = wrapVoiceLines(sub, rw, 1);
+    ctx.fillText(subLines[0] || '', rx, y);
+    y += 28;
+
+    // 18 根律动频谱柱（真实 FFT 频段实时映射，低频在左、人声在中、高频在右）
+    const bars = 18;
+    const gap = 4;
+    const bw = Math.max(6, Math.floor((rw - (bars - 1) * gap) / bars));
+    const baseY = y + maxBh;
+    const barVals = getBarHeights(bars, t, isPlaying, beatObj);
+    for (let i = 0; i < bars; i++) {
+      const bh = Math.max(4, maxBh * barVals[i]);
+      ctx.fillStyle = i % 3 === 0 ? '#29e3ff' : '#ff8a3d';
+      ctx.fillRect(rx + i * (bw + gap), baseY - bh, bw, bh);
+    }
+    y = baseY + 22;
+
+    // 进度条
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(rx, y, rw, 4);
+    ctx.fillStyle = '#ff8a3d';
+    ctx.fillRect(rx, y, rw * ratio, 4);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 12px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(fmtSec(elapsed), rx, y + 16);
+    ctx.textAlign = 'right';
+    ctx.fillText(dur > 0 ? fmtSec(dur) : '--:--', rx + rw, y + 16);
+    y += 46;
+
+    // 4 个极简纯矢量触控按键（无 Emoji、无刺眼橙圈）
+    const acts = [
+      { action: 'prev' },
+      { action: isPlaying ? 'pause' : 'resume', primary: true },
+      { action: 'next' },
+      { action: 'stop' },
+    ];
+    const step = rw / acts.length;
+    acts.forEach((b, idx) => {
+      const bx = rx + step * (idx + 0.5);
+      const by = y;
+      drawMusicIcon(b.action, bx, by, b.primary ? 14 : 13, !!b.primary);
+      musicBtns.push({ x: bx - 30, y: by - 28, w: 60, h: 56, action: b.action });
+    });
+  } else {
+    // 竖屏布局
+    const u = Math.max(7, Math.floor(W / 32));
+    const pcx = W * 0.5 + driftX;
+    if (M.has_cover && coverReady) {
+      const covSize = Math.min(W * 0.42, H * 0.22);
+      const covTop = (hasLyrics ? H * 0.18 : H * 0.16) + driftY;
+      drawRoundedCover(pcx, covTop, covSize, isPlaying);
+      drawHeadphoneEyes(pcx, covTop - u * 0.9, Math.max(5.0, u * 0.60), isPlaying, t, beatObj);
+    } else {
+      drawHeadphoneEyes(pcx, (hasLyrics ? H * 0.28 : H * 0.26) + driftY, u, isPlaying, t, beatObj);
+    }
+
+    const rw = Math.min(W - 48, 360);
+    const rx = (W - rw) * 0.5 + driftX;
+    let y = H * 0.48 + driftY;
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 13px -apple-system, sans-serif';
+    ctx.fillStyle = isPlaying ? '#ff8a3d' : '#94a3b8';
+    const qInfo = M.queue_len ? `  ${M.index || 1} / ${M.queue_len}` : '';
+    ctx.fillText((isPlaying ? '♪ NOW PLAYING' : '⏸ PAUSED') + qInfo, W * 0.5 + driftX, y);
+
+    y += 30;
+    ctx.font = '700 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    const titleLines = wrapVoiceLines(M.title || '未知曲目', rw, 2);
+    titleLines.forEach((ln, idx) => ctx.fillText(ln, W * 0.5 + driftX, y + idx * 28));
+    y += titleLines.length * 28 + 6;
+
+    ctx.font = '500 14px -apple-system, sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    const sub = [M.artist, M.album].filter(Boolean).join(' · ') || 'Navidrome 曲库';
+    ctx.fillText(wrapVoiceLines(sub, rw, 1)[0] || '', W * 0.5 + driftX, y);
+    y += 28;
+
+    const bars = 16;
+    const gap = 5;
+    const bw = Math.max(6, Math.floor((rw - (bars - 1) * gap) / bars));
+    const maxBh = 36;
+    const baseY = y + maxBh;
+    const barVals = getBarHeights(bars, t, isPlaying, beatObj);
+    for (let i = 0; i < bars; i++) {
+      const bh = Math.max(4, maxBh * barVals[i]);
+      ctx.fillStyle = i % 3 === 0 ? '#29e3ff' : '#ff8a3d';
+      ctx.fillRect(rx + i * (bw + gap), baseY - bh, bw, bh);
+    }
+    y = baseY + 22;
+
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(rx, y, rw, 4);
+    ctx.fillStyle = '#ff8a3d';
+    ctx.fillRect(rx, y, rw * ratio, 4);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 12px ui-monospace, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(fmtSec(elapsed), rx, y + 16);
+    ctx.textAlign = 'right';
+    ctx.fillText(dur > 0 ? fmtSec(dur) : '--:--', rx + rw, y + 16);
+    y += 52;
+
+    const acts = [
+      { action: 'prev' },
+      { action: isPlaying ? 'pause' : 'resume', primary: true },
+      { action: 'next' },
+      { action: 'stop' },
+    ];
+    const step = rw / acts.length;
+    acts.forEach((b, idx) => {
+      const bx = rx + step * (idx + 0.5);
+      const by = y;
+      drawMusicIcon(b.action, bx, by, b.primary ? 15 : 14, !!b.primary);
+      musicBtns.push({ x: bx - 32, y: by - 30, w: 64, h: 60, action: b.action });
+    });
+  }
+  ctx.restore();
+}
+
+// ===== 一镜到底连续动画引擎（猫眼 -> 显形大猫 -> 缩小 -> 跑到右边 -> 拉出监控屏）=====
+const IDLE_LOCK_MS = 45000;
+const PAGE_CYCLE_MS = 12000;
+const params = new URLSearchParams(location.search);
+const urlView = params.get('view');
+const urlPage = params.get('page');
+const forceWeather = params.get('weather');
+const forcePhase = params.get('phase');
+const forceLate = params.get('late') === '1';
+const forceFirework = params.get('firework') === '1';
+const forcePomo = params.get('pomo') === '1';
+const forcePeek = params.get('peek') === '1';
+let demoPomoStartedAt = forcePomo ? (Date.now() / 1000) : 0;
+
+function getActivePomo() {
+  const p = D.pomodoro;
+  if (p && p.active && p.ends_at > Date.now() / 1000) return p;
+  if (forcePomo) {
+    const dur = 1500;
+    return {
+      active: true,
+      label: '专注',
+      duration: dur,
+      started_at: demoPomoStartedAt,
+      ends_at: demoPomoStartedAt + dur,
+    };
+  }
+  return null;
+}
+
+function isPomoActive() {
+  return !!getActivePomo();
+}
+
+const POMO_PEEK_INTERVAL_SEC = 300; // 每隔 5 分钟（300 秒）猫眼出来偷偷看一眼钟
+const POMO_PEEK_DUR_MS = 6400;      // 一次完整“探头偷看 -> 盯钟 -> 瞥一眼主人 -> 缩回暗处”时长
+let pomoPeek = {
+  active: false,
+  startAt: 0,
+  side: -1,
+  yOff: 0,
+  pomoKey: '',
+  lastBucket: 0,
+  lastSide: 1,
+};
+
+function triggerPomoPeek(t, preferredSide = 0) {
+  pomoPeek.active = true;
+  pomoPeek.startAt = t;
+  pomoPeek.side = preferredSide || (-pomoPeek.lastSide);
+  pomoPeek.lastSide = pomoPeek.side;
+  pomoPeek.yOff = (Math.random() * 2 - 1) * Math.min(30, H * 0.09);
+}
+
+function updatePomoPeek(t, pomo) {
+  if (!pomo) {
+    pomoPeek.active = false;
+    pomoPeek.pomoKey = '';
+    pomoPeek.lastBucket = 0;
+    return;
+  }
+  const dur = Math.max(1, pomo.duration || 1500);
+  const startedAt = pomo.started_at || (pomo.ends_at - dur);
+  const elapsed = Math.max(0, Date.now() / 1000 - startedAt);
+  const bucket = Math.floor(elapsed / POMO_PEEK_INTERVAL_SEC);
+  const key = `${Math.round(startedAt)}_${Math.round(pomo.ends_at || 0)}_${dur}`;
+  if (pomoPeek.pomoKey !== key) {
+    pomoPeek.pomoKey = key;
+    pomoPeek.lastBucket = bucket;
+    if (forcePeek) triggerPomoPeek(t);
+  } else if (bucket > pomoPeek.lastBucket) {
+    pomoPeek.lastBucket = bucket;
+    if (!pomoPeek.active) triggerPomoPeek(t);
+  }
+  if (pomoPeek.active && (t - pomoPeek.startAt) >= POMO_PEEK_DUR_MS) {
+    pomoPeek.active = false;
+  }
+}
+
+function getPomoClockGeom(driftX = 0, driftY = 0) {
+  const pr = Math.min(W * 0.18, H * 0.31, 114);
+  const sc = pr / 44;
+  const bezel = 6 * sc;
+  const px = W * 0.5 + driftX * 0.4;
+  const py = H * 0.5 + 4 * sc + driftY * 0.4;
+  return { px, py, pr, bezel, sc };
+}
+
+function easeOutCubic(x) { const c = clamp01(x); return 1 - Math.pow(1 - c, 3); }
+let lastHourCue = new Date().getHours();
+let fireworkUntil = forceFirework ? (performance.now() + 9000) : 0;
+let lastFireworkBurstAt = 0;
+const fireworks = [];
+
+function spawnFireworkBurst(cx, cy) {
+  const cols = ['#ff8a3d', '#29e3ff', '#ff6b9d', '#ffe57f', '#4dffb5'];
+  const col = cols[Math.floor(Math.random() * cols.length)];
+  for (let i = 0; i < 16; i++) {
+    const a = (Math.PI * 2 * i) / 16 + (Math.random() - 0.5) * 0.25;
+    const spd = 1.2 + Math.random() * 2.1;
+    fireworks.push({ x: cx, y: cy, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 0.6, life: 1, col, sz: (i % 3 === 0) ? 4 : 3 });
+  }
+}
+
+function tickHourEasterEgg(t, maxX, maxY) {
+  const now = new Date();
+  const hr = now.getHours();
+  if (hr !== lastHourCue && now.getMinutes() === 0 && now.getSeconds() < 15) {
+    lastHourCue = hr;
+    fireworkUntil = t + 9000;
+  } else if (hr !== lastHourCue) {
+    lastHourCue = hr;
+  }
+  if (t < fireworkUntil && t - lastFireworkBurstAt > 850) {
+    lastFireworkBurstAt = t;
+    spawnFireworkBurst(maxX * (0.18 + Math.random() * 0.64), maxY * (0.16 + Math.random() * 0.28));
+  }
+  for (let i = fireworks.length - 1; i >= 0; i--) {
+    const fw = fireworks[i];
+    fw.x += fw.vx;
+    fw.y += fw.vy;
+    fw.vy += 0.035;
+    fw.life -= 0.018;
+    if (fw.life <= 0) { fireworks.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, fw.life);
+    ctx.fillStyle = fw.col;
+    ctx.fillRect(Math.floor(fw.x), Math.floor(fw.y), fw.sz, fw.sz);
+    ctx.restore();
+  }
+}
+
+// scene: 'eyes' | 'opening'（一镜到底变猫拉出监控） | 'camp' | 'closing'（收回监控变回猫眼）
+let scene = (urlView === 'camp') ? 'camp' : 'eyes';
+let seqStart = 0;
+let seqDur = 3200; // 自动演出 3.4 秒悠闲电影感；手动单点 1.8 秒干脆利落
+let autoBrief = false;
+let panelPage = urlPage !== null ? (+urlPage % 3) : 0;
+let approvalBtns = [];
+let followupBtn = null;
+let lastPageFlip = performance.now();
+let lastInteract = performance.now();
+let lastTapT = 0;
+let nextAutoShowAt = performance.now() + 1800000; // 每 30 分钟自动演一次一镜到底
+
+function easeInOut(x) { return x < 0.5 ? 2*x*x : 1 - Math.pow(-2*x + 2, 2)/2; }
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+
+function triggerOpenSequence(isAuto) {
+  if (scene !== 'eyes') return;
+  scene = 'opening';
+  seqStart = performance.now();
+  seqDur = isAuto ? 5800 : 4200;
+  autoBrief = !!isAuto;
+  nextAutoShowAt = seqStart + 1800000;
+}
+
+function triggerCloseSequence() {
+  if (scene !== 'camp') return;
+  scene = 'closing';
+  seqStart = performance.now();
+  seqDur = 3600;
+}
+
+function wakeToCamp(isAuto = false) { triggerOpenSequence(isAuto); }
+function sleepToEyes() { triggerCloseSequence(); }
+
+const ptr = { down: false, x: 0, y: 0, startX: 0, startY: 0 };
+let eyeDragMode = '';
+let eyePatUntil = 0, eyePatScore = 0, lastPatX = 0, lastPatEventAt = 0;
+const patParticles = [];
+let eyeTappedPomo = false;
+function onDown(x, y) {
+  ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
+  eyeTappedEye = false;
+  eyeTappedPomo = false;
+  eyeDragMode = '';
+  if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
+    if (isPomoActive()) {
+      const g = getPomoClockGeom();
+      if (Math.hypot(x - g.px, y - g.py) <= g.pr + g.bezel + 22) {
+        eyeTappedPomo = true;
+      }
+    } else if (checkEyePoke(x, y, true)) {
+      eyeTappedEye = true;
+      eyeDragMode = 'poke';
+    } else if (y < H * 0.42) {
+      eyeDragMode = 'pat';
+      lastPatX = x;
+      eyePatScore = 0;
+    } else {
+      eyeDragMode = 'laser';
+    }
+  }
+}
+function onMove(x, y) {
+  if (!ptr.down) return;
+  ptr.x = x; ptr.y = y;
+  if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
+    if (eyeDragMode === 'poke') {
+      checkEyePoke(x, y, false);
+    } else if (eyeDragMode === 'pat') {
+      const step = Math.abs(x - lastPatX);
+      lastPatX = x;
+      eyePatScore += step;
+      if (eyePatScore > 34) {
+        const now = performance.now();
+        eyePatUntil = now + 2200;
+        if (patParticles.length < 12 && Math.random() < 0.45) {
+          patParticles.push({
+            x: x + (Math.random() - 0.5) * 32,
+            y: y - 4,
+            vy: -1.1 - Math.random() * 0.7,
+            ch: Math.random() < 0.65 ? '♥' : '♪',
+            col: Math.random() < 0.5 ? '#fb7185' : '#ff8a3d',
+            until: now + 1100,
+          });
+        }
+        if (now - lastPatEventAt > 3600) {
+          lastPatEventAt = now;
+          sendPetEvent('pat_head', 1);
+        }
+      }
+    }
+  }
+}
+function onUp(x, y) {
+  if (!ptr.down) return;
+  ptr.down = false;
+  eyeDragMode = '';
+  const dx = x - ptr.startX, dy = y - ptr.startY;
+  if (Math.abs(dx) < 24 && Math.abs(dy) < 24) {
+    const now = performance.now();
+    const isDouble = (now - lastTapT) < 320;
+    lastTapT = now;
+    if (P.approval && P.approval.id) {
+      for (const b of approvalBtns) {
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          const aid = P.approval.id;
+          P.approval = null;
+          fetch('/api/approval/decide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: aid, decision: b.decision }),
+          }).catch(() => {});
+          return;
+        }
+      }
+      return;
+    }
+    if (followupBtn && x >= followupBtn.x && x <= followupBtn.x + followupBtn.w && y >= followupBtn.y && y <= followupBtn.y + followupBtn.h) {
+      P.followup_hint = null;
+      followupBtn = null;
+      sendPetEvent('agent_followup', 1);
+      return;
+    }
+    if (hydrateActive) {
+      // 点一下屏幕关闭喝水提醒
+      hydrateActive = false;
+      return;
+    }
+    if (isMusicStageActive()) {
+      for (const b of musicBtns) {
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          sendMusicCmd(b.action);
+          return;
+        }
+      }
+      if (musicCatHit && x >= musicCatHit.x && x <= musicCatHit.x + musicCatHit.w && y >= musicCatHit.y && y <= musicCatHit.y + musicCatHit.h) {
+        triggerMusicCatReact(x, y);
+      }
+      return;
+    }
+    if (scene === 'eyes') {
+      if (now < eyeBlackoutUntil) {
+        return;
+      }
+      if (isPomoActive() && eyeTappedPomo) {
+        triggerPomoPeek(now);
+        return;
+      }
+      if (isDouble) {
+        wakeFrontCamera(25000);
+        eyeWelcomeUntil = now + 1200;
+        eyePokeUntil = 0;
+        eyePokeCount = 0;
+      } else if (!eyeTappedEye) {
+        triggerOpenSequence(false);
+      }
+    } else if (scene === 'camp') {
+      lastInteract = now;
+      if (isDouble) {
+        triggerCloseSequence();
+      } else if (x < W * 0.48) {
+        const s = Math.max(4, Math.floor(Math.min(W / 135, H / 64)));
+        const gy = Math.floor(H * 0.75);
+        const catX = Math.floor(W * 0.30 + catJumpX);
+        if (Math.abs(x - (catX + s * 2)) < s * 5.5 && y > gy + catJumpY - s * 11.5 && y < gy + catJumpY + s * 2) {
+          pokePixelCat(x);
+        } else {
+          petPixelCat();
+        }
+      } else {
+        panelPage = (panelPage + 1) % 3;
+        lastPageFlip = now;
+      }
+    }
+  } else if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (isMusicStageActive()) {
+      sendMusicCmd(dx < 0 ? 'next' : 'prev');
+    } else if (scene === 'eyes') triggerOpenSequence(false);
+    else if (scene === 'camp') triggerCloseSequence();
+  }
+}
+
+function mapPt(cx, cy) {
+  return PORTRAIT_ROT ? [PHYS_H - cy, cx] : [cx, cy];
+}
+let seenTouch = false;
+canvas.addEventListener('touchstart', e => { seenTouch = true; const t = e.touches[0]; onDown(...mapPt(t.clientX, t.clientY)); }, { passive: true });
+canvas.addEventListener('touchmove', e => { const t = e.touches[0]; onMove(...mapPt(t.clientX, t.clientY)); }, { passive: true });
+canvas.addEventListener('touchend', e => { const t = e.changedTouches[0]; onUp(...mapPt(t.clientX, t.clientY)); }, { passive: true });
+canvas.addEventListener('mousedown', e => { if (!seenTouch) onDown(...mapPt(e.clientX, e.clientY)); });
+canvas.addEventListener('mousemove', e => { if (!seenTouch) onMove(...mapPt(e.clientX, e.clientY)); });
+canvas.addEventListener('mouseup', e => { if (!seenTouch) onUp(...mapPt(e.clientX, e.clientY)); });
+
+function nowInfo() {
+  const n = new Date();
+  const h = n.getHours() + n.getMinutes() / 60;
+  let phase = 'night';
+  if (h >= 6 && h < 8.5) phase = 'dawn';
+  else if (h >= 8.5 && h < 17) phase = 'day';
+  else if (h >= 17 && h < 19.25) phase = 'dusk';
+  if (forcePhase) phase = forcePhase;
+  return {
+    hm: String(n.getHours()).padStart(2, '0') + ':' + String(n.getMinutes()).padStart(2, '0'),
+    date: `${n.getMonth()+1}月${n.getDate()}日 周${'日一二三四五六'[n.getDay()]}`,
+    phase
+  };
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+// =========================================================================
+// 锁屏待机态：纯粹发光电子猫眼
+// =========================================================================
+let eyeLookX = 0, eyeLookY = 0, eyeTgtX = 0, eyeTgtY = 0, eyeNextLook = 0;
+let eyeBlinkAt = 0, eyeNextBlink = 2200, eyeMood = 'idle', eyeMoodUntil = 0;
+let eyeDodgeX = 0, eyeDodgeY = 0, eyeDodgeTgtX = 0, eyeDodgeTgtY = 0;
+let eyePokeSide = 0, eyePokeUntil = 0, eyePokeCount = 0, eyeLastPokeAt = 0, eyeTappedEye = false;
+let eyeBlackoutStart = 0, eyeBlackoutUntil = 0;
+let eyeNextYawnAt = 16000, eyeYawnUntil = 0, lastLateVoiceAt = 0;
+let eyeMouse = { active: false, state: 'scurry', x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, dir: 1, ph: 0, until: 0, nextAt: 4500, coolUntil: 0, alertUntil: 0, nextMoveAt: 0, orbitDir: 1, gazeLagX: 0, gazeLagY: 0 };
+let lastPetVoiceAt = 0;
+
+function sendPetEvent(ev, cnt = 1) {
+  const now = performance.now();
+  if (now - lastPetVoiceAt < 1100) return;
+  lastPetVoiceAt = now;
+  fetch('/api/pet_event', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event: ev, count: cnt }),
+  }).catch(() => {});
+}
+
+function checkEyePoke(px, py, isPress) {
+  const now = performance.now();
+  if (now < eyeBlackoutUntil) return true;
+  const ew = Math.min(W * 0.175, 152);
+  const eh = Math.min(H * 0.42, 168);
+  const gap = ew * 1.48;
+  const eyC = H * 0.5 + eyeLookY + eyeDodgeY;
+  const exL = W * 0.5 - gap * 0.56 + eyeLookX + eyeDodgeX;
+  const exR = W * 0.5 + gap * 0.56 + eyeLookX + eyeDodgeX;
+  const hitL = Math.abs(px - exL) < ew * 0.78 && Math.abs(py - eyC) < eh * 0.78;
+  const hitR = Math.abs(px - exR) < ew * 0.78 && Math.abs(py - eyC) < eh * 0.78;
+  if (!hitL && !hitR) return false;
+  const side = (hitL && hitR) ? (Math.abs(px - exL) <= Math.abs(px - exR) ? -1 : 1) : (hitL ? -1 : 1);
+  const exHit = side < 0 ? exL : exR;
+  let vx = exHit - px, vy = eyC - py;
+  const dist = Math.hypot(vx, vy);
+  if (dist < 10) { vx = -side; vy = -0.35; }
+  else { vx /= dist; vy /= dist; }
+  eyeDodgeTgtX = Math.max(-W * 0.22, Math.min(W * 0.22, vx * 115 - side * 26));
+  eyeDodgeTgtY = Math.max(-H * 0.18, Math.min(H * 0.18, vy * 75));
+  eyePokeSide = side;
+  eyePokeUntil = now + 950;
+  if (isPress) {
+    eyePokeCount = (now - eyeLastPokeAt < 8000) ? (eyePokeCount + 1) : 1;
+    eyeLastPokeAt = now;
+    if (eyePokeCount >= 5) {
+      eyeBlackoutStart = now + 1300;
+      eyeBlackoutUntil = now + 5300;
+    }
+  }
+  sendPetEvent('poke_eye', eyePokeCount);
+  return true;
+}
+
+function drawTaskFlashStage(t) {
+  if (!(taskFlashStartAt > 0 && activeTaskFlash)) return false;
+  const el = t - taskFlashStartAt;
+  if (el >= 6500) {
+    taskFlashStartAt = 0;
+    return false;
+  }
+  let pulse = 0;
+  if (el < 2800) {
+    if (el < 350) pulse = el / 350;
+    else if (el < 2350) pulse = 1.0;
+    else pulse = (2800 - el) / 450;
+  } else if (el >= 3150 && el < 6500) {
+    const e2 = el - 3150;
+    if (e2 < 350) pulse = e2 / 350;
+    else if (e2 < 2650) pulse = 1.0;
+    else pulse = (3350 - e2) / 700;
+  }
+  if (pulse > 0.02) {
+    const tf = activeTaskFlash;
+    const app = String(tf.app || '').toLowerCase();
+    const col = tf.status === 'error' ? '#ff3b5c'
+      : app === 'codex' ? '#22d3ee'
+      : app === 'claude' ? '#ff7b47'
+      : app === 'antigravity' ? '#4285f4'
+      : app === 'gemini' ? '#8ab4f8'
+      : app === 'doubao' ? '#60a5fa'
+      : app === 'cursor' ? '#a78bfa'
+      : app === 'workbuddy' ? '#34d399'
+      : (tf.status === 'ok' ? '#34d399' : '#29e3ff');
+    const cx = W * 0.5, cy = H * 0.44;
+    const sc = 0.92 + 0.12 * pulse;
+
+    // 1. 屏幕四周微荧光边框闪烁（余光一眼就能察觉）
+    ctx.save();
+    ctx.globalAlpha = pulse * 0.72;
+    ctx.shadowColor = col;
+    ctx.shadowBlur = 30;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 4;
+    roundRect(8, 8, W - 16, H - 16, 22);
+    ctx.stroke();
+    ctx.restore();
+
+    // 2. 居中原版官方 APP 图标 + 从里到外丝滑衰减的径向荧光渐变光晕
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, pulse * 1.15);
+    ctx.translate(cx, cy);
+    ctx.scale(sc, sc);
+
+    // 径向渐变荧光光晕（内亮外柔，自然消融到纯黑背景）
+    const glowG = ctx.createRadialGradient(0, 0, 40, 0, 0, 118);
+    glowG.addColorStop(0.0, col);
+    glowG.addColorStop(0.32, col + '99');
+    glowG.addColorStop(0.62, col + '38');
+    glowG.addColorStop(1.0, col + '00');
+    ctx.fillStyle = glowG;
+    ctx.beginPath();
+    ctx.arc(0, 0, 118, 0, Math.PI * 2);
+    ctx.fill();
+
+    const iconImg = appIconImgs[app];
+    if (iconImg && iconImg.complete && iconImg.naturalWidth > 0) {
+      if (app === 'antigravity') {
+        ctx.fillStyle = '#ffffff';
+        roundRect(-50, -50, 100, 100, 24);
+        ctx.fill();
+        ctx.drawImage(iconImg, -46, -46, 92, 92);
+      } else {
+        ctx.save();
+        roundRect(-52, -52, 104, 104, 24);
+        ctx.clip();
+        ctx.drawImage(iconImg, -56, -56, 112, 112);
+        ctx.restore();
+      }
+    } else {
+      ctx.fillStyle = 'rgba(10, 16, 30, 0.94)';
+      roundRect(-50, -50, 100, 100, 24);
+      ctx.fill();
+      ctx.fillStyle = col;
+      ctx.font = '700 40px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(tf.status === 'error' ? '✕' : tf.status === 'ok' ? '✓' : '●', 0, 14);
+    }
+    ctx.restore();
+
+    // 3. 下方简洁标题
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, pulse * 1.15);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '600 18px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    const lbl = `${tf.title || '任务完成'}` + (tf.summary ? ` · ${tf.summary}` : '');
+    ctx.fillText(lbl.slice(0, 34), cx, cy + 84);
+    ctx.restore();
+  }
+  return true;
+}
+
+function drawEyesLockscreen(t, alpha) {
+  if (alpha <= 0.01) return;
+  if (eyeBlackoutUntil > 0) {
+    if (t >= eyeBlackoutUntil) {
+      eyeBlackoutStart = 0;
+      eyeBlackoutUntil = 0;
+      eyePokeCount = 0;
+      eyeDodgeX = 0; eyeDodgeY = 0;
+      eyeDodgeTgtX = 0; eyeDodgeTgtY = 0;
+    } else if (t >= eyeBlackoutStart) {
+      return;
+    }
+  }
+  const away = !P.present;
+  const welcome = t < eyeWelcomeUntil;
+  const talking = !!P.talking;
+  const patting = t < eyePatUntil;
+  const protesting = eyeBlackoutStart > 0 && t < eyeBlackoutStart;
+  const poked = protesting || t < eyePokeUntil;
+  const nowDate = new Date();
+  const hrNow = nowDate.getHours();
+  const minNow = nowDate.getMinutes();
+  const lateNight = forceLate || (((hrNow === 23 && minNow >= 30) || (hrNow >= 0 && hrNow < 5)) && !away);
+  const workingBusy = !away && !poked && !protesting && !welcome && !patting
+    && ((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70);
+  const tired90 = !away && !welcome && !poked && !patting && !workingBusy && (Number(P.seated_min || 0) >= 90);
+  const sleepyState = lateNight || tired90;
+  if (sleepyState && !away && !welcome && !poked && !talking && !workingBusy) {
+    if (t > eyeNextYawnAt) {
+      eyeYawnUntil = t + 2400;
+      eyeNextYawnAt = t + 14000 + Math.random() * 9000;
+    }
+  }
+  const yawning = sleepyState && t < eyeYawnUntil;
+
+  if (poked) {
+    eyeDodgeX += (eyeDodgeTgtX - eyeDodgeX) * 0.30;
+    eyeDodgeY += (eyeDodgeTgtY - eyeDodgeY) * 0.30;
+  } else {
+    eyeDodgeTgtX = 0; eyeDodgeTgtY = 0;
+    eyeDodgeX += (0 - eyeDodgeX) * 0.12;
+    eyeDodgeY += (0 - eyeDodgeY) * 0.12;
+  }
+
+  if (t > eyeMoodUntil) {
+    const r = Math.random();
+    eyeMood = r < 0.56 ? 'idle' : r < 0.76 ? 'curious' : r < 0.88 ? 'scan' : 'sleepy';
+    eyeMoodUntil = t + 3400 + Math.random() * 4400;
+  }
+  const maxLookX = Math.max(120, W * 0.28);
+  const maxLookY = Math.max(50, H * 0.22);
+  const laserActive = ptr.down && scene === 'eyes' && eyeDragMode === 'laser' && !poked;
+  const pomo = getActivePomo();
+  const pomoActive = !!pomo;
+  updatePomoPeek(t, pomo);
+  // 待机小老鼠：与猫眼真正的“你追我赶”（专注番茄钟或高负载忙活期间不出来打扰）
+  if (!away && !poked && !protesting && !laserActive && !camStream && !welcome && !pomoActive && !workingBusy) {
+    if (!eyeMouse.active && t > eyeMouse.nextAt) {
+      const fromLeft = Math.random() < 0.5;
+      const topSide = Math.random() < 0.5;
+      const sx = fromLeft ? 28 : (W - 28);
+      const sy = topSide ? H * (0.14 + Math.random() * 0.10) : H * (0.78 + Math.random() * 0.10);
+      eyeMouse = {
+        active: true,
+        state: 'scurry',
+        x: sx,
+        y: sy,
+        vx: (fromLeft ? 1 : -1) * 3.2,
+        vy: 0,
+        tx: fromLeft ? W * 0.78 : W * 0.22,
+        ty: sy,
+        dir: fromLeft ? 1 : -1,
+        ph: Math.random() * 6.28,
+        until: t + 16000 + Math.random() * 5000,
+        nextAt: t + 120000 + Math.random() * 20000,
+        coolUntil: t + 1100,
+        alertUntil: 0,
+        nextMoveAt: t + 1400,
+        orbitDir: (fromLeft === topSide) ? 1 : -1,
+        gazeLagX: W * 0.5,
+        gazeLagY: H * 0.5,
+      };
+    } else if (eyeMouse.active) {
+      // 猫眼带追逐延迟的视线焦点（制造“快抓到了又被溜掉”的追赶惯性）
+      eyeMouse.gazeLagX += (eyeMouse.x - eyeMouse.gazeLagX) * 0.055;
+      eyeMouse.gazeLagY += (eyeMouse.y - eyeMouse.gazeLagY) * 0.055;
+      const gazeX = W * 0.5 + eyeLookX * 2.25;
+      const gazeY = H * 0.5 + eyeLookY * 2.25;
+      const gdx = eyeMouse.x - gazeX;
+      const gdy = eyeMouse.y - gazeY;
+      const gDist = Math.hypot(gdx, gdy);
+      const minDim = Math.min(W, H);
+
+      // 1. 险些被猫眼抓到（近距离贴脸）-> 受惊弹跳炸毛 + 180° 反向冲刺甩开猫眼！
+      if (gDist < minDim * 0.21 && t > eyeMouse.coolUntil && t < eyeMouse.until - 1400) {
+        eyeMouse.state = 'dash';
+        eyeMouse.alertUntil = t + 650;
+        eyeMouse.coolUntil = t + 1500;
+        eyeMouse.orbitDir *= -1;
+        const goRight = eyeMouse.x < W * 0.5;
+        const goBottom = eyeMouse.y < H * 0.5;
+        eyeMouse.tx = goRight ? W * (0.78 + Math.random() * 0.14) : W * (0.08 + Math.random() * 0.14);
+        eyeMouse.ty = goBottom ? H * (0.76 + Math.random() * 0.12) : H * (0.12 + Math.random() * 0.12);
+      } else if (eyeMouse.state === 'peek' && (gDist < minDim * 0.36 || t > eyeMouse.nextMoveAt) && t < eyeMouse.until - 1400) {
+        // 停下偷看时，一发现猫眼扫过来立刻拔腿就跑，不等被抓！
+        eyeMouse.state = gDist < minDim * 0.36 ? 'dash' : 'scurry';
+        const ang = Math.atan2(eyeMouse.y - H * 0.5, eyeMouse.x - W * 0.5) + eyeMouse.orbitDir * (1.25 + Math.random() * 0.6);
+        eyeMouse.tx = Math.max(36, Math.min(W - 36, W * 0.5 + Math.cos(ang) * W * 0.42));
+        eyeMouse.ty = Math.max(34, Math.min(H - 34, H * 0.5 + Math.sin(ang) * H * 0.39));
+      }
+
+      // 快到时间了，溜出屏幕
+      if (t >= eyeMouse.until - 1400 && eyeMouse.state !== 'exit') {
+        eyeMouse.state = 'exit';
+        eyeMouse.tx = eyeMouse.x < W * 0.5 ? -44 : (W + 44);
+        eyeMouse.ty = eyeMouse.y;
+      }
+
+      let dx = eyeMouse.tx - eyeMouse.x;
+      let dy = eyeMouse.ty - eyeMouse.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 22 && eyeMouse.state !== 'exit') {
+        if (gDist < minDim * 0.36) {
+          // 猫眼还紧追在后面，别停！继续沿外圈拐弯逃跑
+          const ang = Math.atan2(eyeMouse.y - H * 0.5, eyeMouse.x - W * 0.5) + eyeMouse.orbitDir * 1.35;
+          eyeMouse.tx = Math.max(36, Math.min(W - 36, W * 0.5 + Math.cos(ang) * W * 0.42));
+          eyeMouse.ty = Math.max(34, Math.min(H - 34, H * 0.5 + Math.sin(ang) * H * 0.39));
+        } else {
+          // 甩开猫眼了，短暂急刹回头挑衅偷看 0.65 秒
+          eyeMouse.state = 'peek';
+          eyeMouse.vx *= 0.35;
+          eyeMouse.vy *= 0.35;
+          eyeMouse.nextMoveAt = t + 650 + Math.random() * 550;
+          eyeMouse.dir = eyeMouse.x < W * 0.5 ? 1 : -1;
+        }
+      } else if (eyeMouse.state !== 'peek') {
+        // 视线越近跑得越快（动态追逐加速）
+        const chaseBoost = gDist < minDim * 0.42 ? 1.8 : 0;
+        const spd = (eyeMouse.state === 'dash' ? 7.8 : eyeMouse.state === 'exit' ? 6.8 : 4.6) + chaseBoost;
+        let ux = dx / Math.max(1, dist);
+        let uy = dy / Math.max(1, dist);
+        // 感知猫眼逼近时叠加背向躲避向量，真正在“躲视线”
+        if (gDist < minDim * 0.42 && eyeMouse.state !== 'exit') {
+          const push = (1 - gDist / (minDim * 0.42)) * 1.15;
+          ux += (gdx / Math.max(1, gDist)) * push;
+          uy += (gdy / Math.max(1, gDist)) * push;
+        }
+        // 绕开屏幕正中央大猫眼区域，贴着外圈灵活穿梭
+        const cxDist = Math.hypot(eyeMouse.x - W * 0.5, eyeMouse.y - H * 0.5);
+        if (cxDist < Math.min(W * 0.35, 250)) {
+          const rx = (eyeMouse.x - W * 0.5) / Math.max(1, cxDist);
+          const ry = (eyeMouse.y - H * 0.5) / Math.max(1, cxDist);
+          ux += rx * 1.35;
+          uy += ry * 1.35;
+        }
+        const nrm = Math.hypot(ux, uy) || 1;
+        ux /= nrm; uy /= nrm;
+        const tvx = ux * spd;
+        const tvy = uy * spd + Math.sin(t * 0.022 + eyeMouse.ph) * 0.7;
+        eyeMouse.vx += (tvx - eyeMouse.vx) * 0.26;
+        eyeMouse.vy += (tvy - eyeMouse.vy) * 0.26;
+        eyeMouse.x += eyeMouse.vx;
+        eyeMouse.y += eyeMouse.vy;
+        if (Math.abs(eyeMouse.vx) > 0.25) eyeMouse.dir = eyeMouse.vx >= 0 ? 1 : -1;
+        if (eyeMouse.state !== 'exit') {
+          eyeMouse.x = Math.max(28, Math.min(W - 28, eyeMouse.x));
+          eyeMouse.y = Math.max(30, Math.min(H - 30, eyeMouse.y));
+        }
+      }
+      if (t >= eyeMouse.until || eyeMouse.x < -38 || eyeMouse.x > W + 38) {
+        eyeMouse.active = false;
+        eyeMouse.nextAt = t + 120000 + Math.random() * 20000;
+        eyeBlinkAt = t;
+      }
+    }
+  } else if (laserActive || poked || pomoActive || workingBusy) {
+    eyeMouse.active = false;
+  }
+  const mouseActive = eyeMouse.active;
+  if (laserActive) {
+    eyeTgtX = Math.max(-maxLookX * 0.65, Math.min(maxLookX * 0.65, (ptr.x - W * 0.5) * 0.36));
+    eyeTgtY = Math.max(-maxLookY * 0.65, Math.min(maxLookY * 0.65, (ptr.y - H * 0.5) * 0.32));
+  } else if (mouseActive) {
+    // 猫眼盯着滞后的追逐目标，形成你追我赶的追焦拉扯感
+    eyeTgtX = Math.max(-maxLookX * 0.88, Math.min(maxLookX * 0.88, (eyeMouse.gazeLagX - W * 0.5) * 0.45));
+    eyeTgtY = Math.max(-maxLookY * 0.88, Math.min(maxLookY * 0.88, (eyeMouse.gazeLagY - H * 0.5) * 0.45));
+  } else if (camStream && camHasTarget) {
+    // 前置摄像头按需开启中：大幅度死死盯住你的脸！
+    eyeTgtX = Math.max(-maxLookX, Math.min(maxLookX, camTrackX * 1.25));
+    eyeTgtY = Math.max(-maxLookY, Math.min(maxLookY, camTrackY * 1.25));
+  } else if (away) {
+    eyeTgtX = 0; eyeTgtY = 12;
+  } else if (workingBusy && t > eyeNextLook) {
+    // 戴 VR 专注干活：居中稳重，仅在极小范围内缓慢阅读微扫视
+    eyeTgtX = (Math.random() * 2 - 1) * maxLookX * 0.14;
+    eyeTgtY = (Math.random() * 2 - 1) * maxLookY * 0.08;
+    eyeNextLook = t + 2200 + Math.random() * 1800;
+  } else if (t > eyeNextLook) {
+    eyeTgtX = (Math.random() * 2 - 1) * maxLookX;
+    eyeTgtY = (Math.random() * 2 - 1) * maxLookY;
+    eyeNextLook = t + 1800 + Math.random() * 3200;
+  }
+  const lookSpd = camStream ? 0.22 : (ptr.down ? 0.28 : (workingBusy ? 0.045 : 0.065));
+  eyeLookX += (eyeTgtX - eyeLookX) * lookSpd;
+  eyeLookY += (eyeTgtY - eyeLookY) * lookSpd;
+
+  if (t > eyeNextBlink) { eyeBlinkAt = t; eyeNextBlink = t + 2400 + Math.random() * 3600; }
+  let blink = 1;
+  const bt = t - eyeBlinkAt;
+  if (bt >= 0 && bt < 180) blink = Math.max(0.05, Math.abs(1 - bt / 90));
+
+  const severe = !D.netOk || !D.pve.ok || !D.svcOk;
+  const warn = D.alerts.length > 0;
+  const annoyed = poked && eyePokeCount >= 3 && !severe && !welcome;
+  const themePair = EYE_THEMES[eyeTheme] || EYE_THEMES.cyan;
+  const nightAmber = lateNight && !severe && !annoyed && !workingBusy && !welcome;
+  const baseCol = severe ? '#ff3b30' : welcome ? '#4dffb5' : annoyed ? '#ff6b4a' : (warn ? '#ff9f0a' : (nightAmber ? '#f59e0b' : themePair[0]));
+  const gradEnd = severe ? '#aa1111' : (warn ? '#b35c00' : (nightAmber ? '#92400e' : themePair[1]));
+  const cx = W * 0.5, cy = H * 0.5;
+  const talkBoost = talking ? Math.min(0.16, Math.max(0.03, (P.sound_db + 45) / 160)) : 0;
+  const ew = Math.min(W * 0.175, 152) * (1 + talkBoost);
+  const eh = Math.min(H * 0.42, 168) * (1 + talkBoost);
+  const gap = ew * 1.48;
+  const driftScale = workingBusy ? 0.35 : 1.0;
+  const driftX = Math.sin(t * 0.00018) * 18 * driftScale + (patting ? Math.sin(t * 0.085) * 1.4 : 0);
+  const driftY = (Math.cos(t * 0.00023) * 10 + Math.sin(t * 0.0022) * 4) * driftScale;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  if (!pomoActive) {
+  [-1, 1].forEach(side => {
+    const normX = laserActive
+      ? Math.max(-1, Math.min(1, (ptr.x - W * 0.5) / (W * 0.42)))
+      : Math.max(-1, Math.min(1, eyeLookX / maxLookX));
+    const normY = laserActive
+      ? Math.max(-1, Math.min(1, (ptr.y - H * 0.5) / (H * 0.42)))
+      : Math.max(-1, Math.min(1, eyeLookY / maxLookY));
+    // 3D 侧视透视：往哪边看，那一侧眼睛略微收窄，另一侧略微放大
+    const persp = 1 - side * normX * 0.12;
+    const ex = cx + side * gap * 0.56 + eyeLookX + eyeDodgeX + driftX;
+    const ey = cy + eyeLookY + eyeDodgeY + driftY;
+    let w = ew * persp, h = eh * blink * (1 - Math.abs(normX) * 0.06);
+    if (away) h *= 0.24;
+    else if (poked) h *= 0.78;
+    else if (yawning) h *= 0.16;
+    else if (workingBusy) h *= 0.86;
+    else if (lateNight) h *= 0.44;
+    else if (tired90) h *= 0.56;
+    else if (eyeMood === 'curious' && !talking && !welcome && !camStream) h *= (side === -1 ? 1.12 : 0.78);
+    else if (eyeMood === 'sleepy' && !talking && !welcome && !camStream) h *= 0.45;
+
+    ctx.shadowColor = baseCol; ctx.shadowBlur = talking ? 42 : 32;
+    if (!D.netOk || !D.pve.ok) {
+      ctx.strokeStyle = baseCol; ctx.lineWidth = 14; ctx.lineCap = 'round';
+      const s = ew * 0.34;
+      ctx.beginPath();
+      ctx.moveTo(ex - s, ey - s); ctx.lineTo(ex + s, ey + s);
+      ctx.moveTo(ex + s, ey - s); ctx.lineTo(ex - s, ey + s);
+      ctx.stroke();
+    } else if (poked && !welcome && (protesting || side === eyePokeSide)) {
+      // 被手指戳到的那只眼（或闭眼抗议时两只眼）：紧闭成 > < 闪躲状
+      ctx.strokeStyle = baseCol; ctx.lineWidth = 15; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      const sw = ew * 0.34, sh = eh * 0.20;
+      ctx.beginPath();
+      if (side < 0) {
+        ctx.moveTo(ex - sw, ey - sh); ctx.lineTo(ex + sw * 0.6, ey); ctx.lineTo(ex - sw, ey + sh);
+      } else {
+        ctx.moveTo(ex + sw, ey - sh); ctx.lineTo(ex - sw * 0.6, ey); ctx.lineTo(ex + sw, ey + sh);
+      }
+      ctx.stroke();
+    } else if (patting) {
+      // 摸头呼噜：幸福眯眼弧线 ^ ^ + 腮红
+      ctx.strokeStyle = '#ff9f43'; ctx.lineWidth = 15; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(ex, ey + 24, ew * 0.44, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(251, 113, 133, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(ex + side * ew * 0.16, ey + eh * 0.24, ew * 0.24, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (welcome) {
+      // 欢迎回到桌面：开心弯弯月牙眼 ^ ^
+      ctx.strokeStyle = baseCol; ctx.lineWidth = 16; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(ex, ey + 26, ew * 0.44, Math.PI * 1.14, Math.PI * 1.86); ctx.stroke();
+    } else {
+      const g = ctx.createLinearGradient(ex, ey - h / 2, ex, ey + h / 2);
+      g.addColorStop(0, '#ffffff'); g.addColorStop(0.18, baseCol); g.addColorStop(1, gradEnd);
+      ctx.fillStyle = g;
+      const rad = Math.min(w * 0.4, h * 0.48);
+      roundRect(ex - w / 2, ey - h / 2, w, h, rad); ctx.fill();
+      if (h > 36) {
+        ctx.save();
+        roundRect(ex - w / 2, ey - h / 2, w, h, rad); ctx.clip();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = 'rgba(0,0,0,0.14)';
+        for (let sy = ey - h / 2; sy < ey + h / 2; sy += 6) ctx.fillRect(ex - w / 2, sy, w, 2);
+        if (eyeMood === 'scan' || camStream) {
+          ctx.fillStyle = 'rgba(255,255,255,0.55)';
+          ctx.fillRect(ex - w / 2, ey - h / 2 + ((t * 0.22) % h), w, 4);
+        }
+        // 深邃大眼珠（瞳孔）+ 亮白双高光：在发光眼眶里大幅滚动，视线焦点一眼可见！
+        const pScale = poked ? 0.62 : (laserActive ? 1.24 : (mouseActive ? 1.15 : 1.0));
+        const pRadX = w * (camStream ? 0.27 : 0.24) * pScale;
+        const pRadY = h * (camStream ? 0.29 : 0.26) * pScale;
+        const pxOff = normX * (w * 0.32);
+        const pyOff = normY * (h * 0.28);
+        const pupX = ex + pxOff;
+        const pupY = ey + pyOff;
+
+        // 瞳孔深邃内核
+        const pg = ctx.createRadialGradient(pupX, pupY, 2, pupX, pupY, Math.max(pRadX, pRadY));
+        pg.addColorStop(0, '#02060c');
+        pg.addColorStop(0.78, '#041224');
+        pg.addColorStop(1, 'rgba(4, 18, 36, 0.2)');
+        ctx.fillStyle = pg;
+        ctx.beginPath();
+        ctx.ellipse(pupX, pupY, pRadX, pRadY, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 瞳孔上的灵动双高光点
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
+        ctx.beginPath();
+        ctx.arc(pupX - pRadX * 0.36, pupY - pRadY * 0.34, Math.max(4, pRadX * 0.28), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.65)';
+        ctx.beginPath();
+        ctx.arc(pupX + pRadX * 0.26, pupY + pRadY * 0.28, Math.max(2, pRadX * 0.13), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  });
+
+  if (annoyed || protesting) {
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ff6b4a';
+    ctx.font = '700 22px -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(protesting ? '闭眼抗议中…' : '别戳啦！', cx + eyeLookX + eyeDodgeX + driftX, cy + eyeLookY + eyeDodgeY + driftY - eh * 0.78);
+  }
+
+  if ((lateNight || tired90) && !away && !welcome && !poked && !workingBusy) {
+    // 深夜或久坐 90 分钟：眼角困倦小泪滴（打哈欠催休息）
+    const tearY = cy + eyeLookY + driftY + eh * (yawning ? 0.18 : 0.24);
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(90, 200, 250, 0.85)';
+    ctx.beginPath();
+    ctx.arc(cx + gap * 0.56 + ew * 0.36 + eyeLookX + driftX, tearY, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 1. 高负载 / AI Agent 忙活：Apple Vision Pro EyeSight 风格曲面黑玻璃 + 流动极光弥散光晕
+  if (workingBusy && !pomoActive) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    const gx = cx + eyeLookX + eyeDodgeX + driftX;
+    const gy = cy + eyeLookY + eyeDodgeY + driftY;
+    const vw = gap * 1.18 + ew * 1.38;
+    const vh = eh * 1.24;
+    const vx = gx - vw / 2;
+    const vy = gy - vh / 2;
+    const endR = vh * 0.48; // 两侧饱满圆润的胶囊弧度（绝非潜水镜直角）
+    const archTop = Math.min(18, vh * 0.10);
+    const notchW = Math.min(48, gap * 0.34);
+    const notchH = Math.min(28, vh * 0.18);
+    const pxShift = (eyeLookX / Math.max(1, maxLookX)) * 22;
+
+    function traceVisionPro(pad = 0) {
+      const x0 = vx - pad, y0 = vy - pad, w = vw + pad * 2, h = vh + pad * 2;
+      const r = endR + pad * 0.7;
+      ctx.beginPath();
+      ctx.moveTo(x0 + r, y0);
+      // 顶部柔和微凸曲面
+      ctx.quadraticCurveTo(gx, y0 - archTop, x0 + w - r, y0);
+      // 右侧完整平滑大圆弧
+      ctx.bezierCurveTo(x0 + w + 10, y0, x0 + w + 10, y0 + h, x0 + w - r * 0.92, y0 + h);
+      // 底部流畅平滑过渡到鼻梁拱
+      ctx.bezierCurveTo(gx + notchW * 1.4, y0 + h + 2, gx + notchW * 0.85, y0 + h - notchH, gx, y0 + h - notchH);
+      ctx.bezierCurveTo(gx - notchW * 0.85, y0 + h - notchH, gx - notchW * 1.4, y0 + h + 2, x0 + r * 0.92, y0 + h);
+      // 左侧完整平滑大圆弧
+      ctx.bezierCurveTo(x0 - 10, y0 + h, x0 - 10, y0, x0 + r, y0);
+      ctx.closePath();
+    }
+
+    // A. 烟熏黑曜石半透明曲面黑玻璃层（真正压住里面的猫眼，营造隔着一层深色曲面黑玻璃的纵深质感）
+    traceVisionPro(0);
+    const tintG = ctx.createRadialGradient(gx + pxShift * 0.3, gy - vh * 0.08, vh * 0.12, gx, gy, vw * 0.56);
+    tintG.addColorStop(0.0, 'rgba(0, 4, 12, 0.40)');
+    tintG.addColorStop(0.58, 'rgba(0, 3, 10, 0.62)');
+    tintG.addColorStop(0.86, 'rgba(2, 6, 18, 0.84)');
+    tintG.addColorStop(1.0, 'rgba(0, 2, 8, 0.94)');
+    ctx.fillStyle = tintG;
+    ctx.fill();
+
+    // B. 玻璃内部：EyeSight 流动极光 + 高反差曲面棚拍反光（烟熏黑底上才显高级玻璃通透感）
+    ctx.save();
+    traceVisionPro(0);
+    ctx.clip();
+
+    ctx.globalCompositeOperation = 'screen';
+    const a1x = gx + Math.sin(t * 0.0014) * (vw * 0.28) + pxShift;
+    const a1y = gy + Math.cos(t * 0.0011) * (vh * 0.22);
+    const aur1 = ctx.createRadialGradient(a1x, a1y, 8, a1x, a1y, vw * 0.38);
+    aur1.addColorStop(0.0, 'rgba(56, 189, 248, 0.38)');
+    aur1.addColorStop(0.45, 'rgba(59, 130, 246, 0.18)');
+    aur1.addColorStop(1.0, 'rgba(59, 130, 246, 0)');
+    ctx.fillStyle = aur1;
+    ctx.fillRect(vx - 20, vy - archTop - 10, vw + 40, vh + archTop + 20);
+
+    const a2x = gx - Math.cos(t * 0.0012) * (vw * 0.26) - pxShift * 0.5;
+    const a2y = gy - Math.sin(t * 0.0015) * (vh * 0.20);
+    const aur2 = ctx.createRadialGradient(a2x, a2y, 8, a2x, a2y, vw * 0.36);
+    aur2.addColorStop(0.0, 'rgba(139, 92, 246, 0.36)');
+    aur2.addColorStop(0.48, 'rgba(99, 102, 241, 0.15)');
+    aur2.addColorStop(1.0, 'rgba(99, 102, 241, 0)');
+    ctx.fillStyle = aur2;
+    ctx.fillRect(vx - 20, vy - archTop - 10, vw + 40, vh + archTop + 20);
+
+    // 曲面黑玻璃上方大面积棚拍天光柔反光（让黑玻璃呈现逼真 3D 弧面厚度）
+    ctx.globalCompositeOperation = 'source-over';
+    const domeRefl = ctx.createLinearGradient(gx, vy - archTop, gx, gy + vh * 0.12);
+    domeRefl.addColorStop(0.0, 'rgba(255, 255, 255, 0.26)');
+    domeRefl.addColorStop(0.32, 'rgba(226, 232, 240, 0.10)');
+    domeRefl.addColorStop(0.68, 'rgba(255, 255, 255, 0.01)');
+    domeRefl.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = domeRefl;
+    ctx.beginPath();
+    ctx.ellipse(gx + pxShift * 0.35, vy + vh * 0.06, vw * 0.52, vh * 0.42, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // C. 曲面镜片中央全息投影：支持同时映出多个正在运行的 AI 应用图标（居中鼻梁区，不挡猫眼）
+    const rawBusyApps = Array.isArray(P.agent_busy && P.agent_busy.apps)
+      ? P.agent_busy.apps
+      : (P.agent_busy && P.agent_busy.app ? [P.agent_busy.app] : []);
+    const busyApps = [];
+    for (const rawKey of rawBusyApps) {
+      const k = String(rawKey || '').trim().toLowerCase();
+      const im = appIconImgs[k];
+      if (k && !busyApps.includes(k) && im && im.complete && im.naturalWidth > 0) {
+        busyApps.push(k);
+        if (busyApps.length >= 6) break;
+      }
+    }
+    if (busyApps.length > 0) {
+      const baseX = gx + pxShift * 0.25;
+      const baseY = gy - 4;
+      const cnt = busyApps.length;
+      const sz = cnt === 1 ? 44 : cnt === 2 ? 34 : cnt === 3 ? 28 : cnt === 4 ? 26 : 22;
+      const rad = Math.max(6, Math.round(sz * 0.27));
+      const offsets = cnt === 1 ? [[0, 0]]
+        : cnt === 2 ? [[-20, 0], [20, 0]]
+        : cnt === 3 ? [[0, -16], [-18, 15], [18, 15]]
+        : cnt === 4 ? [[-16, -15], [16, -15], [-16, 15], [16, 15]]
+        : cnt === 5 ? [[-25, -13], [0, -13], [25, -13], [-13, 13], [13, 13]]
+        : [[-25, -13], [0, -13], [25, -13], [-25, 13], [0, 13], [25, 13]];
+      const glowMap = {
+        antigravity: '#4285f4',
+        codex: '#22d3ee',
+        claude: '#ff7b47',
+        gemini: '#8ab4f8',
+        doubao: '#60a5fa',
+        cursor: '#a78bfa',
+      };
+      busyApps.forEach((appKey, idx) => {
+        const im = appIconImgs[appKey];
+        const [ox, oy] = offsets[idx] || [0, 0];
+        const ix = baseX + ox;
+        const iy = baseY + oy + Math.sin(t * 0.004 + idx * 1.15) * (cnt === 1 ? 2.5 : 1.8);
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = 0.92;
+        ctx.shadowColor = glowMap[appKey] || '#38bdf8';
+        ctx.shadowBlur = cnt === 1 ? 20 : 14;
+        if (appKey === 'antigravity') {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.fill();
+          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+        } else if (appKey === 'gemini') {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.fill();
+          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+        } else {
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.clip();
+          ctx.drawImage(im, ix - sz * 0.54, iy - sz * 0.54, sz * 1.08, sz * 1.08);
+        }
+        ctx.restore();
+        // Layer 1: 5H 剩余额度极简光环（无文字干扰，<20% 琥珀，<10% 呼吸红）
+        const qInfo = P.ai_quotas && P.ai_quotas[appKey];
+        if (qInfo && typeof qInfo.rem_5h === 'number') {
+          const pct = Math.max(0, Math.min(100, qInfo.rem_5h)) / 100;
+          const rr = sz * 0.62;
+          const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : (glowMap[appKey] || '#22d3ee');
+          const rAlpha = pct < 0.10 ? (0.48 + 0.45 * Math.sin(t * 0.009)) : 0.85;
+          ctx.save();
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.lineWidth = cnt === 1 ? 3 : 2.2;
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+          ctx.beginPath();
+          ctx.arc(ix, iy, rr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.globalAlpha = rAlpha;
+          ctx.shadowColor = rCol;
+          ctx.shadowBlur = 10;
+          ctx.strokeStyle = rCol;
+          ctx.beginPath();
+          ctx.arc(ix, iy, rr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.03, pct));
+          ctx.stroke();
+          ctx.restore();
+        }
+      });
+    }
+
+    // 顶弧锐利曲面高光丝带 + 底缘微弱青白反光（两端自然淡出）
+    const topSpec = ctx.createLinearGradient(vx + endR * 0.45, vy, vx + vw - endR * 0.45, vy);
+    topSpec.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
+    topSpec.addColorStop(0.22, 'rgba(255, 255, 255, 0.22)');
+    topSpec.addColorStop(0.5, 'rgba(255, 255, 255, 0.42)');
+    topSpec.addColorStop(0.78, 'rgba(255, 255, 255, 0.20)');
+    topSpec.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+    ctx.strokeStyle = topSpec;
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(vx + endR * 0.65, vy + 6);
+    ctx.quadraticCurveTo(gx + pxShift * 0.4, vy - archTop + 7, vx + vw - endR * 0.65, vy + 6);
+    ctx.stroke();
+    ctx.restore();
+
+    // C. 极简精密钛金属微边（纤细克制，保留高级曲面玻璃质感）
+    const rimG = ctx.createLinearGradient(vx, vy - archTop, vx + vw, vy + vh);
+    rimG.addColorStop(0.0, 'rgba(226, 232, 240, 0.58)');
+    rimG.addColorStop(0.35, 'rgba(100, 116, 139, 0.28)');
+    rimG.addColorStop(0.65, 'rgba(148, 163, 184, 0.42)');
+    rimG.addColorStop(1.0, 'rgba(51, 65, 85, 0.30)');
+    traceVisionPro(0.5);
+    ctx.strokeStyle = rimG;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+function getPhotorealMoonCanvas(mr, moonPhase) {
+  const bucket = Math.round(moonPhase * 200);
+  const key = `${mr}_${bucket}`;
+  if (window._moonCache && window._moonCache.key === key && window._moonCache.canvas) return window._moonCache.canvas;
+  const pad = 2;
+  const size = mr * 2 + pad * 2;
+  const off = document.createElement('canvas');
+  off.width = size;
+  off.height = size;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(size, size);
+  const data = img.data;
+
+  // 确定性 2D 平滑噪声 + FBM（生成自然月海与高地肌理）
+  const hash = (ix, iy) => {
+    let n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+    return n - Math.floor(n);
+  };
+  const vnoise = (x, y) => {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = x - ix, fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+    const a = hash(ix, iy), b = hash(ix + 1, iy);
+    const c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    return (a + (b - a) * ux) + ((c - a) + (a - b - c + d) * ux) * uy;
+  };
+  const fbm = (x, y) => (
+    0.50 * vnoise(x, y) +
+    0.26 * vnoise(x * 2.07 + 3.1, y * 2.07 + 1.7) +
+    0.15 * vnoise(x * 4.13 + 7.4, y * 4.13 + 2.9) +
+    0.09 * vnoise(x * 8.31 + 1.2, y * 8.31 + 5.8)
+  );
+
+  // 真实近地月面主要暗色月海位置（球面投影坐标）
+  const maria = [
+    [-0.36, -0.18, 0.42, 0.34, 0.46], // 风暴洋 Oceanus Procellarum
+    [-0.14, -0.34, 0.30, 0.24, 0.42], // 雨海 Mare Imbrium
+    [0.24, -0.24, 0.22, 0.20, 0.38],  // 澄海 Mare Serenitatis
+    [0.36, 0.04, 0.25, 0.22, 0.44],   // 静海 Mare Tranquillitatis
+    [0.14, 0.14, 0.18, 0.16, 0.30],   // 丰海/云海
+    [-0.22, 0.26, 0.22, 0.18, 0.32],  // 云海 Mare Nubium
+    [0.54, -0.10, 0.13, 0.12, 0.36],  // 危海 Mare Crisium
+  ];
+
+  // 按真实月相计算太阳方向向量（北半球视角：0=新月 0.25=上弦右亮 0.5=满月 0.75=下弦左亮）
+  const theta = moonPhase * Math.PI * 2;
+  const sLen = Math.hypot(Math.sin(theta), -0.07, -Math.cos(theta));
+  const sx = Math.sin(theta) / sLen;
+  const sy = -0.07 / sLen;
+  const sz = -Math.cos(theta) / sLen;
+
+  const cx0 = mr + pad, cy0 = mr + pad;
+  for (let py = 0; py < size; py++) {
+    const ny = (py - cy0) / mr;
+    for (let px = 0; px < size; px++) {
+      const nx = (px - cx0) / mr;
+      const r2 = nx * nx + ny * ny;
+      if (r2 > 1.0) continue;
+      const r = Math.sqrt(r2);
+      const nz = Math.sqrt(Math.max(0, 1.0 - r2));
+
+      // 球面坐标微扰：让月海边界呈现自然不规则云雾感
+      const nBig = fbm(nx * 2.8 + 4.2, ny * 2.8 + 1.9);
+      const nMid = fbm(nx * 6.5 + 9.1, ny * 6.5 + 3.4);
+      const nFine = vnoise(nx * 16.0 + 2.3, ny * 16.0 + 7.7);
+
+      let mare = 0;
+      for (let i = 0; i < maria.length; i++) {
+        const [mx0, my0, rx0, ry0, w0] = maria[i];
+        const dx = (nx - mx0 + (nBig - 0.5) * 0.22) / rx0;
+        const dy = (ny - my0 + (nMid - 0.5) * 0.18) / ry0;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 1.35) {
+          const f = Math.max(0, 1 - d2 / 1.35);
+          mare = Math.max(mare, f * f * w0);
+        }
+      }
+
+      // 月面反照率（高地珍珠银白，月海冷灰，带细碎陨石坑高光）
+      let albedo = 0.90 + (nMid - 0.5) * 0.12 + (nFine - 0.5) * 0.08 - mare * 0.52;
+      albedo = Math.max(0.34, Math.min(1.0, albedo));
+
+      // 真实月壤 Lommel-Seeliger 光照 + 柔和晨昏线过渡
+      const ndl = nx * sx + ny * sy + nz * sz;
+      const term = Math.max(0, Math.min(1, (ndl + 0.06) / 0.22));
+      const softTerm = term * term * (3 - 2 * term);
+      const lommel = ndl > 0 ? Math.pow(ndl / (ndl + nz * 0.45 + 0.08), 0.52) : 0;
+      const lit = Math.max(0, Math.min(1, softTerm * (0.38 + 0.62 * lommel)));
+
+      // 暗面微弱冷蓝灰地球反照（earthshine）
+      const earthshine = 0.048 * (0.65 + 0.35 * nz);
+      const lum = earthshine + lit * 0.96;
+
+      // 银白微暖珍珠月色（暗面偏冷蓝灰）
+      const rCol = Math.min(255, Math.round(albedo * (lum * 246 + earthshine * 40)));
+      const gCol = Math.min(255, Math.round(albedo * (lum * 244 + earthshine * 55)));
+      const bCol = Math.min(255, Math.round(albedo * (lum * 234 + earthshine * 95)));
+
+      // 外圈抗锯齿羽化
+      const edgeA = r > 0.94 ? Math.max(0, (1.0 - r) / 0.06) : 1.0;
+      const idx = (py * size + px) * 4;
+      data[idx] = rCol;
+      data[idx + 1] = gCol;
+      data[idx + 2] = bCol;
+      data[idx + 3] = Math.round(edgeA * 255);
+    }
+  }
+  octx.putImageData(img, 0, 0);
+  window._moonCache = { key, canvas: off };
+  return off;
+}
+
+  // 2. 深夜过点（23:30~05:00）：极简纯黑星空 + 3D 真实月相月亮
+  if (lateNight && !away && !protesting && !pomoActive) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    // 顶部细腻闪烁星点
+    const starCoords = [[0.26, 0.09, 1.4], [0.38, 0.15, 1.1], [0.52, 0.07, 1.6], [0.66, 0.11, 1.2], [0.79, 0.16, 1.5], [0.89, 0.10, 1.1], [0.85, 0.28, 1.3]];
+    starCoords.forEach(([sx, sy, sr], idx) => {
+      const tw = 0.20 + 0.45 * (0.5 + 0.5 * Math.sin(t * 0.0022 + idx * 1.7));
+      ctx.fillStyle = `rgba(226, 232, 240, ${tw.toFixed(2)})`;
+      const px = W * sx + driftX * 0.22;
+      const py = H * sy + driftY * 0.18;
+      ctx.beginPath(); ctx.arc(px, py, sr, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // 左上角真实月相月亮（3D 球面光照 + 真实月海纹理）
+    const mr = Math.round(Math.max(28, Math.min(38, H * 0.096)));
+    const mx = Math.max(mr + 24, W * 0.13) + driftX * 0.25;
+    const my = Math.max(mr + 20, H * 0.21) + driftY * 0.18;
+    const synodic = 29.53058867;
+    const refNewMoon = Date.UTC(2000, 0, 6, 18, 14, 0);
+    const moonPhase = ((((Date.now() - refNewMoon) / 86400000) % synodic) + synodic) % synodic / synodic;
+    const illum = 0.5 * (1 - Math.cos(moonPhase * Math.PI * 2));
+
+    // 柔和银白月晕（随月相亮面比例自然强弱变化）
+    const glowA = 0.06 + 0.14 * illum;
+    const mGlow = ctx.createRadialGradient(mx, my, mr * 0.55, mx, my, mr * 2.3);
+    mGlow.addColorStop(0, `rgba(226, 232, 240, ${glowA.toFixed(3)})`);
+    mGlow.addColorStop(0.5, `rgba(186, 206, 235, ${(glowA * 0.35).toFixed(3)})`);
+    mGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = mGlow;
+    ctx.beginPath(); ctx.arc(mx, my, mr * 2.3, 0, Math.PI * 2); ctx.fill();
+
+    const moonC = getPhotorealMoonCanvas(mr, moonPhase);
+    ctx.drawImage(moonC, Math.round(mx - moonC.width / 2), Math.round(my - moonC.height / 2));
+
+    // 打哈欠时飘出柔和 Zzz
+    if (yawning) {
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
+      ctx.font = '700 16px ui-monospace, monospace';
+      const zOff = ((t - (eyeYawnUntil - 2400)) / 2400) * 26;
+      ctx.fillText('z', cx + gap * 0.85, cy - eh * 0.45 - zOff);
+      ctx.font = '700 21px ui-monospace, monospace';
+      ctx.fillText('Z', cx + gap * 0.96, cy - eh * 0.62 - zOff * 1.2);
+    }
+    ctx.restore();
+  }
+  } // end if (!pomoActive)
+  tickHourEasterEgg(t, W, H);
+
+  // 节气/节日极简纯黑小彩蛋（严格当天触发 + 清除猫眼阴影残留 + 清晰矢量造型）
+  const nowD = new Date();
+  const y2 = nowD.getFullYear() % 100;
+  const dongzhiDay = Math.floor(y2 * 0.2422 + 21.94) - Math.floor(y2 / 4);
+  const mNow = nowD.getMonth() + 1;
+  const dNow = nowD.getDate();
+  const holidayEgg = (mNow === 12 && dNow === dongzhiDay) ? 'dumpling'
+    : (mNow === 12 && dNow === 25) ? 'xmas'
+    : (mNow === 1 && dNow === 1) ? 'newyear'
+    : '';
+  if (holidayEgg && !away && !protesting) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    ctx.globalAlpha = 0.72;
+    const ex0 = W * 0.11 + Math.sin(t * 0.0005) * 8;
+    const ey0 = H * 0.18 + Math.cos(t * 0.0007) * 5;
+    if (holidayEgg === 'dumpling') {
+      // 冬至热气腾腾的矢量小饺子（月牙肚 + 花边褶皱 + 袅袅热气）
+      ctx.strokeStyle = 'rgba(255, 247, 237, 0.45)';
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = 'round';
+      for (let s = -1; s <= 1; s++) {
+        const sx = ex0 + s * 7;
+        const sy = ey0 - 12 - ((t * 0.012 + s * 5) % 8);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy + 6);
+        ctx.quadraticCurveTo(sx + 2.5, sy + 3, sx, sy);
+        ctx.stroke();
+      }
+      // 饺子圆润肚皮
+      const dg = ctx.createLinearGradient(ex0, ey0 - 8, ex0, ey0 + 10);
+      dg.addColorStop(0, '#fff7ed');
+      dg.addColorStop(1, '#fed7aa');
+      ctx.fillStyle = dg;
+      ctx.beginPath();
+      ctx.moveTo(ex0 - 16, ey0 + 4);
+      ctx.quadraticCurveTo(ex0, ey0 - 13, ex0 + 16, ey0 + 4);
+      ctx.quadraticCurveTo(ex0, ey0 + 13, ex0 - 16, ey0 + 4);
+      ctx.closePath();
+      ctx.fill();
+      // 饺子顶部波浪花边褶皱
+      ctx.strokeStyle = '#fdba74';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      for (let k = -2; k <= 2; k++) {
+        ctx.arc(ex0 + k * 5.2, ey0 - 2 + Math.abs(k) * 1.4, 2.6, Math.PI * 1.1, Math.PI * 1.9);
+      }
+      ctx.stroke();
+    } else if (holidayEgg === 'xmas') {
+      // 精致分层圣诞树 + 顶星
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(ex0 - 2.5, ey0 + 8, 5, 6);
+      ctx.fillStyle = '#10b981';
+      for (let lv = 0; lv < 3; lv++) {
+        const tw = 8 + lv * 5;
+        const ty = ey0 - 10 + lv * 6;
+        ctx.beginPath();
+        ctx.moveTo(ex0, ty - 6);
+        ctx.lineTo(ex0 - tw, ty + 4);
+        ctx.lineTo(ex0 + tw, ty + 4);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath(); ctx.arc(ex0, ey0 - 16, 3, 0, Math.PI * 2); ctx.fill();
+    } else if (holidayEgg === 'newyear') {
+      // 元旦暖金星芒
+      ctx.strokeStyle = '#ffe57f';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(ex0, ey0 - 11); ctx.lineTo(ex0, ey0 + 11);
+      ctx.moveTo(ex0 - 11, ey0); ctx.lineTo(ex0 + 11, ey0);
+      ctx.stroke();
+      ctx.fillStyle = '#fffbeb';
+      ctx.beginPath(); ctx.arc(ex0, ey0, 3, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 摸头飘浮爱心/音符粒子
+  for (let i = patParticles.length - 1; i >= 0; i--) {
+    const pt = patParticles[i];
+    if (t >= pt.until) { patParticles.splice(i, 1); continue; }
+    pt.y += pt.vy;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, (pt.until - t) / 1100);
+    ctx.fillStyle = pt.col;
+    ctx.font = '700 20px -apple-system, sans-serif';
+    ctx.fillText(pt.ch, pt.x, pt.y);
+    ctx.restore();
+  }
+
+  // 番茄钟居中（13:12 原版拟物机械计时秒表 + 原版蓝光晕）+ 每隔5分钟猫眼探头偷看
+  if (pomoActive) {
+    const rem = Math.max(0, pomo.ends_at - Date.now() / 1000);
+    const frac = Math.min(1, Math.max(0.01, 1 - rem / Math.max(1, pomo.duration || 1500)));
+    const { px: clkX, py: clkY, pr: dispPr, bezel: dispBezel, sc } = getPomoClockGeom(driftX, driftY);
+    const pr = 44;
+    const px = 0;
+    const py = 0;
+    const startA = -Math.PI / 2;
+    const endA = startA + Math.PI * 2 * frac;
+    ctx.save();
+    ctx.translate(clkX, clkY);
+    ctx.scale(sc, sc);
+    ctx.shadowColor = baseCol;
+    ctx.shadowBlur = 32;
+
+    // 1. 顶部物理按把（Stop/Start Pusher）与右上斜向表冠（Knurled Crown）
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px - 4, py - pr - 12, 8, 6);
+    const capG = ctx.createLinearGradient(px - 7, py - pr - 16, px + 7, py - pr - 12);
+    capG.addColorStop(0, '#fb923c'); capG.addColorStop(0.5, '#ea580c'); capG.addColorStop(1, '#9a3412');
+    ctx.fillStyle = capG;
+    roundRect(px - 7, py - pr - 16, 14, 5, 2); ctx.fill();
+
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(-Math.PI / 4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(pr + 3, -5, 5, 10);
+    const crG = ctx.createLinearGradient(pr + 6, -7, pr + 11, 7);
+    crG.addColorStop(0, '#cbd5e1'); crG.addColorStop(0.5, '#64748b'); crG.addColorStop(1, '#1e293b');
+    ctx.fillStyle = crG;
+    roundRect(pr + 6, -7, 5, 14, 2); ctx.fill();
+    ctx.restore();
+
+    // 2. 金属拉丝外圈（3D 斜面高光）
+    const bezelG = ctx.createLinearGradient(px - pr - 6, py - pr - 6, px + pr + 6, py + pr + 6);
+    bezelG.addColorStop(0, '#94a3b8');
+    bezelG.addColorStop(0.32, '#334155');
+    bezelG.addColorStop(0.68, '#64748b');
+    bezelG.addColorStop(1, '#0f172a');
+    ctx.fillStyle = bezelG;
+    ctx.beginPath(); ctx.arc(px, py, pr + 6, 0, Math.PI * 2); ctx.fill();
+
+    // 内倒角高光环
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(px, py, pr + 5.2, 0, Math.PI * 2); ctx.stroke();
+
+    // 3. 凹陷深色太阳纹表盘
+    const dialG = ctx.createRadialGradient(px - pr * 0.2, py - pr * 0.25, 4, px, py, pr);
+    dialG.addColorStop(0, '#1e293b');
+    dialG.addColorStop(0.65, '#0f172a');
+    dialG.addColorStop(1, '#020617');
+    ctx.fillStyle = dialG;
+    ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill();
+    // 表盘内壁阴影
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(px, py, pr - 1, 0, Math.PI * 2); ctx.stroke();
+
+    // 4. 进度扇形光晕 + 60 精密刻度
+    ctx.fillStyle = 'rgba(251, 146, 60, 0.12)';
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.arc(px, py, pr - 3, startA, endA);
+    ctx.closePath();
+    ctx.fill();
+
+    for (let k = 0; k < 60; k++) {
+      const a = startA + (k / 60) * Math.PI * 2;
+      const major = (k % 5 === 0);
+      const cardinal = (k % 15 === 0);
+      const r1 = pr - (cardinal ? 9 : (major ? 7 : 4.5));
+      const r2 = pr - 2.5;
+      ctx.strokeStyle = cardinal ? '#fbbf24' : (major ? 'rgba(226, 232, 240, 0.72)' : 'rgba(148, 163, 184, 0.28)');
+      ctx.lineWidth = cardinal ? 1.8 : (major ? 1.2 : 0.8);
+      ctx.beginPath();
+      ctx.moveTo(px + Math.cos(a) * r1, py + Math.sin(a) * r1);
+      ctx.lineTo(px + Math.cos(a) * r2, py + Math.sin(a) * r2);
+      ctx.stroke();
+    }
+
+    // 5. 进度的外沿发光弧
+    ctx.shadowColor = '#fb923c';
+    ctx.shadowBlur = 8;
+    ctx.strokeStyle = '#fb923c';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(px, py, pr - 1.5, startA, endA); ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // 6. 上方主题铭牌
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = '700 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText((pomo.label || '专注').slice(0, 6), px, py - 14);
+
+    // 7. 下方内嵌液晶读数窗（倒计时 MM:SS）
+    const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+    const ss = String(Math.floor(rem % 60)).padStart(2, '0');
+    ctx.fillStyle = '#020617';
+    roundRect(px - 22, py + 9, 44, 16, 4); ctx.fill();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 1;
+    roundRect(px - 22, py + 9, 44, 16, 4); ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 11px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillText(`${mm}:${ss}`, px, py + 21);
+
+    // 8. 机械扫秒大指针 + 金属中轴帽
+    const secA = startA + ((60 - (rem % 60)) / 60) * Math.PI * 2;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.7)';
+    ctx.shadowBlur = 3;
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(px - Math.cos(secA) * 9, py - Math.sin(secA) * 9);
+    ctx.lineTo(px + Math.cos(secA) * (pr - 8), py + Math.sin(secA) * (pr - 8));
+    ctx.stroke();
+    ctx.restore();
+
+    const hubG = ctx.createRadialGradient(px - 1, py - 1, 0.5, px, py, 4.5);
+    hubG.addColorStop(0, '#f8fafc'); hubG.addColorStop(0.6, '#94a3b8'); hubG.addColorStop(1, '#334155');
+    ctx.fillStyle = hubG;
+    ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+
+    // 9. 表镜玻璃左上斜向高光反光
+    ctx.save();
+    ctx.beginPath(); ctx.arc(px, py, pr - 1, 0, Math.PI * 2); ctx.clip();
+    const glG = ctx.createLinearGradient(px - pr, py - pr, px + pr * 0.3, py + pr * 0.3);
+    glG.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+    glG.addColorStop(0.45, 'rgba(255, 255, 255, 0.03)');
+    glG.addColorStop(0.5, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = glG;
+    ctx.fillRect(px - pr, py - pr, pr * 2, pr * 2);
+    ctx.restore();
+
+    ctx.restore();
+
+    // 10. 每隔 5 分钟：猫眼从左右暗处悄悄探头出来偷看一眼番茄钟！
+    if (pomoPeek.active) {
+      const u = clamp01((t - pomoPeek.startAt) / POMO_PEEK_DUR_MS);
+      const pSide = pomoPeek.side; // -1 左侧 / +1 右侧
+      const avail = pSide < 0 ? (clkX - dispPr - dispBezel) : (W - (clkX + dispPr + dispBezel));
+      const pew = Math.min(avail * 0.26, dispPr * 0.56, 62);
+      const peh = Math.min(H * 0.21, dispPr * 0.64, 70);
+      const pgap = pew * 1.38;
+
+      if (pew >= 18) {
+        const restX = pSide < 0
+          ? Math.max(pew * 1.22, avail * 0.50)
+          : Math.min(W - pew * 1.22, W - avail * 0.50);
+        const hideX = pSide < 0 ? (-pew * 1.45) : (W + pew * 1.45);
+
+        let slide = 1;
+        let pFade = 1;
+        let openness = 0.84;
+        let lookClockX = -pSide * 0.92; // 指向中央表盘的方向（左侧向右看 +0.92，右侧向左看 -0.92）
+        let lookClockY = 0;
+
+        if (u < 0.20) {
+          // 悄悄探头滑出 + 半眯眼试探睁开
+          const k = u / 0.20;
+          slide = easeOutCubic(k);
+          pFade = clamp01(u / 0.14);
+          openness = 0.26 + 0.58 * easeInOut(k);
+          lookClockY = -0.10;
+        } else if (u < 0.62) {
+          // 偷偷盯着钟看：先扫一眼上方铭牌，再盯住下方倒计时读数
+          const k = (u - 0.20) / 0.42;
+          lookClockY = k < 0.35 ? -0.16 : (0.18 * easeInOut((k - 0.35) / 0.65));
+        } else if (u < 0.78) {
+          // 看完时间心虚地朝屏幕正前方瞥一眼（“没被主人发现吧？”）
+          const k = (u - 0.62) / 0.16;
+          const glance = Math.sin(k * Math.PI);
+          lookClockX = -pSide * (0.92 * (1 - glance * 0.85));
+          lookClockY = 0.06 * (1 - glance);
+        } else {
+          // 眯着眼悄悄缩回屏幕边缘黑暗中
+          const k = (u - 0.78) / 0.22;
+          const ret = easeInOut(k);
+          slide = 1 - ret;
+          pFade = 1 - clamp01((u - 0.84) / 0.16);
+          openness = 0.84 - 0.58 * ret;
+          lookClockX = -pSide * 0.85;
+          lookClockY = 0.08;
+        }
+
+        // 两次自然眨眼（偷看途中一次 + 瞥主人时一次）
+        let pBlink = 1;
+        if (u >= 0.40 && u < 0.445) {
+          pBlink = Math.max(0.06, Math.abs(1 - (u - 0.40) / 0.0225));
+        } else if (u >= 0.70 && u < 0.74) {
+          pBlink = Math.max(0.06, Math.abs(1 - (u - 0.70) / 0.020));
+        }
+
+        const peekCx = hideX + (restX - hideX) * slide;
+        const tiptoeY = u < 0.20 ? (-Math.sin(slide * Math.PI) * 5) : 0;
+        const peekCy = cy + pomoPeek.yOff + tiptoeY + Math.sin(t * 0.0028) * 2.5;
+
+        ctx.save();
+        ctx.globalAlpha = alpha * pFade * 0.94;
+        [-1, 1].forEach(eside => {
+          // 靠近表盘的那只眼略微睁大一点，形成“探头好奇侧目”表情
+          const nearClock = (eside === -pSide);
+          const curiousBoost = (u >= 0.20 && u < 0.62) ? (nearClock ? 1.07 : 0.91) : 1.0;
+          const persp = 1 - eside * lookClockX * 0.11;
+          const ex = peekCx + eside * pgap * 0.52;
+          const ey = peekCy;
+          const w = pew * persp;
+          const h = Math.max(5, peh * openness * curiousBoost * pBlink);
+
+          ctx.shadowColor = baseCol;
+          ctx.shadowBlur = 22;
+          const g = ctx.createLinearGradient(ex, ey - h / 2, ex, ey + h / 2);
+          g.addColorStop(0, '#ffffff');
+          g.addColorStop(0.20, baseCol);
+          g.addColorStop(1, gradEnd);
+          ctx.fillStyle = g;
+          const rad = Math.min(w * 0.40, h * 0.48);
+          roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+          ctx.fill();
+
+          if (h > 18) {
+            ctx.save();
+            roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+            ctx.clip();
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = 'rgba(0,0,0,0.14)';
+            for (let sy = ey - h / 2; sy < ey + h / 2; sy += 5) ctx.fillRect(ex - w / 2, sy, w, 1.6);
+
+            // 深邃瞳孔死死偏向中央番茄钟
+            const pRadX = w * 0.25;
+            const pRadY = h * 0.28;
+            const pupX = ex + lookClockX * (w * 0.34);
+            const pupY = ey + lookClockY * (h * 0.26);
+
+            const pg = ctx.createRadialGradient(pupX, pupY, 1.5, pupX, pupY, Math.max(pRadX, pRadY));
+            pg.addColorStop(0, '#02060c');
+            pg.addColorStop(0.78, '#041224');
+            pg.addColorStop(1, 'rgba(4, 18, 36, 0.2)');
+            ctx.fillStyle = pg;
+            ctx.beginPath();
+            ctx.ellipse(pupX, pupY, pRadX, pRadY, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            // 双高光点
+            ctx.fillStyle = 'rgba(255,255,255,0.92)';
+            ctx.beginPath();
+            ctx.arc(pupX - pRadX * 0.34, pupY - pRadY * 0.32, Math.max(2.5, pRadX * 0.28), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = 'rgba(255,255,255,0.62)';
+            ctx.beginPath();
+            ctx.arc(pupX + pRadX * 0.26, pupY + pRadY * 0.26, Math.max(1.5, pRadX * 0.13), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        });
+        ctx.restore();
+      }
+    }
+  }
+
+  // （AI Agent 全屏双闪已在 drawEyesLockscreen 顶部独占绘制）
+
+  // 待机微天气彩蛋：下雨/下雪时在纯黑屏幕边缘飘几滴细雨或雪花
+  const idleWeather = forceWeather || (D.weather && D.weather.kind) || 'clear';
+  if (!away && !protesting && (idleWeather === 'rain' || idleWeather === 'snow')) {
+    ctx.save();
+    if (idleWeather === 'rain') {
+      ctx.strokeStyle = 'rgba(100, 210, 255, 0.32)';
+      ctx.lineWidth = 1.5;
+      for (let i = 0; i < 8; i++) {
+        const r = raindrops[i];
+        r.y += r.sp * 0.85; r.x -= r.sp * 0.15;
+        if (r.y > 0.96) { r.y = 0; r.x = Math.random(); }
+        if (r.x < 0) r.x = 1;
+        const rxp = r.x * W, ryp = r.y * H;
+        ctx.beginPath(); ctx.moveTo(rxp, ryp); ctx.lineTo(rxp - 2, ryp + r.len); ctx.stroke();
+      }
+    } else {
+      ctx.fillStyle = 'rgba(235, 245, 255, 0.50)';
+      for (let i = 0; i < 8; i++) {
+        const sf = snowflakes[i];
+        sf.y += sf.sp * 0.9;
+        if (sf.y > 0.96) { sf.y = 0; sf.x = Math.random(); }
+        ctx.fillRect(Math.floor(sf.x * W + Math.sin(t * 0.002 + sf.ph) * 8), Math.floor(sf.y * H), sf.sz, sf.sz);
+      }
+    }
+    ctx.restore();
+  }
+
+  // 待机灵动矢量小老鼠（彻底清除猫眼蓝光阴影残留 + 柔和圆润轮廓 + 受惊弹跳弓背炸毛）
+  if (mouseActive) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    const d = eyeMouse.dir >= 0 ? 1 : -1;
+    const isMoving = eyeMouse.state !== 'peek';
+    const bristling = t < eyeMouse.alertUntil;
+    const shockProg = bristling ? Math.max(0, Math.min(1, 1 - (eyeMouse.alertUntil - t) / 1000)) : 0;
+    const leap = bristling ? Math.sin(Math.min(1, shockProg * 2.2) * Math.PI) * 18 : 0;
+    const hop = bristling
+      ? leap
+      : (isMoving ? Math.abs(Math.sin(t * (eyeMouse.state === 'dash' ? 0.045 : 0.028))) * 4.5 : Math.sin(t * 0.008) * 1.0);
+    const shakeX = (bristling && shockProg < 0.45) ? Math.sin(t * 0.28) * 2.2 : 0;
+
+    ctx.translate(Math.round(eyeMouse.x + shakeX), Math.round(eyeMouse.y - hop));
+    ctx.scale(d, 1);
+
+    // 1. 灵动粉色长尾巴（平时柔顺波浪摆动，受惊时竖直微颤成闪电折线）
+    ctx.strokeStyle = '#fb7185';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    if (bristling) {
+      const tw = Math.sin(t * 0.3) * 2.5;
+      ctx.moveTo(-18, 2);
+      ctx.lineTo(-26, -8 + tw);
+      ctx.lineTo(-22, -16);
+      ctx.lineTo(-30, -26 - tw);
+    } else {
+      const wag = Math.sin(t * (eyeMouse.state === 'dash' ? 0.036 : 0.016)) * 7;
+      ctx.moveTo(-18, 4);
+      ctx.bezierCurveTo(-28, 8 + wag * 0.5, -34, -2 - wag, -44, 2 + wag);
+    }
+    ctx.stroke();
+
+    // 2. 粉嫩小脚丫（跑动交替迈步，受惊弹跳时缩起）
+    ctx.fillStyle = '#fda4af';
+    const stride = (isMoving && !bristling) ? Math.sin(t * (eyeMouse.state === 'dash' ? 0.055 : 0.032)) * 4.5 : 0;
+    const footY = bristling ? 10 : 12;
+    ctx.beginPath(); ctx.ellipse(-10 + stride, footY, 4.5, 2.6, bristling ? 0.4 : 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(7 - stride, footY, 4.5, 2.6, bristling ? -0.4 : 0, 0, Math.PI * 2); ctx.fill();
+
+    // 3. 后耳（稍暗，增加立体层次）
+    const earLift = bristling ? -3 : 0;
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath(); ctx.arc(10, -10 + earLift, 7.5, 0, Math.PI * 2); ctx.fill();
+
+    // 4. 鼠身与圆润头部（受惊时背部弓起，沿脊背长出清晰顺滑的卡通炸毛尖簇）
+    const bodyG = ctx.createLinearGradient(0, -14, 0, 12);
+    bodyG.addColorStop(0, '#e2e8f0');
+    bodyG.addColorStop(0.55, '#cbd5e1');
+    bodyG.addColorStop(1, '#94a3b8');
+    ctx.fillStyle = bodyG;
+    ctx.beginPath();
+    if (bristling) {
+      // 弓背 + 脊背 5 撮清晰斜向炸毛尖簇（与鼠身一体成型）
+      ctx.moveTo(-20, 6);
+      ctx.quadraticCurveTo(-23, -4, -18, -9);
+      ctx.lineTo(-21, -16); ctx.lineTo(-13, -12);
+      ctx.lineTo(-12, -21); ctx.lineTo(-6, -14);
+      ctx.lineTo(-2, -22);  ctx.lineTo(3, -14);
+      ctx.lineTo(8, -19);   ctx.lineTo(10, -11);
+      ctx.quadraticCurveTo(21, -8, 25, 2);
+      ctx.quadraticCurveTo(22, 10, 10, 10);
+      ctx.quadraticCurveTo(-2, 6, -10, 10);
+      ctx.quadraticCurveTo(-18, 11, -20, 6);
+    } else {
+      // 流畅水滴形鼠身
+      ctx.moveTo(-20, 6);
+      ctx.bezierCurveTo(-22, -10, 2, -15, 16, -6);
+      ctx.quadraticCurveTo(24, -2, 26, 3);
+      ctx.quadraticCurveTo(23, 10, 10, 11);
+      ctx.lineTo(-14, 11);
+      ctx.quadraticCurveTo(-20, 11, -20, 6);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // 5. 前大圆耳（外灰内粉，清晰立体）
+    const earTwitch = !isMoving ? Math.sin(t * 0.025) * 1.2 : 0;
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath(); ctx.arc(4, -10 + earLift + earTwitch, 8.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath(); ctx.arc(4.8, -9.8 + earLift + earTwitch, 4.6, 0, Math.PI * 2); ctx.fill();
+
+    // 6. 灵动大眼睛（受惊时瞪成白底黑瞳 O_O）
+    if (bristling) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(15, -2, 4.8, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath(); ctx.arc(16.2, -2, 2.0, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath(); ctx.arc(15, -1.5, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(16, -2.5, 1.2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 7. 粉红小鼻头 + 3 根纤细斜向胡须（不再是粗平行条）
+    const sniff = !isMoving ? Math.sin(t * 0.03) * 0.9 : 0;
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath(); ctx.arc(26, 2.5 + sniff, 2.8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+    ctx.lineWidth = 1.1;
+    for (const [dy1, dy2] of [[-2, -5.5], [0, -0.5], [2, 4.5]]) {
+      ctx.beginPath();
+      ctx.moveTo(24, 3 + dy1 * 0.4 + sniff);
+      ctx.lineTo(34, 3 + dy2 + sniff);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // 待机激光逗猫点：按住拖动时指尖变亮红激光光点
+  if (laserActive) {
+    ctx.save();
+    const lg = ctx.createRadialGradient(ptr.x, ptr.y, 2, ptr.x, ptr.y, 26);
+    lg.addColorStop(0, '#ffffff');
+    lg.addColorStop(0.28, '#ff2d55');
+    lg.addColorStop(1, 'rgba(255, 45, 85, 0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath();
+    ctx.arc(ptr.x, ptr.y, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 离开桌面打瞌睡时飘出淡淡 Zzz（番茄钟期间隐藏大猫眼，不飘 Zzz）
+  if (away && !pomoActive && Math.random() < 0.03) {
+    zzzList.push({ x: cx + gap * 0.85, y: cy - 35, vy: -0.55, vx: 0.22, life: 1, sz: 14 + Math.random() * 8 });
+  }
+  if (!pomoActive) {
+    for (let i = zzzList.length - 1; i >= 0; i--) {
+      const z = zzzList[i];
+      z.x += z.vx; z.y += z.vy; z.life -= 0.012;
+      if (z.life <= 0) { zzzList.splice(i, 1); continue; }
+      ctx.save(); ctx.globalAlpha = alpha * z.life * 0.65;
+      ctx.fillStyle = '#5ac8fa'; ctx.font = `600 ${Math.floor(z.sz)}px monospace`;
+      ctx.fillText('Z', z.x, z.y); ctx.restore();
+    }
+  } else if (zzzList.length) {
+    zzzList.length = 0;
+  }
+
+  // 按需前置摄像头开启中：右上角一个极小的隐私绿点提示“正在看你”
+  if (camStream) {
+    ctx.fillStyle = '#32d74b'; ctx.shadowColor = '#32d74b'; ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(W - 22, 22, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+// =========================================================================
+// 展开监控态：像素小猫营地 + 3 主机全景 / 服务业务详情（两页轮播）
+// =========================================================================
+const pxStars = Array.from({ length: 34 }, () => ({ x: Math.random(), y: Math.random() * 0.48, ph: Math.random() * 6.28, big: Math.random() < 0.25 }));
+const embers = Array.from({ length: 16 }, () => ({ x: 0, y: 0, vx: 0, vy: 0, life: 0 }));
+const clouds = [{ x: 0.14, y: 0.16, w: 7, sp: 0.000018 }, { x: 0.56, y: 0.24, w: 6, sp: 0.000012 }, { x: 0.82, y: 0.13, w: 5, sp: 0.000022 }];
+const raindrops = Array.from({ length: 42 }, () => ({ x: Math.random(), y: Math.random(), sp: 0.012 + Math.random() * 0.014, len: 8 + Math.random() * 8 }));
+const snowflakes = Array.from({ length: 36 }, () => ({ x: Math.random(), y: Math.random(), sp: 0.002 + Math.random() * 0.003, ph: Math.random() * 6.28, sz: Math.random() < 0.4 ? 4 : 2 }));
+let shootingStar = { active: false, x: 0, y: 0, vx: 0, vy: 0, life: 0, nextAt: 4000 };
+let catHappyUntil = 0;
+let catPokeUntil = 0, catJumpX = 0, catJumpTgtX = 0, catJumpY = 0, catJumpVy = 0;
+let catPokeCount = 0, catLastPokeAt = 0;
+const catHearts = [];
+
+function petPixelCat() {
+  catHappyUntil = performance.now() + 2600;
+  for (let i = 0; i < 6; i++) {
+    catHearts.push({ x: W * 0.32 + catJumpX + (Math.random() - 0.5) * 44, y: H * 0.50 + (Math.random() - 0.5) * 20, vy: -0.7 - Math.random() * 0.9, life: 1 });
+  }
+}
+
+function pokePixelCat(tapX) {
+  const now = performance.now();
+  catHappyUntil = 0;
+  catPokeUntil = now + 1800;
+  catPokeCount = (now - catLastPokeAt < 8000) ? (catPokeCount + 1) : 1;
+  catLastPokeAt = now;
+  const catCenter = Math.floor(W * 0.30 + catJumpX) + 12;
+  const dir = tapX < catCenter ? 1 : -1;
+  catJumpTgtX = Math.max(-W * 0.08, Math.min(W * 0.08, catJumpTgtX + dir * 40));
+  catJumpVy = -7.2;
+  sendPetEvent('poke_cat', catPokeCount);
+}
+
+function px(x, y, s, col) { ctx.fillStyle = col; ctx.fillRect(Math.floor(x), Math.floor(y), s, s); }
+function drawPixelCloud(cx, cy, s, u, col) {
+  ctx.fillStyle = col;
+  ctx.fillRect(cx, cy, u * s, s * 2);
+  ctx.fillRect(cx + s, cy - s, (u - 2) * s, s);
+  ctx.fillRect(cx - s, cy + s, (u + 2) * s, s);
+}
+
+function drawMiniBar(x, y, w, h, pct, col) {
+  ctx.fillStyle = '#151515';
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = col;
+  ctx.fillRect(x, y, Math.max(3, w * Math.min(1, (pct || 0) / 100)), h);
+  ctx.fillStyle = '#000';
+  for (let k = 10; k < w; k += 10) ctx.fillRect(x + k, y, 2, h);
+}
+
+function drawPixelCatCamp(t, alpha) {
+  if (alpha <= 0.01) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  // OLED 防烧屏像素微移（每分钟极缓慢在 ±6px 内循环漂移，肉眼无感但彻底防残影）
+  const psX = Math.round(Math.sin(t * 0.000105) * 6);
+  const psY = Math.round(Math.cos(t * 0.000083) * 5);
+  ctx.translate(psX, psY);
+
+  const info = nowInfo();
+  const phase = info.phase;
+  const wKind = forceWeather || (D.weather && D.weather.kind) || 'clear';
+  const isNight = (phase === 'night');
+  const s = Math.max(4, Math.floor(Math.min(W / 135, H / 64)));
+  const leftW = W * 0.47;
+  const gy = Math.floor(H * 0.75);
+
+  // ===== 左侧：真实昼夜 + 实时天气 像素小猫营地 =====
+  if (isNight) {
+    pxStars.forEach(st => {
+      const a = (wKind === 'clear' ? 0.25 : 0.08) + 0.75 * Math.abs(Math.sin(t * 0.0016 + st.ph));
+      ctx.fillStyle = `rgba(255,250,210,${a.toFixed(2)})`;
+      ctx.fillRect(Math.floor(st.x * leftW), Math.floor(st.y * H), st.big ? 4 : 2, st.big ? 4 : 2);
+    });
+    if (wKind === 'clear' && !shootingStar.active && t > shootingStar.nextAt) {
+      shootingStar = { active: true, x: 40 + Math.random() * (leftW * 0.5), y: 24 + Math.random() * (H * 0.18), vx: 6.5, vy: 2.2, life: 1, nextAt: t + 7000 + Math.random() * 9000 };
+    }
+    if (shootingStar.active) {
+      shootingStar.x += shootingStar.vx; shootingStar.y += shootingStar.vy; shootingStar.life -= 0.03;
+      if (shootingStar.life <= 0) shootingStar.active = false;
+      else for (let k = 0; k < 6; k++) {
+        ctx.fillStyle = `rgba(255,255,220,${(shootingStar.life * (1 - k * 0.16)).toFixed(2)})`;
+        ctx.fillRect(Math.floor(shootingStar.x - k * 5), Math.floor(shootingStar.y - k * 1.7), 3, 3);
+      }
+    }
+    const mx = W * 0.08, my = H * 0.15;
+    ctx.fillStyle = '#ffe57f'; ctx.beginPath(); ctx.arc(mx, my, 17, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(mx + 8, my - 5, 15, 0, Math.PI * 2); ctx.fill();
+  } else {
+    const sunX = phase === 'dawn' ? W * 0.10 : (phase === 'dusk' ? W * 0.34 : W * 0.12);
+    const sunY = phase === 'day' ? H * 0.16 : H * 0.24;
+    const sunCol = phase === 'day' ? '#ffd54f' : (phase === 'dawn' ? '#ffb74d' : '#ff7043');
+    const glow = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 54);
+    glow.addColorStop(0, phase === 'dusk' ? 'rgba(255,112,67,0.34)' : 'rgba(255,213,79,0.28)');
+    glow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(sunX, sunY, 54, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = sunCol;
+    ctx.fillRect(sunX - s*2, sunY - s*2, s*4, s*4);
+    ctx.fillRect(sunX - s*3, sunY - s, s*6, s*2);
+    ctx.fillRect(sunX - s, sunY - s*3, s*2, s*6);
+    const rayStep = Math.floor(t / 500) % 2;
+    for (let i = 0; i < 8; i++) if ((i + rayStep) % 2 === 0) {
+      const a = (i * Math.PI) / 4;
+      px(sunX + Math.cos(a) * s * 4.2 - s/2, sunY + Math.sin(a) * s * 4.2 - s/2, s, sunCol);
+    }
+  }
+
+  if (wKind !== 'clear' || !isNight) {
+    const cloudCol = wKind === 'rain' ? '#37474f' : (isNight ? '#263238' : '#546e7a');
+    for (let i = 0; i < (wKind === 'clear' ? 1 : 3); i++) {
+      const cl = clouds[i];
+      drawPixelCloud(Math.floor(((cl.x + t * cl.sp) % 1.15 - 0.12) * leftW), Math.floor(cl.y * H), s, cl.w, cloudCol);
+    }
+  }
+
+  const tentX = Math.floor(W * 0.045);
+  for (let row = 0; row < 7; row++) {
+    const tw = (row + 1) * 2;
+    ctx.fillStyle = (wKind === 'snow' && row === 0) ? '#eceff1' : (row % 2 === 0 ? '#1c2b3a' : '#24374a');
+    ctx.fillRect(tentX + (7 - row) * s, gy - (7 - row) * s, tw * s, s);
+  }
+  ctx.fillStyle = (isNight || wKind === 'rain' || wKind === 'snow') ? '#ffb74d' : '#101820';
+  ctx.fillRect(tentX + 6 * s, gy - 3 * s, s * 2, s * 3);
+
+  const treeX = Math.floor(W * 0.39);
+  ctx.fillStyle = '#3e2723'; ctx.fillRect(treeX + s * 2, gy - s * 3, s * 2, s * 3);
+  for (let row = 0; row < 6; row++) {
+    const tw = Math.max(1, 6 - row);
+    ctx.fillStyle = (wKind === 'snow' && row >= 4) ? '#cfd8dc' : (row < 3 ? '#14331f' : '#1b472b');
+    ctx.fillRect(treeX + (6 - tw) * s * 0.5, gy - (row + 3) * s, tw * s, s);
+  }
+
+  ctx.fillStyle = wKind === 'snow' ? '#b0bec5' : '#1f3b22'; ctx.fillRect(20, gy, leftW - 28, 4);
+  ctx.fillStyle = wKind === 'snow' ? '#eceff1' : '#2e5932';
+  for (let gx = 28; gx < leftW - 18; gx += 22) ctx.fillRect(gx, gy - 3, 3, 3);
+
+  const fx = Math.floor(W * 0.21), fy = gy;
+  ctx.fillStyle = '#6d4c41'; ctx.fillRect(fx - s*3, fy - s, s*6, s);
+  ctx.fillStyle = '#4e342e'; ctx.fillRect(fx - s*2, fy - s*2, s*4, s);
+
+  if ((isNight || phase === 'dusk' || wKind === 'snow') && wKind !== 'rain') {
+    const f = Math.floor(t / 130) % 4;
+    const fg = ctx.createRadialGradient(fx, fy - s*4, 2, fx, fy - s*4, s * 15);
+    fg.addColorStop(0, 'rgba(255, 130, 0, 0.22)'); fg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(fx, fy - s*4, s * 15, 0, Math.PI * 2); ctx.fill();
+    const boost = Math.min(3, Math.floor(D.pve.cpu / 18));
+    const flameCols = ['#ff3d00', '#ff9100', '#ffee58'];
+    for (let row = 0; row < 5 + boost; row++) {
+      const w = Math.max(1, 5 - Math.floor(row * 0.8));
+      const jitter = (((row + f) % 3) - 1) * (row > 0 ? 0.5 : 0);
+      ctx.fillStyle = flameCols[Math.min(2, Math.floor(row / 1.7))];
+      ctx.fillRect(fx - (w * s) / 2 + jitter * s, fy - (row + 2) * s, w * s, s);
+    }
+    embers.forEach(e => {
+      if (e.life <= 0) {
+        e.x = fx + (Math.random() - 0.5) * s * 3; e.y = fy - s * 5;
+        e.vx = (Math.random() - 0.5) * 0.6; e.vy = -0.6 - Math.random() * 1.1; e.life = 0.6 + Math.random() * 0.6;
+      }
+      e.x += e.vx + Math.sin(t * 0.005 + e.y * 0.1) * 0.25; e.y += e.vy; e.life -= 0.015;
+      ctx.fillStyle = `rgba(255, 190, 60, ${Math.max(0, e.life).toFixed(2)})`;
+      ctx.fillRect(Math.floor(e.x), Math.floor(e.y), 3, 3);
+    });
+  } else {
+    for (let k = 0; k < 3; k++) {
+      ctx.fillStyle = 'rgba(180,190,200,0.22)';
+      ctx.fillRect(Math.floor(fx + Math.sin(t * 0.003 + k) * 5), Math.floor(fy - s * 3 - ((t * 0.02 + k * 14) % 36)), 4, 4);
+    }
+  }
+
+  if (catJumpY < 0 || catJumpVy < 0) {
+    catJumpY += catJumpVy;
+    catJumpVy += 0.55;
+    if (catJumpY >= 0) { catJumpY = 0; catJumpVy = 0; }
+  }
+  if (t > catPokeUntil) catJumpTgtX *= 0.93;
+  catJumpX += (catJumpTgtX - catJumpX) * 0.20;
+
+  const cx = Math.floor(W * 0.30 + catJumpX), cy = Math.floor(gy + catJumpY);
+  const happy = t < catHappyUntil, pokedCat = t < catPokeUntil, tailStep = Math.floor(t / 320) % 3;
+  const bodyCol = '#cfd8dc', darkCol = '#90a4ae', earIn = '#ffab91', scarf = '#ff5252';
+  ctx.fillStyle = bodyCol; ctx.fillRect(cx, cy - s*4, s*5, s*4);
+  ctx.fillStyle = darkCol; ctx.fillRect(cx + s*3, cy - s*4, s*2, s*4);
+  px(cx, cy - s, s, '#fff'); px(cx + s*2, cy - s, s, '#fff');
+  ctx.fillStyle = scarf; ctx.fillRect(cx - s, cy - s*5, s*6, s); px(cx + s*4, cy - s*4, s, scarf);
+  ctx.fillStyle = bodyCol; ctx.fillRect(cx - s, cy - s*9, s*6, s*4);
+  px(cx - s, cy - s*10, s, bodyCol); px(cx + s*4, cy - s*10, s, bodyCol);
+  px(cx, cy - s*9, s, earIn); px(cx + s*3, cy - s*9, s, earIn);
+
+  const catBlink = (t % 4100) < 150;
+  if (pokedCat) {
+    px(cx, cy - s*7, s, '#ff6b4a'); px(cx + s*3, cy - s*7, s, '#ff6b4a');
+    ctx.fillStyle = '#ff6b4a'; ctx.font = '700 13px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('!', cx + s * 2, cy - s * 11.5);
+  } else if (happy) { px(cx, cy - s*7, s, '#ff8a80'); px(cx + s*3, cy - s*7, s, '#ff8a80'); }
+  else if (!catBlink) { px(cx, cy - s*7, s, '#ffee58'); px(cx + s*3, cy - s*7, s, '#ffee58'); }
+  px(cx + s*1.5, cy - s*6, s, '#ff8a80');
+  px(cx + s*5, cy - s*2, s, darkCol);
+  px(cx + s*6, cy - s*(3 + (tailStep === 1 ? 1 : 0)), s, darkCol);
+  px(cx + s*7, cy - s*(4 + (tailStep === 2 ? 1 : 0)), s, bodyCol);
+
+  if (wKind === 'rain') {
+    ctx.fillStyle = '#90a4ae'; ctx.fillRect(cx + s*2, cy - s*14, Math.max(2, s*0.5), s*10);
+    ctx.fillStyle = '#ff5252';
+    ctx.fillRect(cx - s*2, cy - s*13, s*9, s*2); ctx.fillRect(cx - s, cy - s*14, s*7, s); ctx.fillRect(cx + s, cy - s*15, s*3, s);
+    ctx.strokeStyle = 'rgba(100, 210, 255, 0.55)'; ctx.lineWidth = 1.5;
+    raindrops.forEach(r => {
+      r.y += r.sp; r.x -= r.sp * 0.18;
+      if (r.y > 0.69) { r.y = 0; r.x = Math.random(); }
+      if (r.x < 0) r.x = 1;
+      const rxp = 20 + r.x * (leftW - 30), ryp = r.y * H;
+      ctx.beginPath(); ctx.moveTo(rxp, ryp); ctx.lineTo(rxp - 2, ryp + r.len); ctx.stroke();
+    });
+  } else if (wKind === 'snow') {
+    snowflakes.forEach(sf => {
+      sf.y += sf.sp; if (sf.y > 0.69) { sf.y = 0; sf.x = Math.random(); }
+      ctx.fillStyle = 'rgba(235, 245, 255, 0.8)';
+      ctx.fillRect(Math.floor(20 + sf.x * (leftW - 30) + Math.sin(t * 0.002 + sf.ph) * 8), Math.floor(sf.y * H), sf.sz, sf.sz);
+    });
+  }
+
+  for (let i = catHearts.length - 1; i >= 0; i--) {
+    const h = catHearts[i]; h.y += h.vy; h.life -= 0.016;
+    if (h.life <= 0) { catHearts.splice(i, 1); continue; }
+    ctx.save(); ctx.globalAlpha = alpha * h.life; ctx.fillStyle = '#ff6b9d'; ctx.font = '16px monospace';
+    ctx.fillText('♥', h.x, h.y); ctx.restore();
+  }
+  for (let i = noteList.length - 1; i >= 0; i--) {
+    const nt = noteList[i]; nt.y += nt.vy; nt.life -= 0.018;
+    if (nt.life <= 0) { noteList.splice(i, 1); continue; }
+    ctx.save(); ctx.globalAlpha = alpha * nt.life; ctx.fillStyle = '#5ac8fa'; ctx.font = '16px monospace';
+    ctx.fillText('♪', nt.x, nt.y); ctx.restore();
+  }
+  tickHourEasterEgg(t, leftW, H * 0.65);
+
+  ctx.textAlign = 'left'; ctx.fillStyle = '#ffffff'; ctx.font = '700 54px monospace';
+  ctx.fillText(info.hm, 22, gy + 62);
+  ctx.fillStyle = '#ffe57f'; ctx.font = '700 14px monospace';
+  const wLabel = D.weather && D.weather.label ? `${D.weather.label} ${D.weather.temp_c}°C` : '';
+  ctx.fillText(`LV.${D.pve.upDays}  ${happy ? 'MEOW ♥' : wLabel}`, 196, gy + 44);
+  ctx.fillStyle = 'rgba(255,255,255,0.48)'; ctx.font = '400 12px monospace';
+  ctx.fillText(`${info.date}`, 196, gy + 64);
+
+  // ===== 右侧两页 RPG 监控面板（默认恢复巅峰颜值布局：4条饱满彩色进度条 + 7大服务；点右侧看3主机全景）=====
+  const rx = W * 0.49, rw = W * 0.47;
+
+  function rpgBar(label, valText, pct, col, y) {
+    ctx.fillStyle = 'rgba(255,255,255,0.88)'; ctx.font = '600 11px monospace';
+    ctx.textAlign = 'left'; ctx.fillText(label, rx, y);
+    ctx.textAlign = 'right'; ctx.fillStyle = col; ctx.fillText(valText, rx + rw, y);
+    ctx.textAlign = 'left';
+    const by = y + 5, bh = 10;
+    ctx.fillStyle = '#141414'; ctx.fillRect(rx, by, rw, bh);
+    ctx.fillStyle = col; ctx.fillRect(rx, by, Math.max(4, rw * Math.min(1, (pct || 0) / 100)), bh);
+    ctx.fillStyle = '#000';
+    for (let k = 12; k < rw; k += 12) ctx.fillRect(rx + k, by, 2, bh);
+  }
+
+  if (panelPage === 0) {
+    // ----- PAGE 1（默认黄金颜值版）：4条饱满彩色RPG进度条 + 7大局域网服务业务详情 -----
+    const allOk = D.netOk && D.pve.ok && D.svcOk;
+    ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
+    ctx.fillText('★ HOMELAB STATUS', rx, 30);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = allOk ? '#69f0ae' : '#ff5252';
+    ctx.fillText((allOk ? 'ALL CLEAR' : 'ALERT!') + '  1/3', rx + rw, 30);
+    ctx.textAlign = 'left';
+
+    const focusMs = (D.nets[D.nets.length - 1] && D.nets[D.nets.length - 1].ms) || 0;
+    rpgBar('CPU', `${D.pve.cpu}% · ${D.hwPve.cpu_ghz ?? '--'}GHz · 负载 ${(D.hwPve.load1 ?? 0).toFixed(2)}`, D.pve.cpu, '#4fc3f7', 56);
+    rpgBar('MEM', `${D.pve.mem}% · ${D.pve.memUsed}/${D.pve.memTot} GB`, D.pve.mem, '#ce93d8', 92);
+    rpgBar('TEMP', `CPU ${D.hwPve.cpu_temp ?? '--'}°C · NVMe ${D.hwPve.nvme_temp ?? '--'}°C · 板 ${D.hwPve.board_temp ?? '--'}°C`, D.hwPve.cpu_temp ?? 40, (D.hwPve.cpu_temp || 0) >= 70 ? '#ff5252' : '#69f0ae', 128);
+    rpgBar('NET', D.nets.map(n => `${n.name}${n.ok ? n.ms : 'X'}`).join(' · ') + ' ms', Math.min(100, Math.max(8, focusMs * 4)), D.netOk ? '#ffd740' : '#ff5252', 164);
+
+    const upSvcs = D.services.filter(x => x.ok).length;
+    ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
+    ctx.fillText(`♦ LAN SERVICES (${upSvcs}/${D.services.length})`, rx, 206);
+    if (D.alerts.length > 0) {
+      ctx.textAlign = 'right'; ctx.fillStyle = '#ff5252'; ctx.font = '600 10px monospace';
+      ctx.fillText('⚠ ' + D.alerts[0], rx + rw, 206);
+      ctx.textAlign = 'left';
+    }
+
+    const colW = rw * 0.50;
+    D.services.slice(0, 8).forEach((sv, i) => {
+      const col = i % 2, row = Math.floor(i / 2);
+      const x = rx + col * colW, y = 232 + row * 26;
+      ctx.fillStyle = sv.ok ? '#69f0ae' : '#ff5252';
+      ctx.fillRect(x, y - 8, 7, 7);
+      ctx.fillStyle = sv.ok ? '#fff' : '#ff8a80';
+      ctx.font = '500 12px monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(sv.name, x + 13, y);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = sv.ok ? '#5ac8fa' : '#ff5252';
+      ctx.font = '400 10px monospace';
+      ctx.fillText(sv.ok ? sv.detail : 'DOWN', x + colW - 14, y);
+    });
+
+    const vy = H - 16;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(255,255,255,0.42)';
+    ctx.font = '500 10px monospace';
+    const vmLine = D.vms.map(v => `${v.status === 'running' ? '●' : '○'}${v.name}${v.status === 'running' ? ' ' + v.cpu + '%' : ''}`).join('   ');
+    ctx.fillText(`PVE: ${vmLine}`, rx, vy);
+  } else if (panelPage === 1) {
+    // ----- PAGE 2: 3 台服务器全景 (PVE .254 + NAS .20 + AI .21) -----
+    ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
+    ctx.fillText('★ CLUSTER HOSTS (3 NODES)', rx, 30);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillText('2/3 · 点此翻页', rx + rw, 30);
+    ctx.textAlign = 'left';
+
+    const halfW = rw * 0.48;
+    const rowGap = Math.max(82, Math.floor((H - 86) / 3));
+    function hostBlock(title, badge, badgeCol, cpu, mem, memTxt, line2, line2Col, y) {
+      ctx.fillStyle = '#fff'; ctx.font = '700 13px monospace';
+      ctx.textAlign = 'left'; ctx.fillText(title, rx, y);
+      ctx.textAlign = 'right'; ctx.fillStyle = badgeCol; ctx.font = '600 11px monospace';
+      ctx.fillText(badge, rx + rw, y);
+      ctx.textAlign = 'left';
+
+      ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 11px monospace';
+      ctx.fillText(`CPU ${cpu}%`, rx, y + 18);
+      drawMiniBar(rx, y + 23, halfW - 6, 10, cpu, '#4fc3f7');
+
+      ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 11px monospace';
+      ctx.fillText(`MEM ${mem}% (${memTxt})`, rx + halfW + 6, y + 18);
+      drawMiniBar(rx + halfW + 6, y + 23, halfW - 6, 10, mem, mem >= 90 ? '#ff5252' : '#ce93d8');
+
+      ctx.fillStyle = line2Col || 'rgba(255,255,255,0.58)';
+      ctx.font = '400 11px monospace';
+      ctx.fillText(line2, rx, y + 50);
+    }
+
+    const pveHot = (D.hwPve.cpu_temp || 0) >= 70;
+    hostBlock(
+      'PVE  192.168.2.254',
+      `VM ${D.runVms}/${D.vms.length} · ${D.hwPve.cpu_ghz || '--'}GHz`,
+      D.pve.ok ? '#69f0ae' : '#ff5252',
+      D.pve.cpu, D.pve.mem, `${D.pve.memUsed}/${D.pve.memTot}G`,
+      `温度 CPU ${D.hwPve.cpu_temp ?? '--'}°C · NVMe ${D.hwPve.nvme_temp ?? '--'}°C · 板 ${D.hwPve.board_temp ?? '--'}°C · 剩 ${D.pve.freeGb}G`,
+      pveHot ? '#ff5252' : '#69f0ae',
+      60
+    );
+
+    const nasDiskWarn = (D.hwNas.disk_pct || 0) >= 90;
+    hostBlock(
+      'NAS  192.168.2.20',
+      `Docker ${D.hwNas.docker_up ?? '--'}/${D.hwNas.docker_tot ?? '--'}`,
+      nasDiskWarn ? '#ff5252' : '#69f0ae',
+      D.hwNas.cpu ?? 0, D.hwNas.mem_pct ?? 0, `${D.hwNas.mem_used ?? '--'}/${D.hwNas.mem_tot ?? '--'}G`,
+      `磁盘 ${D.hwNas.disk_pct ?? '--'}% (剩 ${D.hwNas.free_gb ?? '--'}G)  ·  网速 ↓${fmtSpd(D.hwNas.net_rx_bps)} ↑${fmtSpd(D.hwNas.net_tx_bps)}`,
+      nasDiskWarn ? '#ff5252' : 'rgba(255,255,255,0.62)',
+      60 + rowGap
+    );
+
+    hostBlock(
+      'AI   192.168.2.21',
+      `CPU ${D.hwAi.cpu_temp ?? '--'}°C · GPU ${D.hwAi.gpu_temp ?? '--'}°C`,
+      '#5ac8fa',
+      D.hwAi.cpu ?? 0, D.hwAi.mem_pct ?? 0, `${D.hwAi.mem_used ?? '--'}/${D.hwAi.mem_tot ?? '--'}G`,
+      `磁盘 ${D.hwAi.disk_pct ?? '--'}% (剩 ${D.hwAi.free_gb ?? '--'}G)  ·  网速 ↓${fmtSpd(D.hwAi.net_rx_bps)} ↑${fmtSpd(D.hwAi.net_tx_bps)}`,
+      'rgba(255,255,255,0.62)',
+      60 + rowGap * 2
+    );
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = D.alerts.length > 0 ? '#ff5252' : '#69f0ae';
+    ctx.font = '600 11px monospace';
+    ctx.fillText(D.alerts.length > 0 ? ('⚠ ' + D.alerts.join(' · ')) : '✓ ALL 3 HOSTS HEALTHY', rx, H - 16);
+  } else {
+    // ----- PAGE 3: AI SUBSCRIPTION QUOTAS (Codex / Claude / Antigravity) -----
+    const aq = P.ai_quotas || {};
+    const cx = aq.codex || {};
+    const cl = aq.claude || {};
+    const ag = aq.antigravity || {};
+    ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
+    ctx.fillText('★ AI QUOTAS', rx, 30);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.fillText('3/3 · 点此翻页', rx + rw, 30);
+    ctx.textAlign = 'left';
+
+    const qCol = (rem) => rem == null ? '#64748b' : rem < 10 ? '#ff5252' : rem < 25 ? '#fbbf24' : '#22d3ee';
+    const cx5 = typeof cx.rem_5h === 'number' ? cx.rem_5h : null;
+    const cx7 = typeof cx.rem_7d === 'number' ? cx.rem_7d : null;
+    rpgBar('CODEX 5H', cx5 != null ? `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置 (${cx.plan || 'plus'})` : '等待同步…', cx5 ?? 0, qCol(cx5), 62);
+    rpgBar('CODEX 7D', cx7 != null ? `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置` : '--', cx7 ?? 0, cx7 != null && cx7 < 20 ? '#fbbf24' : '#38bdf8', 104);
+
+    const cl5 = typeof cl.rem_5h === 'number' ? cl.rem_5h : null;
+    const cl7 = typeof cl.rem_7d === 'number' ? cl.rem_7d : null;
+    rpgBar('CLAUDE 5H', cl5 != null ? `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}` : '等待同步…', cl5 ?? 0, cl5 != null && cl5 < 20 ? '#fbbf24' : '#ff7b47', 156);
+    rpgBar('CLAUDE 7D', cl7 != null ? `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}` : '--', cl7 ?? 0, '#fb923c', 198);
+
+    ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
+    ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 248);
+    ctx.fillStyle = '#93c5fd'; ctx.font = '600 13px monospace';
+    ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 272);
+  }
+
+  ctx.restore();
+}
+
+// ===== 100% 统一画风的方块像素猫（与营地里坐在篝火旁的红围巾像素猫完全是同一只！）=====
+// 在 scale = 1.0 时，它的像素眼位置正好包裹锁屏大眼睛；缩小到 0.22 时就是营地里的那只像素猫！
+function drawContinuousCat(cx, cy, scale, bodyAlpha, t, running, pullingEdgeX) {
+  const ew = Math.min(W * 0.175, 152);
+  const eh = Math.min(H * 0.42, 168);
+  const gap = ew * 1.48;
+  const severe = !D.netOk || !D.pve.ok || !D.svcOk;
+  const warn = D.alerts.length > 0;
+  const baseCol = severe ? '#ff3b30' : (warn ? '#ff9f0a' : '#29e3ff');
+
+  // 像素块基准单位 u：让猫头的 6×4 像素网格正好包住两只大眼睛（间距 gap）
+  const u = Math.round(gap * 0.36);
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+
+  // 1. 纯正方块像素猫轮廓（与营地小猫完全一致的配色与结构！）
+  if (bodyAlpha > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = bodyAlpha;
+    const bodyCol = '#cfd8dc', darkCol = '#90a4ae', earIn = '#ffab91', scarf = '#ff5252';
+    const tailStep = Math.floor(t / 240) % 3;
+    const stepOff = running ? (Math.floor(t / 140) % 2 === 0 ? u * 0.35 : -u * 0.35) : 0;
+
+    // 猫头（6u × 4u，眼睛中心在 y = 0，猫头从 y = -2u 到 +2u）
+    ctx.fillStyle = bodyCol;
+    ctx.fillRect(-3 * u, -2 * u, 6 * u, 4 * u);
+    // 左右方块像素耳朵 + 粉红内耳
+    ctx.fillRect(-3 * u, -3 * u, 1.5 * u, u);
+    ctx.fillRect(1.5 * u, -3 * u, 1.5 * u, u);
+    ctx.fillStyle = earIn;
+    ctx.fillRect(-2.5 * u, -2 * u, u, u * 0.75);
+    ctx.fillRect(1.5 * u, -2 * u, u, u * 0.75);
+
+    // 标志性方块小红围巾（带右侧垂下来的围巾尾）
+    ctx.fillStyle = scarf;
+    ctx.fillRect(-3 * u, 2 * u, 6 * u, u);
+    ctx.fillRect(1.8 * u, 3 * u, u, u * 1.2);
+
+    // 方块身体（5u × 4u，右侧暗灰阴影）
+    ctx.fillStyle = bodyCol;
+    ctx.fillRect(-2.5 * u, 3 * u, 5 * u, 3.8 * u);
+    ctx.fillStyle = darkCol;
+    ctx.fillRect(0.5 * u, 3 * u, 2 * u, 3.8 * u);
+
+    // 两只方块小白爪（跑动时前后交替迈步）
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(-2.4 * u + stepOff, 6 * u, 1.2 * u, u);
+    ctx.fillRect(0.8 * u - stepOff, 6 * u, 1.2 * u, u);
+
+    // 方块阶梯尾巴（随节奏摇摆）
+    ctx.fillStyle = darkCol;
+    ctx.fillRect(2.5 * u, 4.8 * u, u, u);
+    ctx.fillRect(3.5 * u, (3.8 - (tailStep === 1 ? 0.6 : 0)) * u, u, u);
+    ctx.fillStyle = bodyCol;
+    ctx.fillRect(4.5 * u, (2.8 - (tailStep === 2 ? 0.6 : 0)) * u, u, u);
+
+    // 像素小粉鼻
+    ctx.fillStyle = '#ff8a80';
+    ctx.fillRect(-0.4 * u, 0.9 * u, 0.8 * u, 0.6 * u);
+    ctx.restore();
+  }
+
+  // 2. 同一双大眼睛（随着 bodyAlpha 显现，圆角大眼平滑变成贴合猫脸的方块像素发光眼！）
+  const curEw = ew * (1 - bodyAlpha * 0.36);
+  const curEh = eh * (1 - bodyAlpha * 0.36);
+  const curGap = gap * (1 - bodyAlpha * 0.14);
+  const curRad = Math.max(4, Math.min(curEw * 0.4, curEh * 0.48) * (1 - bodyAlpha * 0.85));
+
+  [-1, 1].forEach(side => {
+    const ex = side * curGap * 0.56;
+    const ey = -0.1 * u * bodyAlpha;
+    const g = ctx.createLinearGradient(ex, ey - curEh / 2, ex, ey + curEh / 2);
+    g.addColorStop(0, '#ffffff');
+    g.addColorStop(0.2, bodyAlpha > 0.6 ? '#ffee58' : baseCol);
+    g.addColorStop(1, bodyAlpha > 0.6 ? '#ffb300' : '#0077cc');
+    ctx.fillStyle = g;
+    ctx.shadowColor = bodyAlpha > 0.6 ? '#ffee58' : baseCol;
+    ctx.shadowBlur = 24 * scale;
+    roundRect(ex - curEw / 2, ey - curEh / 2, curEw, curEh, curRad);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // 眼内大瞳孔（显形后逐渐淡出成像素暖黄大眼，跑动时朝右看、拉幕布时朝左看）
+    const pupAlpha = Math.max(0, 1 - bodyAlpha * 0.75);
+    if (pupAlpha > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = pupAlpha;
+      const dir = pullingEdgeX != null ? -1 : (running ? 1 : 0);
+      const pupX = ex + dir * curEw * 0.2;
+      ctx.fillStyle = '#030c18';
+      ctx.beginPath();
+      ctx.ellipse(pupX, ey, curEw * 0.25, curEh * 0.27, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.9)';
+      ctx.beginPath();
+      ctx.arc(pupX - curEw * 0.08, ey - curEh * 0.09, curEw * 0.075, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  });
+
+  ctx.restore();
+}
+
+// ===== 久坐 1 小时提醒：像素小猫端着冰蓝水杯蹦出来提醒喝水休息！=====
+function drawHydrateAlert(t) {
+  const s = Math.max(7, Math.floor(H / 40));
+  const hop = Math.abs(Math.sin(t * 0.005)) * s * 1.4;
+  const cx = Math.floor(W * 0.30);
+  const cy = Math.floor(H * 0.68 - hop);
+  const tailStep = Math.floor(t / 260) % 3;
+
+  ctx.save();
+  // 像素红围巾小猫
+  const bodyCol = '#cfd8dc', darkCol = '#90a4ae', earIn = '#ffab91', scarf = '#ff5252';
+  ctx.fillStyle = bodyCol; ctx.fillRect(cx, cy - s*4, s*5, s*4);
+  ctx.fillStyle = darkCol; ctx.fillRect(cx + s*3, cy - s*4, s*2, s*4);
+  ctx.fillStyle = '#fff'; ctx.fillRect(cx, cy - s, s, s); ctx.fillRect(cx + s*2, cy - s, s, s);
+  ctx.fillStyle = scarf; ctx.fillRect(cx - s, cy - s*5, s*6, s); ctx.fillRect(cx + s*4, cy - s*4, s, s);
+  ctx.fillStyle = bodyCol; ctx.fillRect(cx - s, cy - s*9, s*6, s*4);
+  ctx.fillRect(cx - s, cy - s*10, s, s); ctx.fillRect(cx + s*4, cy - s*10, s, s);
+  ctx.fillStyle = earIn; ctx.fillRect(cx, cy - s*9, s, s); ctx.fillRect(cx + s*3, cy - s*9, s, s);
+  ctx.fillStyle = '#ffee58'; ctx.fillRect(cx, cy - s*7, s, s); ctx.fillRect(cx + s*3, cy - s*7, s, s);
+  ctx.fillStyle = '#ff8a80'; ctx.fillRect(cx + s*1.5, cy - s*6, s, s);
+  ctx.fillStyle = darkCol; ctx.fillRect(cx + s*5, cy - s*2, s, s);
+  ctx.fillRect(cx + s*6, cy - s*(3 + (tailStep === 1 ? 1 : 0)), s, s);
+  ctx.fillStyle = bodyCol; ctx.fillRect(cx + s*7, cy - s*(4 + (tailStep === 2 ? 1 : 0)), s, s);
+
+  // 小猫前面一杯发光像素水杯（带跳动小水滴）
+  const wx = cx - s * 4.5, wy = cy - s * 4;
+  ctx.fillStyle = '#e1f5fe'; ctx.fillRect(wx, wy, s*3, s*4);
+  ctx.fillStyle = '#29b6f6'; ctx.fillRect(wx + s*0.4, wy + s*1.1, s*2.2, s*2.5);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(wx + s*0.7, wy + s*1.5, s*0.5, s*1.2);
+  // 向上飘的像素小水珠
+  const dy = ((t * 0.03) % 24);
+  ctx.fillStyle = '#4fc3f7';
+  ctx.fillRect(wx + s, wy - s - dy, 4, 6);
+
+  // 右侧大字温馨提示
+  const tx = W * 0.46;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#4fc3f7';
+  ctx.font = '700 32px -apple-system, "PingFang SC", sans-serif';
+  ctx.fillText('起来喝口水吧 💧', tx, H * 0.42);
+  ctx.fillStyle = 'rgba(255,255,255,0.82)';
+  ctx.font = '500 18px -apple-system, "PingFang SC", sans-serif';
+  ctx.fillText(`你已经连续在桌前坐了 ${Math.max(60, P.seated_min || 60)} 分钟`, tx, H * 0.54);
+  ctx.fillStyle = 'rgba(255,255,255,0.42)';
+  ctx.font = '400 13px -apple-system, "PingFang SC", sans-serif';
+  ctx.fillText('站起来伸个懒腰、远眺一下  ·  轻点屏幕关闭提醒', tx, H * 0.66);
+  ctx.restore();
+}
+
+function drawApprovalStage(t) {
+  const ap = P.approval;
+  if (!ap || !ap.id) { approvalBtns = []; return false; }
+  const appKey = String(ap.app || 'claude').toLowerCase();
+  const pulse = 0.55 + 0.45 * Math.sin(t * 0.007);
+  ctx.save();
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, W, H);
+  // 呼吸荧光警示边框
+  ctx.strokeStyle = 'rgba(251, 191, 36, ' + (0.45 + 0.45 * pulse).toFixed(2) + ')';
+  ctx.lineWidth = 4;
+  ctx.shadowColor = '#fbbf24';
+  ctx.shadowBlur = 22;
+  roundRect(12, 12, W - 24, H - 24, 24);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // 顶部 App 图标 + 标题
+  const im = appIconImgs[appKey];
+  const padX = Math.max(36, W * 0.07);
+  const topY = Math.max(40, H * 0.13);
+  if (im && im.complete && im.naturalWidth > 0) {
+    ctx.save();
+    roundRect(padX, topY, 44, 44, 11);
+    ctx.clip();
+    ctx.drawImage(im, padX - 2, topY - 2, 48, 48);
+    ctx.restore();
+  }
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fbbf24';
+  ctx.font = '700 13px monospace';
+  ctx.fillText('AI APPROVAL · ' + appKey.toUpperCase(), padX + 58, topY + 16);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 20px -apple-system, sans-serif';
+  ctx.fillText(String(ap.title || ap.tool || '请求权限确认').slice(0, 34), padX + 58, topY + 42);
+
+  // 命令 / 详情卡片
+  const boxY = topY + 62;
+  const boxH = Math.max(66, H * 0.28);
+  const boxW = W - padX * 2;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
+  roundRect(padX, boxY, boxW, boxH, 14);
+  ctx.fill();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 15px monospace';
+  const detail = String(ap.detail || '');
+  const maxChars = Math.max(24, Math.floor((boxW - 28) / 9.2));
+  const line1 = detail.slice(0, maxChars);
+  const line2 = detail.length > maxChars ? detail.slice(maxChars, maxChars * 2 - 1) + (detail.length > maxChars * 2 ? '…' : '') : '';
+  ctx.fillText(line1, padX + 16, boxY + 30);
+  if (line2) ctx.fillText(line2, padX + 16, boxY + 54);
+
+  // 底部双大触控按钮：拒绝 / 放行
+  const btnY = H - Math.max(88, H * 0.25);
+  const btnH = Math.max(56, H * 0.16);
+  const gap = 22;
+  const btnW = (boxW - gap) / 2;
+  const denyBtn = { x: padX, y: btnY, w: btnW, h: btnH, decision: 'deny' };
+  const allowBtn = { x: padX + btnW + gap, y: btnY, w: btnW, h: btnH, decision: 'allow' };
+  approvalBtns = [denyBtn, allowBtn];
+
+  // 拒绝按钮
+  ctx.fillStyle = 'rgba(255, 59, 92, 0.16)';
+  ctx.strokeStyle = '#ff3b5c';
+  ctx.lineWidth = 2.5;
+  roundRect(denyBtn.x, denyBtn.y, denyBtn.w, denyBtn.h, 16);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#ff6b81';
+  ctx.font = '700 20px -apple-system, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('✕  拒绝 DENY', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h / 2 + 7);
+
+  // 放行按钮
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.20)';
+  ctx.strokeStyle = '#34d399';
+  ctx.lineWidth = 2.5;
+  ctx.shadowColor = '#34d399';
+  ctx.shadowBlur = 14;
+  roundRect(allowBtn.x, allowBtn.y, allowBtn.w, allowBtn.h, 16);
+  ctx.fill(); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#6ee7b7';
+  ctx.fillText('✓  放行 ALLOW', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h / 2 + 7);
+  ctx.restore();
+  return true;
+}
+
+// ===== 主循环（电影级一镜到底调度 + 10分钟全黑休息 + 1小时喝水提醒）=====
+function loop(t) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, W, H);
+
+  // AI Agent 权限审批独占弹层（最高优先级，点按或语音放行/拒绝）
+  if (drawApprovalStage(t)) {
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // 离开超过 10 分钟：100% 纯黑 OLED 像素全灭休息，人回来瞬间免解锁亮屏！（番茄钟专注期间不息屏）
+  if (P.deep_sleep && !isPomoActive()) {
+    scene = 'eyes';
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // 连续久坐满 1 小时：像素小猫端水杯提醒喝水休息
+  if (hydrateActive) {
+    drawHydrateAlert(t);
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // 小橘子语音对话专属纯黑舞台（与猫眼/营地彻底分离，绝不重叠）
+  if (isVoiceStageActive(t)) {
+    drawVoiceStage(t);
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // AI Agent 任务完成全局全屏独占双闪（无论当前在猫眼、营地监控还是音乐页都能看到）
+  if (drawTaskFlashStage(t)) {
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // 小橘子音乐播放专属纯黑 OLED 舞台（戴耳机大眼 + 频谱 + 进度 + 触控）
+  if (isMusicStageActive()) {
+    drawMusicStage(t);
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  followupBtn = null;
+  function drawFollowupPill() {
+    const fh = P.followup_hint;
+    if (!fh || !fh.active) return;
+    const pw = Math.min(W - 48, 390), ph = 34;
+    const px = (W - pw) / 2, py = H - ph - 12;
+    followupBtn = { x: px, y: py, w: pw, h: ph };
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+    ctx.lineWidth = 1.6;
+    ctx.shadowColor = '#38bdf8';
+    ctx.shadowBlur = 10;
+    roundRect(px, py, pw, ph, 17);
+    ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.font = '600 12px -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    const txt = String(fh.summary || '后台任务已完成').slice(0, 22);
+    ctx.fillText('💬 ' + txt, px + 14, py + 21);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText('点此追问 ▸', px + pw - 14, py + 21);
+    ctx.restore();
+  }
+  if (scene === 'eyes') {
+    drawEyesLockscreen(t, 1);
+    drawFollowupPill();
+    const busyNow = !!((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70);
+    // 人在桌前时，定时自动上演完整“眼睛显形猫 → 缩小 → 跑去右边 → 拉出监控”一镜到底！（番茄钟专注与戴 VR 干活期间不打扰）
+    if (P.present && !camStream && !isPomoActive() && !busyNow && t > nextAutoShowAt) {
+      triggerOpenSequence(true);
+    }
+  } else if (scene === 'camp') {
+    drawPixelCatCamp(t, 1);
+    drawFollowupPill();
+    if ((t - lastInteract) > IDLE_LOCK_MS) {
+      triggerCloseSequence();
+    } else if ((t - lastPageFlip) > PAGE_CYCLE_MS) {
+      panelPage = (panelPage + 1) % 3;
+      lastPageFlip = t;
+    }
+  } else if (scene === 'opening' || scene === 'closing') {
+    const raw = clamp01((t - seqStart) / seqDur);
+    // closing 时直接平滑倒放整段电影！
+    const p = scene === 'opening' ? raw : (1 - raw);
+
+    // 4 幕连续分镜时间轴 p ∈ [0, 1]：
+    // [0.00 ~ 0.24]: 大眼睛原地不动，周围从纯黑渐显出完整像素猫轮廓 (bodyAlpha 0 -> 1)
+    // [0.24 ~ 0.50]: 整只猫平滑缩小 (scale 1.0 -> 0.24) 并落到营地草坪高度
+    // [0.50 ~ 0.72]: 小猫迈着小短腿一蹦一跳跑到屏幕最右侧边缘 (x: 0.5W -> 0.90W)
+    // [0.72 ~ 1.00]: 小猫抓住屏幕右边缘，把整个像素小猫营地 + Homelab 监控屏从右边拉出来！
+    const bodyAlpha = easeInOut(clamp01(p / 0.24));
+    const shrinkT = easeInOut(clamp01((p - 0.24) / 0.26));
+    const runT = easeInOut(clamp01((p - 0.50) / 0.22));
+    const pullT = easeInOut(clamp01((p - 0.72) / 0.28));
+
+    const scale = 1.0 - shrinkT * 0.76; // 1.0 -> 0.24
+    const hop = (p > 0.50 && p < 0.72) ? Math.abs(Math.sin(runT * Math.PI * 5)) * 18 : 0;
+
+    let catX = W * 0.5;
+    let catY = H * 0.5 + shrinkT * (H * 0.12) - hop;
+
+    if (p >= 0.50 && p < 0.72) {
+      catX = W * 0.5 + runT * (W * 0.42);
+    } else if (p >= 0.72) {
+      // 小猫抓着监控幕布左边缘一起往左拉出来！
+      const edgeX = Math.floor((1 - pullT) * W);
+      catX = edgeX - 38;
+      catY = H * 0.56 + Math.sin(t * 0.025) * 3;
+
+      // 绘制被拉出来的监控屏
+      ctx.save();
+      ctx.translate(edgeX, 0);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = 'rgba(41, 227, 255, 0.35)';
+      ctx.fillRect(0, 0, 2, H);
+      drawPixelCatCamp(t, 1);
+      ctx.restore();
+
+      drawContinuousCat(catX, catY, scale, 1, t, true, edgeX);
+    }
+
+    if (p < 0.72) {
+      drawContinuousCat(catX, catY, scale, bodyAlpha, t, p >= 0.50, null);
+    }
+
+    if (raw >= 1) {
+      if (scene === 'opening') {
+        scene = 'camp';
+        lastPageFlip = t;
+        lastInteract = autoBrief ? (t - (IDLE_LOCK_MS - 15000)) : t;
+      } else {
+        scene = 'eyes';
+        nextAutoShowAt = t + 1800000;
+      }
+    }
+  }
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+<script src="/bridge.js"></script>
+</body>
+</html>

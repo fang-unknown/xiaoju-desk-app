@@ -1,0 +1,9 @@
+[package]
+name = "xiaoju-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared protocol types and core state models for XiaoJu Desk desktop and mobile apps"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
