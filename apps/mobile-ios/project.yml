@@ -1,0 +1,33 @@
+name: XiaoJuDeskMobile
+options:
+  bundleIdPrefix: com.xiaoju
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+
+targets:
+  XiaoJuDeskMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    resources:
+      - path: Resources/oled-display
+        type: folder
+        optional: true
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xiaoju.desk
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UIViewControllerBasedStatusBarAppearance: NO
+    preBuildScripts:
+      - name: Sync Shared OLED Display Assets
+        script: |
+          mkdir -p "${SRCROOT}/Resources/oled-display"
+          rsync -a --delete "${SRCROOT}/../oled-display/" "${SRCROOT}/Resources/oled-display/"

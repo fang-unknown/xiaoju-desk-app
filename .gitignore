@@ -12,3 +12,5 @@ apps/mobile-android/.gradle/
 apps/mobile-android/build/
 apps/mobile-android/app/build/
 apps/mobile-android/app/src/main/assets/oled-display/
+apps/mobile-ios/Resources/oled-display/
+apps/mobile-ios/*.xcodeproj/
