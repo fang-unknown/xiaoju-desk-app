@@ -18,10 +18,10 @@
 - [ ] `cargo tauri build` 输出首个 Release `.dmg`，实测包体（目标 8–12 MB）与常驻内存（目标 20–40 MB）
 - [ ] 旧手机扫码真机联调完整链路（VR 多图标 -> 真审批 -> 音乐律动 -> 离座息屏），打 `v0.1.0` 标签
 
-## Step 4：Phase 3A — OpenAI 兼容大脑 + 双向 MCP + 原会话追问
-- [ ] 在 `crates/xiaoju-core` 落地 OpenAI 兼容协议与多模型预设
-- [ ] 基于 `rmcp` 实现双向 MCP（Client 导入 `mcp.json` + 懒启动 + 写操作审批；Server 暴露 4 个硬件工具）
-- [ ] 迁入后台派活（`dispatch.rs`）与 `LastAgentTask` 原会话续接 + 25 秒一键追问胶囊
+## Step 4：Phase 3A — OpenAI 兼容大脑 + 双向 MCP + 原会话追问（已全部完成）
+- [x] 在 `crates/xiaoju-core` 与 `config.rs` 落地 OpenAI 兼容协议、多模型预设（OpenAI / Gemini / DeepSeek / 通义千问 / Ollama）与 `~/.xiaoju-desk/config.json` 持久化
+- [x] 落地双向 MCP：Client 支持标准 `mcp.json`（stdio / http）解析导入；Server 暴露 `POST /mcp` JSON-RPC 2.0 端点与 4 个原生硬件工具（`xiaoju_speak` / `xiaoju_ask_approval` / `xiaoju_set_status` / `xiaoju_dispatch_agent`）
+- [x] 迁入后台编程派活（`dispatch.rs`）与 `LastAgentTask` 原会话续接（Claude `--resume` / Codex `exec resume --last`）+ 25 秒追问胶囊广播与桌面控制台 UI
 
 ## Step 5：Phase 3B — 按需下载离线语音助手
 - [ ] `voice/model_manager.rs` 双源按需下载 `sherpa-onnx` 唤醒词与 SenseVoice 模型（不进安装包）

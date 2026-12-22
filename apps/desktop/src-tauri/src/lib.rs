@@ -1,5 +1,8 @@
 mod agents;
+mod config;
+mod dispatch;
 mod hooks;
+mod mcp;
 mod media;
 mod presence;
 mod server;
@@ -12,7 +15,7 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
-use xiaoju_core::{ApprovalRequest, DesktopSummary};
+use xiaoju_core::{AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry};
 
 use crate::hooks::HookStatus;
 use crate::state::{now_secs, AppState};
@@ -37,7 +40,7 @@ fn open_or_focus_settings(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("XiaoJu Desk 控制台")
-        .inner_size(840.0, 640.0)
+        .inner_size(900.0, 720.0)
         .resizable(true)
         .build();
 }
@@ -45,8 +48,9 @@ fn open_or_focus_settings(app: &AppHandle) {
 #[tauri::command]
 fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
     let lan_url = state.lan_url();
+    let mcp_endpoint = format!("{}/mcp", state.local_url());
     let busy = state.active_busy_state();
-    let (ai_quotas, pending_approval, music) = state
+    let (ai_quotas, pending_approval, music, last_task) = state
         .inner
         .read()
         .map(|g| {
@@ -54,18 +58,87 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
                 g.ai_quotas.clone(),
                 g.pending_approval.clone(),
                 g.music_state.clone(),
+                g.last_task.clone(),
             )
         })
-        .unwrap_or_else(|_| (serde_json::json!({}), None, Default::default()));
+        .unwrap_or_else(|_| (serde_json::json!({}), None, Default::default(), None));
     DesktopSummary {
         qr_svg: make_qr_svg(&lan_url),
         lan_url,
+        mcp_endpoint,
         active_apps: busy.apps,
         ai_quotas,
         pending_approval,
         music,
+        last_task,
         port: state.port,
     }
+}
+
+#[tauri::command]
+fn get_app_config() -> AppConfig {
+    config::load_config()
+}
+
+#[tauri::command]
+fn save_llm_config(llm: LlmConfig, workspace_root: Option<String>) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.llm = llm;
+    if let Some(ws) = workspace_root {
+        if !ws.trim().is_empty() {
+            cfg.workspace_root = ws.trim().to_string();
+        }
+    }
+    config::save_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn apply_llm_preset_cmd(preset: String) -> Result<LlmConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.llm = config::apply_llm_preset(&preset, &cfg.llm);
+    config::save_config(&cfg)?;
+    Ok(cfg.llm)
+}
+
+#[tauri::command]
+fn import_mcp_servers(raw_json: String) -> Result<Vec<McpServerEntry>, String> {
+    let parsed = config::parse_mcp_json(&raw_json)?;
+    let mut cfg = config::load_config();
+    for entry in parsed {
+        if let Some(existing) = cfg.mcp_servers.iter_mut().find(|e| e.name == entry.name) {
+            *existing = entry;
+        } else {
+            cfg.mcp_servers.push(entry);
+        }
+    }
+    config::save_config(&cfg)?;
+    Ok(cfg.mcp_servers)
+}
+
+#[tauri::command]
+fn dispatch_agent_task(
+    state: State<AppState>,
+    agent: String,
+    prompt: String,
+    workdir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    dispatch::spawn_agent_dispatch(
+        state.inner().clone(),
+        &agent,
+        prompt,
+        workdir,
+        String::new(),
+        false,
+    )
+}
+
+#[tauri::command]
+fn followup_agent_task(
+    state: State<AppState>,
+    prompt: String,
+) -> Result<serde_json::Value, String> {
+    dispatch::followup_last_task(state.inner().clone(), prompt)
 }
 
 #[tauri::command]
@@ -183,6 +256,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_summary,
+            get_app_config,
+            save_llm_config,
+            apply_llm_preset_cmd,
+            import_mcp_servers,
+            dispatch_agent_task,
+            followup_agent_task,
             get_hook_statuses,
             install_tool_hook,
             uninstall_tool_hook,

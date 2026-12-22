@@ -192,15 +192,55 @@ async fn post_followup_hint(
     State(st): State<AppState>,
     Json(body): Json<FollowupHint>,
 ) -> &'static str {
-    if let Ok(mut guard) = st.inner.write() {
-        guard.followup_hint = FollowupHint {
-            active: body.active,
-            app: body.app,
-            summary: body.summary,
-            ts: if body.ts > 0.0 { body.ts } else { now_secs() },
-        };
-    }
+    st.set_followup_hint(body);
     "ok"
+}
+
+async fn post_mcp(
+    State(st): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    Json(crate::mcp::handle_mcp_rpc(&st, body).await)
+}
+
+#[derive(Deserialize)]
+struct DispatchPayload {
+    agent: Option<String>,
+    prompt: String,
+    workdir: Option<String>,
+}
+
+async fn post_dispatch(
+    State(st): State<AppState>,
+    Json(body): Json<DispatchPayload>,
+) -> Json<serde_json::Value> {
+    let agent = body.agent.unwrap_or_else(|| "claude".into());
+    match crate::dispatch::spawn_agent_dispatch(st, &agent, body.prompt, body.workdir, String::new(), false) {
+        Ok(v) => Json(v),
+        Err(e) => Json(serde_json::json!({ "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct FollowupPayload {
+    prompt: String,
+}
+
+async fn post_dispatch_followup(
+    State(st): State<AppState>,
+    Json(body): Json<FollowupPayload>,
+) -> Json<serde_json::Value> {
+    match crate::dispatch::followup_last_task(st, body.prompt) {
+        Ok(v) => Json(v),
+        Err(e) => Json(serde_json::json!({ "error": e })),
+    }
+}
+
+async fn get_dispatch_last(State(st): State<AppState>) -> Json<serde_json::Value> {
+    match st.get_last_task() {
+        Some(t) => Json(serde_json::to_value(t).unwrap_or(serde_json::Value::Null)),
+        None => Json(serde_json::Value::Null),
+    }
 }
 
 #[derive(Deserialize)]
@@ -364,6 +404,10 @@ pub async fn run_server(state: AppState) {
         .route("/api/approval/decide", post(post_approval_decide))
         .route("/api/pet_event", post(post_pet_event))
         .route("/api/pet_event/next", get(get_pet_event_next))
+        .route("/mcp", post(post_mcp))
+        .route("/api/dispatch", post(post_dispatch))
+        .route("/api/dispatch/followup", post(post_dispatch_followup))
+        .route("/api/dispatch/last", get(get_dispatch_last))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port);

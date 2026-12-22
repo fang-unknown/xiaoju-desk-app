@@ -88,3 +88,18 @@ h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 10px
 }
 .btn:hover { border-color: var(--accent); }
 .btn.primary { background: #0284c7; border-color: #0284c7; color: #fff; font-weight: 600; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.form-row { display: flex; gap: 8px; }
+.form-col { display: flex; flex-direction: column; gap: 8px; }
+.input {
+  width: 100%;
+  background: #0f131b;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  outline: none;
+}
+.input:focus { border-color: var(--accent); }
+.textarea { min-height: 92px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }

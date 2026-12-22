@@ -33,6 +33,13 @@
           <button class="btn" data-music-cmd="toggle">播放/暂停</button>
           <button class="btn" data-music-cmd="next">下一首</button>
         </div>
+
+        <h2 style="margin-top:16px;">本机 MCP Server 端点</h2>
+        <div class="url-row">
+          <code id="mcp-url">--</code>
+          <button id="btn-copy-mcp" class="btn">复制</button>
+        </div>
+        <p class="hint">已暴露 4 个硬件工具（xiaoju_speak / xiaoju_ask_approval / xiaoju_set_status / xiaoju_dispatch_agent），支持任意外部 AI 客户端直连。</p>
       </div>
 
       <div class="card">
@@ -46,12 +53,62 @@
         <div id="hooks-list" class="quotas">正在检测本机 AI 工具…</div>
         <p id="hook-toast" class="hint" style="margin-top:6px;"></p>
 
+        <h2 style="margin-top:16px;">后台编程派活与原会话追问</h2>
+        <div class="form-row">
+          <select id="dispatch-agent" class="input" style="max-width:128px;">
+            <option value="claude">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="antigravity">Antigravity</option>
+          </select>
+          <input id="dispatch-prompt" class="input" type="text" placeholder="输入后台任务或追问指令…" />
+        </div>
+        <div class="actions" style="margin-top:8px;">
+          <button id="btn-dispatch" class="btn primary">派发新任务</button>
+          <button id="btn-followup" class="btn">原会话追问</button>
+        </div>
+        <div id="last-task-box" class="q-row" style="margin-top:8px;flex-direction:column;gap:4px;">
+          <span style="color:#94a3b8;">暂无最近后台任务</span>
+        </div>
+
         <h2 style="margin-top:16px;">快速联调测试</h2>
         <div class="actions">
           <button id="btn-test-vr" class="btn">测试 VR 多图标</button>
           <button id="btn-test-approval" class="btn">测试审批弹窗</button>
           <button id="btn-test-clear" class="btn">清除测试状态</button>
         </div>
+      </div>
+    </section>
+
+    <section class="grid-2" style="margin-top:14px;">
+      <div class="card">
+        <h2>OpenAI 兼容模型配置</h2>
+        <div class="actions" style="margin-bottom:10px;">
+          <button class="btn" data-preset="gemini">Gemini</button>
+          <button class="btn" data-preset="openai">OpenAI</button>
+          <button class="btn" data-preset="deepseek">DeepSeek</button>
+          <button class="btn" data-preset="qwen">通义千问</button>
+          <button class="btn" data-preset="ollama">Ollama 本地</button>
+        </div>
+        <div class="form-col">
+          <input id="llm-base-url" class="input" type="text" placeholder="Base URL（例如 api.openai.com/v1）" />
+          <input id="llm-model" class="input" type="text" placeholder="模型名称（例如 gemini-2.5-flash）" />
+          <input id="llm-api-key" class="input" type="password" placeholder="API Key（Ollama 本地可留空）" />
+          <input id="workspace-root" class="input" type="text" placeholder="默认工作目录（例如 ~/workspace）" />
+        </div>
+        <div class="actions" style="margin-top:10px;align-items:center;">
+          <button id="btn-save-llm" class="btn primary">保存配置</button>
+          <span id="llm-toast" class="hint" style="margin:0;"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>MCP Client 工具导入（标准 mcp.json）</h2>
+        <textarea id="mcp-json-input" class="input textarea" placeholder='粘贴 Claude Desktop / Cursor 的 mcp.json（含 mcpServers 对象）'></textarea>
+        <div class="actions" style="margin-top:8px;align-items:center;">
+          <button id="btn-import-mcp" class="btn primary">解析并导入</button>
+          <span id="mcp-toast" class="hint" style="margin:0;"></span>
+        </div>
+        <div id="mcp-servers-list" class="quotas" style="margin-top:10px;">暂未导入外部 MCP Server</div>
       </div>
     </section>
   </main>

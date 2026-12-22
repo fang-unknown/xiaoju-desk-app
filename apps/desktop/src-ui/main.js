@@ -1,10 +1,12 @@
 const invoke = window.__TAURI__?.core?.invoke;
+let currentPreset = 'gemini';
 
 async function refreshSummary() {
   if (!invoke) return;
   try {
     const s = await invoke('get_desktop_summary');
     document.getElementById('lan-url').textContent = s.lan_url;
+    document.getElementById('mcp-url').textContent = s.mcp_endpoint || '--';
     document.getElementById('qr-box').innerHTML = s.qr_svg;
 
     const appsEl = document.getElementById('active-apps');
@@ -36,6 +38,18 @@ async function refreshSummary() {
     } else {
       mEl.textContent = '未在播放';
     }
+
+    const ltEl = document.getElementById('last-task-box');
+    if (ltEl) {
+      const lt = s.last_task;
+      if (lt && lt.summary) {
+        const badge = lt.ok ? '✅' : '⚠️';
+        const sidTag = lt.session_id ? ` · 会话 ${lt.session_id.slice(0, 8)}` : '';
+        ltEl.innerHTML = `<div style="font-weight:600;">${badge} ${lt.summary}</div><div style="font-size:11px;color:#94a3b8;">${lt.agent}${sidTag} · ${lt.workdir}</div>`;
+      } else {
+        ltEl.innerHTML = '<span style="color:#94a3b8;">暂无最近后台任务</span>';
+      }
+    }
   } catch (e) {
     console.error(e);
   }
@@ -60,6 +74,44 @@ async function refreshHooks() {
         ${actionBtn}
       </div>`;
     }).join('');
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function renderMcpServers(list) {
+  const el = document.getElementById('mcp-servers-list');
+  if (!el) return;
+  if (!list || list.length === 0) {
+    el.innerHTML = '<div class="q-row"><span>暂未导入外部 MCP Server</span><span>0</span></div>';
+    return;
+  }
+  el.innerHTML = list.map((s) => {
+    const detail = s.transport === 'http'
+      ? (s.url || '')
+      : `${s.command || ''} ${(s.args || []).join(' ')}`.trim();
+    return `<div class="q-row" style="flex-direction:column;gap:2px;">
+      <div style="display:flex;justify-content:space-between;">
+        <span style="font-weight:600;">${s.name}</span>
+        <span style="color:#38bdf8;">${s.transport}</span>
+      </div>
+      <div style="font-size:11px;color:#94a3b8;word-break:break-all;">${detail}</div>
+    </div>`;
+  }).join('');
+}
+
+async function loadAppConfig() {
+  if (!invoke) return;
+  try {
+    const cfg = await invoke('get_app_config');
+    if (cfg?.llm) {
+      currentPreset = cfg.llm.preset || 'gemini';
+      document.getElementById('llm-base-url').value = cfg.llm.base_url || '';
+      document.getElementById('llm-model').value = cfg.llm.model || '';
+      document.getElementById('llm-api-key').value = cfg.llm.api_key || '';
+    }
+    document.getElementById('workspace-root').value = cfg?.workspace_root || '';
+    renderMcpServers(cfg?.mcp_servers || []);
   } catch (e) {
     console.error(e);
   }
@@ -90,8 +142,97 @@ document.querySelectorAll('button[data-music-cmd]').forEach((btn) => {
   });
 });
 
+document.querySelectorAll('button[data-preset]').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const preset = btn.getAttribute('data-preset');
+    if (!preset || !invoke) return;
+    try {
+      const llm = await invoke('apply_llm_preset_cmd', { preset });
+      currentPreset = llm.preset;
+      document.getElementById('llm-base-url').value = llm.base_url || '';
+      document.getElementById('llm-model').value = llm.model || '';
+      document.getElementById('llm-toast').textContent = `已切换至 ${preset} 预设`;
+    } catch (err) {
+      document.getElementById('llm-toast').textContent = String(err);
+    }
+  });
+});
+
+document.getElementById('btn-save-llm')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const toast = document.getElementById('llm-toast');
+  try {
+    const llm = {
+      preset: currentPreset,
+      base_url: document.getElementById('llm-base-url').value.trim(),
+      model: document.getElementById('llm-model').value.trim(),
+      api_key: document.getElementById('llm-api-key').value.trim(),
+    };
+    const workspaceRoot = document.getElementById('workspace-root').value.trim();
+    await invoke('save_llm_config', { llm, workspaceRoot });
+    toast.textContent = '配置已保存到 ~/.xiaoju-desk/config.json';
+  } catch (err) {
+    toast.textContent = String(err);
+  }
+});
+
+document.getElementById('btn-import-mcp')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const rawJson = document.getElementById('mcp-json-input').value.trim();
+  const toast = document.getElementById('mcp-toast');
+  if (!rawJson) {
+    toast.textContent = '请先粘贴 mcp.json 内容';
+    return;
+  }
+  try {
+    const list = await invoke('import_mcp_servers', { rawJson });
+    renderMcpServers(list);
+    toast.textContent = `导入成功，共 ${list.length} 个 MCP Server`;
+  } catch (err) {
+    toast.textContent = String(err);
+  }
+});
+
+document.getElementById('btn-dispatch')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const agent = document.getElementById('dispatch-agent').value;
+  const promptEl = document.getElementById('dispatch-prompt');
+  const prompt = promptEl.value.trim();
+  const ltEl = document.getElementById('last-task-box');
+  if (!prompt) return;
+  try {
+    await invoke('dispatch_agent_task', { agent, prompt, workdir: null });
+    promptEl.value = '';
+    ltEl.innerHTML = `<span style="color:#38bdf8;">已派发给 ${agent} 后台执行中…</span>`;
+    setTimeout(refreshSummary, 500);
+  } catch (err) {
+    ltEl.innerHTML = `<span style="color:#f87171;">${String(err)}</span>`;
+  }
+});
+
+document.getElementById('btn-followup')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const promptEl = document.getElementById('dispatch-prompt');
+  const prompt = promptEl.value.trim();
+  const ltEl = document.getElementById('last-task-box');
+  if (!prompt) return;
+  try {
+    await invoke('followup_agent_task', { prompt });
+    promptEl.value = '';
+    ltEl.innerHTML = '<span style="color:#38bdf8;">已续接原会话执行追问…</span>';
+    setTimeout(refreshSummary, 500);
+  } catch (err) {
+    ltEl.innerHTML = `<span style="color:#f87171;">${String(err)}</span>`;
+  }
+});
+
 document.getElementById('btn-copy')?.addEventListener('click', async () => {
   const txt = document.getElementById('lan-url').textContent;
+  try { await navigator.clipboard.writeText(txt); } catch (_) {}
+});
+
+document.getElementById('btn-copy-mcp')?.addEventListener('click', async () => {
+  const txt = document.getElementById('mcp-url').textContent;
   try { await navigator.clipboard.writeText(txt); } catch (_) {}
 });
 
@@ -109,6 +250,7 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
   refreshSummary();
 });
 
+loadAppConfig();
 refreshSummary();
 refreshHooks();
 setInterval(refreshSummary, 2000);

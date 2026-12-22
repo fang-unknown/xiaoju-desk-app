@@ -92,6 +92,55 @@ pub struct LiveBeat {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LastAgentTask {
+    pub agent: String,
+    pub app: String,
+    pub workdir: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub summary: String,
+    pub raw_tail: String,
+    pub ok: bool,
+    pub finished_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmConfig {
+    pub preset: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            preset: "gemini".into(),
+            base_url: "generativelanguage.googleapis.com/v1beta/openai".into(),
+            model: "gemini-2.5-flash".into(),
+            api_key: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpServerEntry {
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppConfig {
+    pub llm: LlmConfig,
+    pub mcp_servers: Vec<McpServerEntry>,
+    pub workspace_root: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct QuotaEntry {
     pub rem_5h: Option<f64>,
     pub reset_5h: Option<String>,
@@ -103,10 +152,12 @@ pub struct QuotaEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopSummary {
     pub lan_url: String,
+    pub mcp_endpoint: String,
     pub qr_svg: String,
     pub active_apps: Vec<String>,
     pub ai_quotas: serde_json::Value,
     pub pending_approval: Option<ApprovalRequest>,
     pub music: MusicState,
+    pub last_task: Option<LastAgentTask>,
     pub port: u16,
 }

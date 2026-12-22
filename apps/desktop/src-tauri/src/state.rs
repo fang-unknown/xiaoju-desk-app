@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, Notify};
 use xiaoju_core::{
-    AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint, LiveBeat,
-    MusicState, PetEvent,
+    AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint,
+    LastAgentTask, LiveBeat, MusicState, PetEvent,
 };
 
 pub fn now_secs() -> f64 {
@@ -23,6 +23,7 @@ pub struct InnerState {
     pub pending_approval: Option<ApprovalRequest>,
     pub approval_decisions: HashMap<String, ApprovalDecision>,
     pub followup_hint: FollowupHint,
+    pub last_task: Option<LastAgentTask>,
     pub latest_pet_event: Option<PetEvent>,
     pub music_state: MusicState,
     pub music_cover: Vec<u8>,
@@ -40,6 +41,7 @@ impl Default for InnerState {
             pending_approval: None,
             approval_decisions: HashMap::new(),
             followup_hint: FollowupHint::default(),
+            last_task: None,
             latest_pet_event: None,
             music_state: MusicState::default(),
             music_cover: Vec::new(),
@@ -226,5 +228,30 @@ impl AppState {
         }
         self.broadcast("approval", serde_json::Value::Null);
         self.approval_notify.notify_waiters();
+    }
+
+    pub fn set_last_task(&self, task: LastAgentTask) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_task = Some(task.clone());
+        }
+        if let Ok(v) = serde_json::to_value(&task) {
+            self.broadcast("last_task", v);
+        }
+    }
+
+    pub fn get_last_task(&self) -> Option<LastAgentTask> {
+        self.inner.read().ok().and_then(|g| g.last_task.clone())
+    }
+
+    pub fn set_followup_hint(&self, mut hint: FollowupHint) {
+        if hint.ts <= 0.0 {
+            hint.ts = now_secs();
+        }
+        if let Ok(mut guard) = self.inner.write() {
+            guard.followup_hint = hint.clone();
+        }
+        if let Ok(v) = serde_json::to_value(&hint) {
+            self.broadcast("followup_hint", v);
+        }
     }
 }
