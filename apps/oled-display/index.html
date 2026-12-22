@@ -2330,92 +2330,6 @@ function drawEyesLockscreen(t, alpha) {
     ctx.ellipse(gx + pxShift * 0.35, vy + vh * 0.06, vw * 0.52, vh * 0.42, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // C. 曲面镜片中央全息投影：支持同时映出多个正在运行的 AI 应用图标（居中鼻梁区，不挡猫眼）
-    const rawBusyApps = Array.isArray(P.agent_busy && P.agent_busy.apps)
-      ? P.agent_busy.apps
-      : (P.agent_busy && P.agent_busy.app ? [P.agent_busy.app] : []);
-    const busyApps = [];
-    for (const rawKey of rawBusyApps) {
-      const k = String(rawKey || '').trim().toLowerCase();
-      const im = appIconImgs[k];
-      if (k && !busyApps.includes(k) && im && im.complete && im.naturalWidth > 0) {
-        busyApps.push(k);
-        if (busyApps.length >= 6) break;
-      }
-    }
-    if (busyApps.length > 0) {
-      const baseX = gx + pxShift * 0.25;
-      const baseY = gy - 4;
-      const cnt = busyApps.length;
-      const sz = cnt === 1 ? 44 : cnt === 2 ? 34 : cnt === 3 ? 28 : cnt === 4 ? 26 : 22;
-      const rad = Math.max(6, Math.round(sz * 0.27));
-      const offsets = cnt === 1 ? [[0, 0]]
-        : cnt === 2 ? [[-20, 0], [20, 0]]
-        : cnt === 3 ? [[0, -16], [-18, 15], [18, 15]]
-        : cnt === 4 ? [[-16, -15], [16, -15], [-16, 15], [16, 15]]
-        : cnt === 5 ? [[-25, -13], [0, -13], [25, -13], [-13, 13], [13, 13]]
-        : [[-25, -13], [0, -13], [25, -13], [-25, 13], [0, 13], [25, 13]];
-      const glowMap = {
-        antigravity: '#4285f4',
-        codex: '#22d3ee',
-        claude: '#ff7b47',
-        gemini: '#8ab4f8',
-        doubao: '#60a5fa',
-        cursor: '#a78bfa',
-      };
-      busyApps.forEach((appKey, idx) => {
-        const im = appIconImgs[appKey];
-        const [ox, oy] = offsets[idx] || [0, 0];
-        const ix = baseX + ox;
-        const iy = baseY + oy + Math.sin(t * 0.004 + idx * 1.15) * (cnt === 1 ? 2.5 : 1.8);
-        ctx.save();
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.globalAlpha = 0.92;
-        ctx.shadowColor = glowMap[appKey] || '#38bdf8';
-        ctx.shadowBlur = cnt === 1 ? 20 : 14;
-        if (appKey === 'antigravity') {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.fill();
-          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
-        } else if (appKey === 'gemini') {
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.fill();
-          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
-        } else {
-          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.clip();
-          ctx.drawImage(im, ix - sz * 0.54, iy - sz * 0.54, sz * 1.08, sz * 1.08);
-        }
-        ctx.restore();
-        // Layer 1: 5H 剩余额度极简光环（无文字干扰，<20% 琥珀，<10% 呼吸红）
-        const qInfo = P.ai_quotas && P.ai_quotas[appKey];
-        if (qInfo && typeof qInfo.rem_5h === 'number') {
-          const pct = Math.max(0, Math.min(100, qInfo.rem_5h)) / 100;
-          const rr = sz * 0.62;
-          const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : (glowMap[appKey] || '#22d3ee');
-          const rAlpha = pct < 0.10 ? (0.48 + 0.45 * Math.sin(t * 0.009)) : 0.85;
-          ctx.save();
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.lineWidth = cnt === 1 ? 3 : 2.2;
-          ctx.lineCap = 'round';
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-          ctx.beginPath();
-          ctx.arc(ix, iy, rr, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.globalAlpha = rAlpha;
-          ctx.shadowColor = rCol;
-          ctx.shadowBlur = 10;
-          ctx.strokeStyle = rCol;
-          ctx.beginPath();
-          ctx.arc(ix, iy, rr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.03, pct));
-          ctx.stroke();
-          ctx.restore();
-        }
-      });
-    }
-
     // 顶弧锐利曲面高光丝带 + 底缘微弱青白反光（两端自然淡出）
     const topSpec = ctx.createLinearGradient(vx + endR * 0.45, vy, vx + vw - endR * 0.45, vy);
     topSpec.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
@@ -2442,6 +2356,87 @@ function drawEyesLockscreen(t, alpha) {
     ctx.strokeStyle = rimG;
     ctx.lineWidth = 2.6;
     ctx.stroke();
+
+    // D. AR 眼镜顶弧正上方悬浮横排：展示所有正在运行的 AI 应用图标 + 5H 剩余额度光环（宽间距不拥挤）
+    const rawBusyApps = Array.isArray(P.agent_busy && P.agent_busy.apps)
+      ? P.agent_busy.apps
+      : (P.agent_busy && P.agent_busy.app ? [P.agent_busy.app] : []);
+    const busyApps = [];
+    for (const rawKey of rawBusyApps) {
+      const k = String(rawKey || '').trim().toLowerCase();
+      const im = appIconImgs[k];
+      if (k && !busyApps.includes(k) && im && im.complete && im.naturalWidth > 0) {
+        busyApps.push(k);
+        if (busyApps.length >= 6) break;
+      }
+    }
+    if (busyApps.length > 0) {
+      const cnt = busyApps.length;
+      const sz = cnt <= 3 ? 30 : cnt === 4 ? 28 : 24;
+      const rad = Math.max(6, Math.round(sz * 0.27));
+      const rr = Math.round(sz * 0.65);
+      const step = Math.max(rr * 2 + 20, 60);
+      const startX = gx + pxShift * 0.2 - ((cnt - 1) * step) / 2;
+      const hudY = Math.max(rr + 6, (vy - archTop) - rr - 4);
+      const glowMap = {
+        antigravity: '#4285f4',
+        codex: '#22d3ee',
+        claude: '#ff7b47',
+        gemini: '#8ab4f8',
+        doubao: '#60a5fa',
+        cursor: '#a78bfa',
+      };
+      busyApps.forEach((appKey, idx) => {
+        const im = appIconImgs[appKey];
+        const ix = startX + idx * step;
+        const iy = hudY + Math.sin(t * 0.004 + idx * 1.15) * 2.0;
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.globalAlpha = 0.94;
+        ctx.shadowColor = glowMap[appKey] || '#38bdf8';
+        ctx.shadowBlur = 16;
+        if (appKey === 'antigravity') {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.fill();
+          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+        } else if (appKey === 'gemini') {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.fill();
+          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+        } else {
+          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+          ctx.clip();
+          ctx.drawImage(im, ix - sz * 0.54, iy - sz * 0.54, sz * 1.08, sz * 1.08);
+        }
+        ctx.restore();
+
+        // 5H 剩余额度极简光环（无文字干扰，<20% 琥珀，<10% 呼吸红）
+        const qInfo = P.ai_quotas && P.ai_quotas[appKey];
+        if (qInfo && typeof qInfo.rem_5h === 'number') {
+          const pct = Math.max(0, Math.min(100, qInfo.rem_5h)) / 100;
+          const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : (glowMap[appKey] || '#22d3ee');
+          const rAlpha = pct < 0.10 ? (0.48 + 0.45 * Math.sin(t * 0.009)) : 0.88;
+          ctx.save();
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.lineWidth = 2.6;
+          ctx.lineCap = 'round';
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+          ctx.beginPath();
+          ctx.arc(ix, iy, rr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.globalAlpha = rAlpha;
+          ctx.shadowColor = rCol;
+          ctx.shadowBlur = 10;
+          ctx.strokeStyle = rCol;
+          ctx.beginPath();
+          ctx.arc(ix, iy, rr, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.03, pct));
+          ctx.stroke();
+          ctx.restore();
+        }
+      });
+    }
     ctx.restore();
   }
 
