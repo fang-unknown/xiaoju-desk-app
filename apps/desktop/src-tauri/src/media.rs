@@ -2,6 +2,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xiaoju_core::{LiveBeat, MusicState};
 
@@ -75,21 +76,27 @@ pub fn parse_lrc(raw: &str) -> Vec<(f64, String)> {
     lines
 }
 
+fn lyrics_cache_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".xiaoju-desk").join("lyrics"))
+}
+
+fn safe_filename(s: &str) -> String {
+    s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+}
+
 fn load_local_lyrics(artist: &str, title: &str) -> Vec<(f64, String)> {
     if title.trim().is_empty() {
         return Vec::new();
     }
-    let Some(home) = dirs::home_dir() else {
+    let Some(dir) = lyrics_cache_dir() else {
         return Vec::new();
     };
-    let dir = home.join(".xiaoju-desk").join("lyrics");
     if !dir.is_dir() {
         return Vec::new();
     }
-    let safe = |s: &str| s.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     let candidates = [
-        dir.join(format!("{} - {}.lrc", safe(artist.trim()), safe(title.trim()))),
-        dir.join(format!("{}.lrc", safe(title.trim()))),
+        dir.join(format!("{} - {}.lrc", safe_filename(artist.trim()), safe_filename(title.trim()))),
+        dir.join(format!("{}.lrc", safe_filename(title.trim()))),
     ];
     for p in candidates {
         if let Ok(txt) = fs::read_to_string(p) {
@@ -100,6 +107,149 @@ fn load_local_lyrics(artist: &str, title: &str) -> Vec<(f64, String)> {
         }
     }
     Vec::new()
+}
+
+fn save_local_lyrics(artist: &str, title: &str, raw_lrc: &str) {
+    if title.trim().is_empty() || raw_lrc.trim().is_empty() {
+        return;
+    }
+    let Some(dir) = lyrics_cache_dir() else {
+        return;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let fname = if artist.trim().is_empty() {
+        format!("{}.lrc", safe_filename(title.trim()))
+    } else {
+        format!("{} - {}.lrc", safe_filename(artist.trim()), safe_filename(title.trim()))
+    };
+    let _ = fs::write(dir.join(fname), raw_lrc);
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn curl_get_json(url: &str, extra_headers: &[(&str, &str)]) -> Option<serde_json::Value> {
+    let mut cmd = std::process::Command::new("/usr/bin/curl");
+    cmd.arg("-sS")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("6")
+        .arg("-A")
+        .arg("XiaoJuDesk/0.1 (macOS)");
+    for (k, v) in extra_headers {
+        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    }
+    cmd.arg(url);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn extract_lrclib_synced(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.get("syncedLyrics").and_then(|v| v.as_str()) {
+        if !s.trim().is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(s) = item.get("syncedLyrics").and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fetch_lyrics_lrclib(artist: &str, title: &str, duration: f64) -> Option<String> {
+    let scheme = "https";
+    let host = "lrclib.net";
+    if !artist.trim().is_empty() {
+        let mut url = format!(
+            "{}://{}/api/get?track_name={}&artist_name={}",
+            scheme,
+            host,
+            url_encode(title.trim()),
+            url_encode(artist.trim())
+        );
+        if duration > 1.0 {
+            url.push_str(&format!("&duration={}", duration.round() as i64));
+        }
+        if let Some(val) = curl_get_json(&url, &[]) {
+            if let Some(lrc) = extract_lrclib_synced(&val) {
+                return Some(lrc);
+            }
+        }
+    }
+    let query = format!("{} {}", title.trim(), artist.trim());
+    let search_url = format!("{}://{}/api/search?q={}", scheme, host, url_encode(query.trim()));
+    if let Some(val) = curl_get_json(&search_url, &[]) {
+        if let Some(lrc) = extract_lrclib_synced(&val) {
+            return Some(lrc);
+        }
+    }
+    None
+}
+
+fn fetch_lyrics_netease(artist: &str, title: &str) -> Option<String> {
+    let scheme = "https";
+    let host = "music.163.com";
+    let referer = format!("{}://{}/", scheme, host);
+    let query = format!("{} {}", title.trim(), artist.trim());
+    let search_url = format!(
+        "{}://{}/api/search/get/web?s={}&type=1&limit=3",
+        scheme,
+        host,
+        url_encode(query.trim())
+    );
+    let search_val = curl_get_json(&search_url, &[("Referer", &referer)])?;
+    let songs = search_val
+        .get("result")
+        .and_then(|r| r.get("songs"))
+        .and_then(|s| s.as_array())?;
+    for song in songs.iter().take(3) {
+        let Some(id) = song.get("id").and_then(|v| v.as_i64()) else {
+            continue;
+        };
+        let lrc_url = format!("{}://{}/api/song/lyric?id={}&lv=1", scheme, host, id);
+        if let Some(lrc_val) = curl_get_json(&lrc_url, &[("Referer", &referer)]) {
+            if let Some(lrc) = lrc_val
+                .get("lrc")
+                .and_then(|l| l.get("lyric"))
+                .and_then(|s| s.as_str())
+            {
+                if !parse_lrc(lrc).is_empty() {
+                    return Some(lrc.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fetch_online_lyrics_blocking(artist: &str, title: &str, duration: f64) -> Option<String> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    fetch_lyrics_lrclib(artist, title, duration)
+        .or_else(|| fetch_lyrics_netease(artist, title))
 }
 
 #[cfg(target_os = "macos")]
@@ -255,12 +405,13 @@ pub fn spawn_media_watchers(state: AppState) {
     ensure_nowplaying_helper_running();
     ensure_sysbeat_helper_running();
 
-    // 1. Metadata & cover sync (500ms)
+    // 1. Metadata & cover sync (500ms) + async online synced lyrics lookup & local cache
     let st_meta = state.clone();
     tokio::spawn(async move {
         let mut last_art_hash = String::new();
         let mut last_track_key = String::new();
-        let mut cached_lyrics: Vec<(f64, String)> = Vec::new();
+        let lyric_slot: Arc<Mutex<(String, Vec<(f64, String)>)>> =
+            Arc::new(Mutex::new((String::new(), Vec::new())));
         let mut interval = tokio::time::interval(Duration::from_millis(500));
 
         loop {
@@ -290,9 +441,42 @@ pub fn spawn_media_watchers(state: AppState) {
 
                     let track_key = format!("{}|{}", raw.artist, raw.title);
                     if track_key != last_track_key {
-                        last_track_key = track_key;
-                        cached_lyrics = load_local_lyrics(&raw.artist, &raw.title);
+                        last_track_key = track_key.clone();
+                        let local = load_local_lyrics(&raw.artist, &raw.title);
+                        let need_online = local.is_empty() && has_track;
+                        if let Ok(mut guard) = lyric_slot.lock() {
+                            *guard = (track_key.clone(), local);
+                        }
+                        if need_online {
+                            let slot_bg = lyric_slot.clone();
+                            let artist_bg = raw.artist.clone();
+                            let title_bg = raw.title.clone();
+                            let dur_bg = raw.duration;
+                            let key_bg = track_key.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(raw_lrc) =
+                                    fetch_online_lyrics_blocking(&artist_bg, &title_bg, dur_bg)
+                                {
+                                    let parsed = parse_lrc(&raw_lrc);
+                                    if !parsed.is_empty() {
+                                        save_local_lyrics(&artist_bg, &title_bg, &raw_lrc);
+                                        if let Ok(mut guard) = slot_bg.lock() {
+                                            if guard.0 == key_bg {
+                                                guard.1 = parsed;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
+
+                    let cached_lyrics = lyric_slot
+                        .lock()
+                        .ok()
+                        .filter(|g| g.0 == last_track_key)
+                        .map(|g| g.1.clone())
+                        .unwrap_or_default();
 
                     let mut has_cover = !raw.art_hash.is_empty();
                     if has_cover && raw.art_hash != last_art_hash {
@@ -317,7 +501,7 @@ pub fn spawn_media_watchers(state: AppState) {
                         elapsed,
                         index: 0,
                         queue_len: if has_track { 1 } else { 0 },
-                        lyrics: cached_lyrics.clone(),
+                        lyrics: cached_lyrics,
                         has_cover,
                         cover_id: raw.art_hash,
                         ts: now,
@@ -364,5 +548,16 @@ mod tests {
         assert!((parsed[1].0 - 62.0).abs() < 0.01);
         assert_eq!(parsed[1].1, "副歌重复句");
         assert!((parsed[2].0 - 125.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_url_encode_and_lrclib_extract() {
+        assert_eq!(url_encode("晴天 周杰伦"), "%E6%99%B4%E5%A4%A9%20%E5%91%A8%E6%9D%B0%E4%BC%A6");
+        let v = serde_json::json!([
+            {"syncedLyrics": ""},
+            {"syncedLyrics": "[00:10.00]故事的小黄花"}
+        ]);
+        let lrc = extract_lrclib_synced(&v).unwrap();
+        assert_eq!(parse_lrc(&lrc)[0].1, "故事的小黄花");
     }
 }
