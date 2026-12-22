@@ -68,6 +68,17 @@
             if (msg.data?.active) window.XiaoJuBridge?.haptic('light');
           } else if (msg.type === 'voice_state' && typeof window.P === 'object') {
             window.P.voice_state = msg.data;
+          } else if (msg.type === 'camera_request' && window.XiaoJuNative?.captureCameraFrame) {
+            try {
+              const imgB64 = window.XiaoJuNative.captureCameraFrame();
+              if (imgB64) {
+                fetch('/api/camera/upload', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ image_b64: imgB64 }),
+                }).catch(() => {});
+              }
+            } catch (_) {}
           }
         } catch (_) {}
       };

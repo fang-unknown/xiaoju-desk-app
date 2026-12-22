@@ -14,8 +14,18 @@ pub fn build_mdns_register_args(instance_name: &str, port: u16) -> Vec<String> {
     ]
 }
 
-/// Advertises the desktop hub on LAN via macOS built-in Bonjour (`dns-sd`)
-/// so the Android mobile shell (`NsdManager`) can auto-pair without scanning a QR code.
+#[cfg(target_os = "linux")]
+pub fn build_avahi_register_args(instance_name: &str, port: u16) -> Vec<String> {
+    vec![
+        instance_name.into(),
+        MDNS_SERVICE_TYPE.into(),
+        port.to_string(),
+        "version=0.1.0".into(),
+    ]
+}
+
+/// Advertises the desktop hub on LAN via native mDNS (`dns-sd` on macOS,
+/// `avahi-publish-service` on Linux) so mobile shells can auto-pair without scanning a QR code.
 pub fn spawn_mdns_advertiser(port: u16) {
     #[cfg(target_os = "macos")]
     {
@@ -29,7 +39,19 @@ pub fn spawn_mdns_advertiser(port: u16) {
             let _ = cmd.status().await;
         });
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let args = build_avahi_register_args("XiaoJu Desk", port);
+        tokio::spawn(async move {
+            let mut cmd = Command::new("avahi-publish-service");
+            cmd.args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let _ = cmd.status().await;
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = port;
     }

@@ -142,7 +142,47 @@ pub fn send_media_command(action: &str) -> bool {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn send_media_command(action: &str) -> bool {
+    let sub = match action.trim().to_lowercase().as_str() {
+        "play" | "resume" => "play",
+        "pause" => "pause",
+        "toggle" | "play_pause" => "play-pause",
+        "stop" => "stop",
+        "next" => "next",
+        "prev" | "previous" => "previous",
+        _ => return false,
+    };
+    std::process::Command::new("playerctl")
+        .arg(sub)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn send_media_command(action: &str) -> bool {
+    let key_code = match action.trim().to_lowercase().as_str() {
+        "play" | "resume" | "pause" | "toggle" | "play_pause" => 179, // VK_MEDIA_PLAY_PAUSE
+        "stop" => 178,                                                // VK_MEDIA_STOP
+        "next" => 176,                                                // VK_MEDIA_NEXT_TRACK
+        "prev" | "previous" => 177,                                   // VK_MEDIA_PREV_TRACK
+        _ => return false,
+    };
+    #[link(name = "user32")]
+    extern "system" {
+        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+    }
+    unsafe {
+        keybd_event(key_code, 0, 0, 0);
+        keybd_event(key_code, 0, 2, 0);
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn send_media_command(_action: &str) -> bool {
     false
 }

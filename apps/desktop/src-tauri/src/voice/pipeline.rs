@@ -172,11 +172,7 @@ pub async fn handle_voice_utterance(
             let busy = state.active_busy_state();
             let llm_cfg = crate::config::load_config().llm;
             if crate::llm::is_llm_configured(&llm_cfg) {
-                let sys = format!(
-                    "你是小橘桌面助手，用简短自然的口语中文回复（不超过 60 字）。当前活跃 AI Agent：{}。",
-                    if busy.active { busy.apps.join("、") } else { "无".into() }
-                );
-                match crate::llm::chat_completion(&llm_cfg, &sys, &transcript).await {
+                match crate::llm::chat_react_loop(&state, &llm_cfg, &transcript, 4).await {
                     Ok(ans) => ans,
                     Err(_) => {
                         if busy.active {

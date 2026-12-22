@@ -80,6 +80,18 @@ pub async fn handle_mcp_rpc(state: &AppState, req: Value) -> Value {
                             },
                             "required": ["prompt"]
                         }
+                    },
+                    {
+                        "name": "xiaoju_look_camera",
+                        "description": "调用已配对手机原生摄像头抓拍当前画面（免证书），返回 base64 JPEG 供外部 Agent 识物或查看报错屏幕",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "想看的内容描述" },
+                                "timeout_sec": { "type": "integer", "description": "等待超时秒数（默认 15）" }
+                            },
+                            "required": ["question"]
+                        }
                     }
                 ]
             }
@@ -171,6 +183,41 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                 Err(e) => json!({ "error": e }).to_string(),
             }
         }
+        "xiaoju_look_camera" => {
+            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("查看当前画面");
+            let timeout_sec = args
+                .get("timeout_sec")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(3, 30);
+            let req_id = format!("cam-{}", (now_secs() * 1000.0) as u64);
+            state.request_camera_frame(&req_id, question);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
+            loop {
+                if let Ok(mut guard) = state.inner.write() {
+                    if let Some(img) = guard.camera_snapshot_b64.take() {
+                        return json!({
+                            "status": "ok",
+                            "question": question,
+                            "mime": "image/jpeg",
+                            "bytes_len": img.len(),
+                            "image_b64": img
+                        })
+                        .to_string();
+                    }
+                }
+                if tokio::time::timeout_at(deadline, state.camera_notify.notified())
+                    .await
+                    .is_err()
+                {
+                    return json!({
+                        "status": "timeout",
+                        "error": "未收到手机原生相机抓帧（请确认手机 App 已合体并授予相机权限）"
+                    })
+                    .to_string();
+                }
+            }
+        }
         _ => format!("未知工具: {}", name),
     }
 }
@@ -186,7 +233,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "xiaoju-desk");
 
         let list = handle_mcp_rpc(&st, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
 
         let call = handle_mcp_rpc(
             &st,

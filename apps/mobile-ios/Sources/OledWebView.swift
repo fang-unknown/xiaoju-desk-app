@@ -46,6 +46,7 @@ struct OledWebView: UIViewRepresentable {
         private var bridge: XiaoJuNativeBridge?
         private var discovery: DesktopDiscovery?
         private var ambientMeter: AmbientAudioMeter?
+        private let cameraHelper = CameraSnapshotHelper()
 
         private var currentMode: String = "standalone"
         private var desktopBaseUrl: String = ""
@@ -70,7 +71,18 @@ struct OledWebView: UIViewRepresentable {
                 modeProvider: { [weak self] in self?.currentMode ?? "standalone" },
                 desktopUrlProvider: { [weak self] in self?.desktopBaseUrl ?? "" },
                 onStartAmbientFft: { [weak self] in self?.ambientMeter?.start() ?? false },
-                onStopAmbientFft: { [weak self] in self?.ambientMeter?.stop() }
+                onStopAmbientFft: { [weak self] in self?.ambientMeter?.stop() },
+                onCaptureCamera: { [weak self] in
+                    guard let self else { return }
+                    self.cameraHelper.captureJpegBase64 { b64 in
+                        guard let b64, !b64.isEmpty else { return }
+                        let escaped = b64.replacingOccurrences(of: "\"", with: "")
+                        let js = "fetch('/api/camera/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image_b64:'\(escaped)'})});"
+                        DispatchQueue.main.async {
+                            self.webView?.evaluateJavaScript(js, completionHandler: nil)
+                        }
+                    }
+                }
             )
             self.bridge = b
             return b

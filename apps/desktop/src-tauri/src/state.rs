@@ -26,6 +26,8 @@ pub struct InnerState {
     pub last_task: Option<LastAgentTask>,
     pub voice_state: VoicePipelineState,
     pub latest_pet_event: Option<PetEvent>,
+    pub pending_camera_req: Option<String>,
+    pub camera_snapshot_b64: Option<String>,
     pub music_state: MusicState,
     pub music_cover: Vec<u8>,
     pub live_beat: LiveBeat,
@@ -45,6 +47,8 @@ impl Default for InnerState {
             last_task: None,
             voice_state: VoicePipelineState::default(),
             latest_pet_event: None,
+            pending_camera_req: None,
+            camera_snapshot_b64: None,
             music_state: MusicState::default(),
             music_cover: Vec::new(),
             live_beat: LiveBeat::default(),
@@ -59,6 +63,7 @@ pub struct AppState {
     pub inner: Arc<RwLock<InnerState>>,
     pub approval_notify: Arc<Notify>,
     pub pet_notify: Arc<Notify>,
+    pub camera_notify: Arc<Notify>,
     pub events_tx: broadcast::Sender<String>,
 }
 
@@ -71,6 +76,7 @@ impl AppState {
             inner: Arc::new(RwLock::new(InnerState::default())),
             approval_notify: Arc::new(Notify::new()),
             pet_notify: Arc::new(Notify::new()),
+            camera_notify: Arc::new(Notify::new()),
             events_tx,
         }
     }
@@ -271,5 +277,24 @@ impl AppState {
             .read()
             .map(|g| g.voice_state.clone())
             .unwrap_or_default()
+    }
+
+    pub fn request_camera_frame(&self, req_id: &str, question: &str) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.pending_camera_req = Some(req_id.to_string());
+            guard.camera_snapshot_b64 = None;
+        }
+        self.broadcast(
+            "camera_request",
+            serde_json::json!({ "id": req_id, "question": question, "ts": now_secs() }),
+        );
+    }
+
+    pub fn submit_camera_frame(&self, image_b64: String) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.camera_snapshot_b64 = Some(image_b64);
+            guard.pending_camera_req = None;
+        }
+        self.camera_notify.notify_waiters();
     }
 }

@@ -11,17 +11,20 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
     private let desktopUrlProvider: () -> String
     private let onStartAmbientFft: () -> Bool
     private let onStopAmbientFft: () -> Void
+    private let onCaptureCamera: () -> Void
 
     init(
         modeProvider: @escaping () -> String,
         desktopUrlProvider: @escaping () -> String,
         onStartAmbientFft: @escaping () -> Bool,
-        onStopAmbientFft: @escaping () -> Void
+        onStopAmbientFft: @escaping () -> Void,
+        onCaptureCamera: @escaping () -> Void
     ) {
         self.modeProvider = modeProvider
         self.desktopUrlProvider = desktopUrlProvider
         self.onStartAmbientFft = onStartAmbientFft
         self.onStopAmbientFft = onStopAmbientFft
+        self.onCaptureCamera = onCaptureCamera
         super.init()
         UIDevice.current.isBatteryMonitoringEnabled = true
     }
@@ -48,6 +51,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             getDesktopBaseUrl() { return window.__xiaojuNativeState.desktopBaseUrl || ""; },
             startAmbientFft() { post("startAmbientFft", true); return true; },
             stopAmbientFft() { post("stopAmbientFft", true); },
+            captureCameraFrame() { post("captureCameraFrame", true); return ""; },
             getDeviceInfo() { return JSON.stringify(window.__xiaojuNativeState); }
           };
         })();
@@ -88,6 +92,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
                 _ = self.onStartAmbientFft()
             case "stopAmbientFft":
                 self.onStopAmbientFft()
+            case "captureCameraFrame":
+                self.onCaptureCamera()
             default:
                 break
             }

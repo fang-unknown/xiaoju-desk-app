@@ -85,6 +85,11 @@ class XiaoJuNativeBridge(
     }
 
     @JavascriptInterface
+    fun captureCameraFrame(): String {
+        return CameraSnapshotHelper(activity).captureJpegBase64(8)
+    }
+
+    @JavascriptInterface
     fun getDeviceInfo(): String {
         val batteryIntent = activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1

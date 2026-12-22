@@ -19,7 +19,51 @@ pub fn system_idle_seconds() -> f64 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn system_idle_seconds() -> f64 {
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut lii = LastInputInfo {
+        cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    let ok = unsafe { GetLastInputInfo(&mut lii) };
+    if ok != 0 {
+        let now = unsafe { GetTickCount() };
+        let elapsed_ms = now.wrapping_sub(lii.dw_time);
+        (elapsed_ms as f64) / 1000.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn system_idle_seconds() -> f64 {
+    // Prefer xprintidle (X11) when installed; returns milliseconds.
+    if let Ok(out) = std::process::Command::new("xprintidle").output() {
+        if out.status.success() {
+            if let Ok(ms) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+                if ms.is_finite() && ms >= 0.0 {
+                    return ms / 1000.0;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn system_idle_seconds() -> f64 {
     0.0
 }

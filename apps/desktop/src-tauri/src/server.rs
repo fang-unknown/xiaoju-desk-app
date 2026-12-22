@@ -452,6 +452,31 @@ async fn post_llm_chat(Json(body): Json<LlmChatPayload>) -> Json<serde_json::Val
     }
 }
 
+async fn post_llm_react(
+    State(st): State<AppState>,
+    Json(body): Json<LlmChatPayload>,
+) -> Json<serde_json::Value> {
+    let cfg = crate::config::load_config().llm;
+    match crate::llm::chat_react_loop(&st, &cfg, &body.prompt, 4).await {
+        Ok(reply) => Json(serde_json::json!({ "ok": true, "reply": reply })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct CameraUploadPayload {
+    image_b64: String,
+}
+
+async fn post_camera_upload(
+    State(st): State<AppState>,
+    Json(body): Json<CameraUploadPayload>,
+) -> Json<serde_json::Value> {
+    let len = body.image_b64.len();
+    st.submit_camera_frame(body.image_b64);
+    Json(serde_json::json!({ "ok": true, "bytes_len": len }))
+}
+
 #[derive(Deserialize)]
 struct McpClientListPayload {
     server_name: String,
@@ -548,6 +573,8 @@ pub async fn run_server(state: AppState) {
         .route("/api/voice/state", get(get_voice_state_api))
         .route("/api/voice/utterance", post(post_voice_utterance))
         .route("/api/llm/chat", post(post_llm_chat))
+        .route("/api/llm/react", post(post_llm_react))
+        .route("/api/camera/upload", post(post_camera_upload))
         .route("/api/mcp/client/list", post(post_mcp_client_list))
         .route("/api/mcp/client/call", post(post_mcp_client_call))
         .layer(middleware::from_fn(cors_middleware))

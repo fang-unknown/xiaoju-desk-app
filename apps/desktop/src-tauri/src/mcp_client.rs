@@ -3,7 +3,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use xiaoju_core::McpServerEntry;
+use xiaoju_core::{ApprovalRequest, McpServerEntry};
+
+use crate::state::{now_secs, AppState};
 
 pub fn build_initialize_rpc() -> Value {
     json!({
@@ -37,6 +39,25 @@ pub fn build_tools_call_rpc(tool_name: &str, arguments: Value) -> Value {
             "arguments": arguments
         }
     })
+}
+
+/// Determine whether an MCP tool performs a mutating / high-risk write operation
+/// that should trigger an OLED physical confirmation popup before execution.
+pub fn is_write_operation(tool_name: &str, annotations: Option<&Value>) -> bool {
+    if let Some(ann) = annotations {
+        if let Some(ro) = ann.get("readOnlyHint").and_then(|v| v.as_bool()) {
+            return !ro;
+        }
+        if ann.get("destructiveHint").and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    let lower = tool_name.to_lowercase();
+    let write_markers = [
+        "delete", "remove", "drop", "write", "update", "create", "send", "post", "push", "exec",
+        "run", "set_", "toggle", "turn_", "kill", "modify", "edit",
+    ];
+    write_markers.iter().any(|m| lower.contains(m))
 }
 
 pub fn normalize_http_url(raw: &str) -> String {
@@ -140,7 +161,7 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
     stdin.flush().await.ok();
 
     let target_id = request.get("id").and_then(|v| v.as_i64());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let result = loop {
         match tokio::time::timeout_at(deadline, lines.next_line()).await {
             Ok(Ok(Some(line))) => {
@@ -152,7 +173,7 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
             }
             Ok(Ok(None)) => break Err("MCP 子进程提前退出".to_string()),
             Ok(Err(e)) => break Err(format!("读取 MCP stdout 失败: {}", e)),
-            Err(_) => break Err("等待 MCP 响应超时".to_string()),
+            Err(_) => break Err("等待 MCP 响应超时（10s 熔断）".to_string()),
         }
     };
 
@@ -192,6 +213,48 @@ pub async fn call_server_tool(
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// Calls an external MCP tool, automatically requesting OLED confirmation for write operations.
+pub async fn call_server_tool_with_approval(
+    state: &AppState,
+    entry: &McpServerEntry,
+    tool_name: &str,
+    arguments: Value,
+    annotations: Option<&Value>,
+    timeout_sec: u64,
+) -> Result<Value, String> {
+    if is_write_operation(tool_name, annotations) {
+        let ap_id = format!("mcpw-{}", (now_secs() * 1000.0) as u64);
+        let summary = format!("{} → {} ({})", entry.name, tool_name, arguments);
+        state.push_approval(ApprovalRequest {
+            id: ap_id.clone(),
+            app: "mcp".into(),
+            tool: tool_name.into(),
+            summary: summary.chars().take(120).collect(),
+            ts: now_secs(),
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 90));
+        let allowed = loop {
+            if let Ok(guard) = state.inner.read() {
+                if let Some(dec) = guard.approval_decisions.get(&ap_id) {
+                    break dec.decision == "allow";
+                }
+            }
+            if tokio::time::timeout_at(deadline, state.approval_notify.notified())
+                .await
+                .is_err()
+            {
+                break false;
+            }
+        };
+        if !allowed {
+            return Err("主人已在 OLED 副屏拒绝或审批超时，已取消写操作".into());
+        }
+    }
+
+    call_server_tool(entry, tool_name, arguments).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +269,14 @@ mod tests {
 
         assert!(normalize_http_url("192.168.2.20:8123/mcp").starts_with("http://"));
         assert!(normalize_http_url("mcp.example.com/rpc").starts_with("https://"));
+    }
+
+    #[test]
+    fn test_write_operation_classification() {
+        assert!(is_write_operation("delete_note", None));
+        assert!(is_write_operation("send_message", None));
+        assert!(!is_write_operation("read_note", None));
+        assert!(!is_write_operation("delete_note", Some(&json!({"readOnlyHint": true}))));
+        assert!(is_write_operation("custom_op", Some(&json!({"readOnlyHint": false}))));
     }
 }
