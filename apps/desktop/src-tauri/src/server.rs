@@ -69,25 +69,40 @@ async fn get_data() -> Json<serde_json::Value> {
 async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
     let busy = st.active_busy_state();
     let now = now_secs();
-    let (quotas, approval, fh) = if let Ok(mut guard) = st.inner.write() {
-        if let Some(ref ap) = guard.pending_approval {
-            if (now - ap.ts) > 90.0 {
-                guard.pending_approval = None;
+    let (present, idle_sec, sit_sec, quotas, approval, fh) =
+        if let Ok(mut guard) = st.inner.write() {
+            if let Some(ref ap) = guard.pending_approval {
+                if (now - ap.ts) > 90.0 {
+                    guard.pending_approval = None;
+                }
             }
-        }
-        let mut f = guard.followup_hint.clone();
-        if f.active && (now - f.ts) > 25.0 {
-            f.active = false;
-        }
-        (guard.ai_quotas.clone(), guard.pending_approval.clone(), f)
-    } else {
-        (serde_json::json!({}), None, FollowupHint::default())
-    };
+            let mut f = guard.followup_hint.clone();
+            if f.active && (now - f.ts) > 25.0 {
+                f.active = false;
+            }
+            (
+                guard.present,
+                guard.idle_sec.round() as u64,
+                guard.sit_sec.round() as u64,
+                guard.ai_quotas.clone(),
+                guard.pending_approval.clone(),
+                f,
+            )
+        } else {
+            (
+                true,
+                0,
+                0,
+                serde_json::json!({}),
+                None,
+                FollowupHint::default(),
+            )
+        };
 
     Json(serde_json::json!({
-        "present": true,
-        "idle_sec": 0,
-        "sit_sec": 0,
+        "present": present,
+        "idle_sec": idle_sec,
+        "sit_sec": sit_sec,
         "agent_busy": busy,
         "ai_quotas": quotas,
         "approval": approval,

@@ -13,14 +13,32 @@ pub fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-#[derive(Default)]
 pub struct InnerState {
+    pub present: bool,
+    pub idle_sec: f64,
+    pub sit_sec: f64,
     pub agent_busy_apps: HashMap<String, AgentBusyEntry>,
     pub ai_quotas: serde_json::Value,
     pub pending_approval: Option<ApprovalRequest>,
     pub approval_decisions: HashMap<String, ApprovalDecision>,
     pub followup_hint: FollowupHint,
     pub latest_pet_event: Option<PetEvent>,
+}
+
+impl Default for InnerState {
+    fn default() -> Self {
+        Self {
+            present: true,
+            idle_sec: 0.0,
+            sit_sec: 0.0,
+            agent_busy_apps: HashMap::new(),
+            ai_quotas: serde_json::json!({}),
+            pending_approval: None,
+            approval_decisions: HashMap::new(),
+            followup_hint: FollowupHint::default(),
+            latest_pet_event: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -37,10 +55,7 @@ impl AppState {
         Self {
             port,
             lan_ip,
-            inner: Arc::new(RwLock::new(InnerState {
-                ai_quotas: serde_json::json!({}),
-                ..Default::default()
-            })),
+            inner: Arc::new(RwLock::new(InnerState::default())),
             approval_notify: Arc::new(Notify::new()),
             pet_notify: Arc::new(Notify::new()),
         }
@@ -52,6 +67,14 @@ impl AppState {
 
     pub fn local_url(&self) -> String {
         format!("{}://127.0.0.1:{}", "http", self.port)
+    }
+
+    pub fn update_presence(&self, present: bool, idle_sec: f64, sit_sec: f64) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.present = present;
+            guard.idle_sec = idle_sec;
+            guard.sit_sec = sit_sec;
+        }
     }
 
     pub fn set_app_busy(&self, app: &str, active: bool, ttl: f64) {

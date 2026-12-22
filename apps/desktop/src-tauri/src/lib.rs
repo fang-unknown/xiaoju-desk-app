@@ -1,4 +1,6 @@
 mod agents;
+mod hooks;
+mod presence;
 mod server;
 mod state;
 
@@ -11,6 +13,7 @@ use tauri::{
 };
 use xiaoju_core::{ApprovalRequest, DesktopSummary};
 
+use crate::hooks::HookStatus;
 use crate::state::{now_secs, AppState};
 
 fn make_qr_svg(url: &str) -> String {
@@ -33,7 +36,7 @@ fn open_or_focus_settings(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("XiaoJu Desk 控制台")
-        .inner_size(820.0, 520.0)
+        .inner_size(840.0, 580.0)
         .resizable(true)
         .build();
 }
@@ -55,6 +58,21 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         pending_approval,
         port: state.port,
     }
+}
+
+#[tauri::command]
+fn get_hook_statuses() -> Vec<HookStatus> {
+    hooks::get_all_hook_statuses()
+}
+
+#[tauri::command]
+fn install_tool_hook(tool: String) -> Result<String, String> {
+    hooks::install_hook(&tool)
+}
+
+#[tauri::command]
+fn uninstall_tool_hook(tool: String) -> Result<String, String> {
+    hooks::uninstall_hook(&tool)
 }
 
 #[tauri::command]
@@ -108,6 +126,7 @@ pub fn run() {
     let srv_state = app_state.clone();
     let busy_state = app_state.clone();
     let quota_state = app_state.clone();
+    let presence_state = app_state.clone();
 
     tauri::Builder::default()
         .manage(app_state)
@@ -118,11 +137,15 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 agents::spawn_busy_watcher(busy_state);
                 agents::spawn_quota_watcher(quota_state);
+                presence::spawn_presence_watcher(presence_state);
             });
 
-            let open_item = MenuItem::with_id(app, "open_settings", "打开控制台与二维码", true, None::<&str>)?;
-            let mini_item = MenuItem::with_id(app, "open_mini", "打开桌面迷你 OLED 小窗", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 XiaoJu Desk", true, None::<&str>)?;
+            let open_item =
+                MenuItem::with_id(app, "open_settings", "打开控制台与二维码", true, None::<&str>)?;
+            let mini_item =
+                MenuItem::with_id(app, "open_mini", "打开桌面迷你 OLED 小窗", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "quit", "退出 XiaoJu Desk", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &mini_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::new().menu(&menu);
@@ -145,6 +168,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_summary,
+            get_hook_statuses,
+            install_tool_hook,
+            uninstall_tool_hook,
             open_mini_oled_window,
             test_vr_icons,
             test_approval_popup,

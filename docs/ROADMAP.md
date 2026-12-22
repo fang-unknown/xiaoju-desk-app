@@ -1,0 +1,32 @@
+# XiaoJu Desk App 落地路线图
+
+按依赖顺序与「每阶段独立可验收、不返工」原则拆分为 6 个阶段：
+
+## Step 1：Phase 1 闭环 — AI 实体控制台（当前阶段）
+- [x] 抽离共享纯黑 OLED 前端（`apps/oled-display`）+ 6 个 AI 图标 + `bridge.js`（Wake Lock）
+- [x] 搭建 Tauri v2（Rust）托盘、内嵌 `axum` 服务、SVG 二维码配对、迷你 OLED 小窗、本机 AI 活跃与 Codex 额度监听
+- [x] 实现无损 Hook 管理器（`hooks.rs`）：Claude Code / Codex / Antigravity 自动备份、增量注入与一键还原
+- [x] 实现 `< 5ms` 审批与事件子命令（`main.rs`：`hook claude-permission` / `claude-pre` / `claude-stop` / `agy-pre` / `agy-stop` / `codex-done`）
+- [x] 实现本机在座与久坐检测（`presence.rs`，macOS `CGEvent` 驱动离座自动护屏与久坐提醒）
+
+## Step 2：Phase 2 — 音乐舞台同步与零驱动 FFT 律动
+- [ ] macOS MediaRemote 实时同步系统音乐（封面、进度、歌词、副屏切歌/暂停）
+- [ ] CoreAudio Process Tap（macOS 14.2+）+ `rustfft` 零驱动鼓点律动
+- [ ] 高频状态与 60fps 律动切至 WebSocket 推送
+
+## Step 3：v0.1.0 首次真机验收与极简包体达标
+- [ ] `cargo tauri build` 输出首个 Release `.dmg`，实测包体（目标 8–12 MB）与常驻内存（目标 20–40 MB）
+- [ ] 旧手机扫码真机联调完整链路（VR 多图标 -> 真审批 -> 音乐律动 -> 离座息屏），打 `v0.1.0` 标签
+
+## Step 4：Phase 3A — OpenAI 兼容大脑 + 双向 MCP + 原会话追问
+- [ ] 在 `crates/xiaoju-core` 落地 OpenAI 兼容协议与多模型预设
+- [ ] 基于 `rmcp` 实现双向 MCP（Client 导入 `mcp.json` + 懒启动 + 写操作审批；Server 暴露 4 个硬件工具）
+- [ ] 迁入后台派活（`dispatch.rs`）与 `LastAgentTask` 原会话续接 + 25 秒一键追问胶囊
+
+## Step 5：Phase 3B — 按需下载离线语音助手
+- [ ] `voice/model_manager.rs` 双源按需下载 `sherpa-onnx` 唤醒词与 SenseVoice 模型（不进安装包）
+- [ ] 串联电脑麦 -> 本地唤醒 -> 转写 -> Agent ReAct -> 免费/自定义 TTS -> 播后 6 秒追问窗
+
+## Step 6：Phase 4 — 手机端极薄原生 App（单机可用 + 双端合体）
+- [ ] 建 3–5 MB Android Kotlin 原生壳（内嵌 `apps/oled-display` + `window.XiaoJuNative` Bridge）
+- [ ] 落地单机伴侣模式（本地语音、原生相机识物、环境音 FFT、远程 MCP）与 mDNS 自动合体（物理亮度、免证书相机、震动审批、无线拾音）

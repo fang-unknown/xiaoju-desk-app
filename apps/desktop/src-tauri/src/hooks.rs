@@ -1,0 +1,270 @@
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MARKER: &str = "xiaoju-desk-app";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HookStatus {
+    pub tool: String,
+    pub label: String,
+    pub detected: bool,
+    pub installed: bool,
+    pub config_path: String,
+    pub detail: String,
+}
+
+fn current_exe_str() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "xiaoju-desk-app".to_string())
+}
+
+fn backup_once(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let bak = PathBuf::from(format!("{}.xiaoju.bak", path.display()));
+    if !bak.exists() {
+        let _ = fs::copy(path, bak);
+    }
+}
+
+fn hook_entry_contains_marker(val: &Value) -> bool {
+    val.to_string().contains(MARKER)
+}
+
+pub fn merge_claude_settings(raw: &str, exe_path: &str) -> Result<String, String> {
+    let mut root: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(raw).map_err(|e| format!("Claude settings.json 解析失败: {}", e))?
+    };
+
+    if !root.is_object() {
+        return Err("Claude settings.json 根节点不是 JSON 对象".into());
+    }
+
+    let hooks_obj = root
+        .as_object_mut()
+        .unwrap()
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    if !hooks_obj.is_object() {
+        *hooks_obj = json!({});
+    }
+    let hooks_map = hooks_obj.as_object_mut().unwrap();
+
+    let events = [
+        ("UserPromptSubmit", "claude-pre"),
+        ("PreToolUse", "claude-pre"),
+        ("Stop", "claude-stop"),
+        ("PermissionRequest", "claude-permission"),
+    ];
+
+    for (ev_name, subcmd) in events {
+        let cmd = format!("\"{}\" hook {}", exe_path, subcmd);
+        let arr_val = hooks_map.entry(ev_name).or_insert_with(|| json!([]));
+        if !arr_val.is_array() {
+            *arr_val = json!([]);
+        }
+        let arr = arr_val.as_array_mut().unwrap();
+        arr.retain(|item| !hook_entry_contains_marker(item));
+        arr.push(json!({
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd
+                }
+            ]
+        }));
+    }
+
+    serde_json::to_string_pretty(&root).map_err(|e| e.to_string())
+}
+
+pub fn strip_claude_settings(raw: &str) -> Result<String, String> {
+    let mut root: Value =
+        serde_json::from_str(raw).map_err(|e| format!("Claude settings.json 解析失败: {}", e))?;
+    if let Some(hooks_map) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        for (_, arr_val) in hooks_map.iter_mut() {
+            if let Some(arr) = arr_val.as_array_mut() {
+                arr.retain(|item| !hook_entry_contains_marker(item));
+            }
+        }
+    }
+    serde_json::to_string_pretty(&root).map_err(|e| e.to_string())
+}
+
+pub fn get_all_hook_statuses() -> Vec<HookStatus> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return vec![],
+    };
+
+    // 1. Claude Code
+    let claude_dir = home.join(".claude");
+    let claude_cfg = claude_dir.join("settings.json");
+    let claude_content = fs::read_to_string(&claude_cfg).unwrap_or_default();
+    let claude_installed = claude_content.contains(MARKER);
+    let claude_status = HookStatus {
+        tool: "claude".into(),
+        label: "Claude Code".into(),
+        detected: claude_dir.is_dir(),
+        installed: claude_installed,
+        config_path: claude_cfg.display().to_string(),
+        detail: if claude_installed {
+            "已接入忙碌监听与 OLED 权限审批".into()
+        } else if claude_dir.is_dir() {
+            "检测到本机已安装，可一键无损接入".into()
+        } else {
+            "未检测到 ~/.claude 目录".into()
+        },
+    };
+
+    // 2. Codex
+    let codex_dir = home.join(".codex");
+    let codex_cfg = codex_dir.join("config.toml");
+    let codex_content = fs::read_to_string(&codex_cfg).unwrap_or_default();
+    let codex_installed = codex_content.contains(MARKER);
+    let codex_has_custom_notify = codex_content.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("notify") && t.contains('=') && !t.contains(MARKER)
+    });
+    let codex_status = HookStatus {
+        tool: "codex".into(),
+        label: "Codex".into(),
+        detected: codex_dir.is_dir(),
+        installed: codex_installed,
+        config_path: codex_cfg.display().to_string(),
+        detail: if codex_installed {
+            "已接入 notify 结束回调 + 文件监听".into()
+        } else if codex_has_custom_notify {
+            "已启用无侵入文件监听（保留现有 notify 链）".into()
+        } else if codex_dir.is_dir() {
+            "检测到本机已安装，可一键接入 notify 回调".into()
+        } else {
+            "未检测到 ~/.codex 目录".into()
+        },
+    };
+
+    // 3. Antigravity / Gemini
+    let gemini_dir = home.join(".gemini");
+    let agy_status = HookStatus {
+        tool: "antigravity".into(),
+        label: "Antigravity / Gemini".into(),
+        detected: gemini_dir.is_dir(),
+        installed: gemini_dir.is_dir(),
+        config_path: gemini_dir.display().to_string(),
+        detail: if gemini_dir.is_dir() {
+            "已自动开启无侵入文件监听".into()
+        } else {
+            "未检测到 ~/.gemini 目录".into()
+        },
+    };
+
+    vec![claude_status, codex_status, agy_status]
+}
+
+pub fn install_hook(tool: &str) -> Result<String, String> {
+    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
+    let exe = current_exe_str();
+    match tool {
+        "claude" => {
+            let dir = home.join(".claude");
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let cfg = dir.join("settings.json");
+            backup_once(&cfg);
+            let raw = fs::read_to_string(&cfg).unwrap_or_default();
+            let updated = merge_claude_settings(&raw, &exe)?;
+            fs::write(&cfg, updated).map_err(|e| e.to_string())?;
+            Ok("已无损接入 Claude Code（原配置已备份为 settings.json.xiaoju.bak）".into())
+        }
+        "codex" => {
+            let dir = home.join(".codex");
+            let cfg = dir.join("config.toml");
+            if !cfg.exists() {
+                return Err("未找到 ~/.codex/config.toml".into());
+            }
+            let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
+            if raw.contains(MARKER) {
+                return Ok("Codex 已接入".into());
+            }
+            if raw.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("notify") && t.contains('=')
+            }) {
+                return Ok("检测到已有自定义 notify 链，为避免破坏原配置已保持无侵入文件监听".into());
+            }
+            backup_once(&cfg);
+            let line = format!("\nnotify = [\"{}\", \"hook\", \"codex-done\"]\n", exe);
+            fs::write(&cfg, format!("{}{}", raw.trim_end(), line)).map_err(|e| e.to_string())?;
+            Ok("已无损接入 Codex（原配置已备份为 config.toml.xiaoju.bak）".into())
+        }
+        _ => Ok("该工具已通过无侵入文件监听自动支持".into()),
+    }
+}
+
+pub fn uninstall_hook(tool: &str) -> Result<String, String> {
+    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
+    match tool {
+        "claude" => {
+            let cfg = home.join(".claude").join("settings.json");
+            if !cfg.exists() {
+                return Ok("无需还原".into());
+            }
+            let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
+            let stripped = strip_claude_settings(&raw)?;
+            fs::write(&cfg, stripped).map_err(|e| e.to_string())?;
+            Ok("已干净移除 XiaoJu 的 Claude Code Hooks（保留原有其他配置）".into())
+        }
+        "codex" => {
+            let cfg = home.join(".codex").join("config.toml");
+            if !cfg.exists() {
+                return Ok("无需还原".into());
+            }
+            let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
+            let filtered: Vec<&str> = raw
+                .lines()
+                .filter(|l| !(l.trim().starts_with("notify") && l.contains(MARKER)))
+                .collect();
+            fs::write(&cfg, format!("{}\n", filtered.join("\n"))).map_err(|e| e.to_string())?;
+            Ok("已移除 XiaoJu 的 Codex notify 配置".into())
+        }
+        _ => Ok("无需操作".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_claude_lossless_merge_and_strip() {
+        let original = r#"{
+  "model": "sonnet",
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "echo existing-hook" }] }
+    ]
+  }
+}"#;
+        let merged = merge_claude_settings(original, "/Applications/XiaoJu Desk.app/Contents/MacOS/xiaoju-desk-app").unwrap();
+        assert!(merged.contains("existing-hook"));
+        assert!(merged.contains("hook claude-permission"));
+        assert!(merged.contains("hook claude-pre"));
+        assert!(merged.contains("hook claude-stop"));
+
+        // Running merge twice must stay idempotent (no duplicate XiaoJu entries)
+        let merged2 = merge_claude_settings(&merged, "/Applications/XiaoJu Desk.app/Contents/MacOS/xiaoju-desk-app").unwrap();
+        assert_eq!(merged2.matches("hook claude-permission").count(), 1);
+
+        // Stripping removes only XiaoJu entries while keeping existing-hook and model
+        let stripped = strip_claude_settings(&merged2).unwrap();
+        assert!(stripped.contains("existing-hook"));
+        assert!(stripped.contains("\"model\": \"sonnet\""));
+        assert!(!stripped.contains(MARKER));
+    }
+}

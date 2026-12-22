@@ -32,6 +32,45 @@ async function refreshSummary() {
   }
 }
 
+async function refreshHooks() {
+  if (!invoke) return;
+  try {
+    const list = await invoke('get_hook_statuses');
+    const el = document.getElementById('hooks-list');
+    el.innerHTML = list.map((item) => {
+      const actionBtn = item.tool === 'antigravity'
+        ? '<span style="color:#69f0ae;font-size:11px;">自动监听</span>'
+        : (item.installed
+          ? `<button class="btn" data-hook-action="uninstall" data-tool="${item.tool}">还原</button>`
+          : `<button class="btn primary" data-hook-action="install" data-tool="${item.tool}">一键接入</button>`);
+      return `<div class="q-row" style="align-items:center;">
+        <div>
+          <div style="font-weight:600;">${item.label}</div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${item.detail}</div>
+        </div>
+        ${actionBtn}
+      </div>`;
+    }).join('');
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+document.getElementById('hooks-list')?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-hook-action]');
+  if (!btn || !invoke) return;
+  const action = btn.getAttribute('data-hook-action');
+  const tool = btn.getAttribute('data-tool');
+  const toast = document.getElementById('hook-toast');
+  try {
+    const msg = await invoke(action === 'install' ? 'install_tool_hook' : 'uninstall_tool_hook', { tool });
+    toast.textContent = msg;
+    refreshHooks();
+  } catch (err) {
+    toast.textContent = String(err);
+  }
+});
+
 document.getElementById('btn-copy')?.addEventListener('click', async () => {
   const txt = document.getElementById('lan-url').textContent;
   try { await navigator.clipboard.writeText(txt); } catch (_) {}
@@ -52,4 +91,5 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
 });
 
 refreshSummary();
+refreshHooks();
 setInterval(refreshSummary, 2500);
