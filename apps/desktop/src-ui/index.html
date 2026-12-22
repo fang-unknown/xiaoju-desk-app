@@ -3,262 +3,270 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>XiaoJu Desk 控制台</title>
+  <title>XiaoJu Desk</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div class="window">
     <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-dot"></div>
-        <div>
-          <div class="brand-title">XiaoJu Desk</div>
-          <div class="brand-sub">AI 桌面副屏控制台</div>
-        </div>
-      </div>
+      <div class="sidebar-header">XiaoJu Desk</div>
 
       <nav class="nav" id="sidebar-nav">
         <button class="nav-item active" data-tab="overview">
-          <span class="nav-icon">📱</span>
-          <span>总览与连接</span>
+          <svg class="nav-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1"/>
+            <rect x="9" y="2.2" width="4.8" height="4.8" rx="1"/>
+            <rect x="2.2" y="9" width="4.8" height="4.8" rx="1"/>
+            <rect x="9" y="9" width="4.8" height="4.8" rx="1"/>
+          </svg>
+          <span>总览</span>
         </button>
         <button class="nav-item" data-tab="agents">
-          <span class="nav-icon">🤖</span>
-          <span>Agent 与派活</span>
+          <svg class="nav-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.5 5.5 2 8l2.5 2.5M11.5 5.5 14 8l-2.5 2.5M9.2 3.2 6.8 12.8"/>
+          </svg>
+          <span>Agent 接入</span>
         </button>
         <button class="nav-item" data-tab="llm">
-          <span class="nav-icon">✨</span>
-          <span>模型配置</span>
+          <svg class="nav-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="2.2"/>
+            <path d="M8 1.8v1.8M8 12.4v1.8M1.8 8h1.8M12.4 8h1.8M3.6 3.6l1.3 1.3M11.1 11.1l1.3 1.3M12.4 3.6l-1.3 1.3M4.9 11.1l-1.3 1.3"/>
+          </svg>
+          <span>模型</span>
         </button>
         <button class="nav-item" data-tab="mcp">
-          <span class="nav-icon">🔌</span>
-          <span>MCP 生态</span>
+          <svg class="nav-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.2 9.8 9.8 6.2M5.2 7.5 3.6 9.1a2.3 2.3 0 0 0 3.3 3.3l1.6-1.6M10.8 8.5l1.6-1.6a2.3 2.3 0 0 0-3.3-3.3L7.5 5.2"/>
+          </svg>
+          <span>MCP 服务</span>
         </button>
         <button class="nav-item" data-tab="voice">
-          <span class="nav-icon">🎙️</span>
+          <svg class="nav-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5.8" y="2" width="4.4" height="7.2" rx="2.2"/>
+            <path d="M3.5 7.4a4.5 4.5 0 0 0 9 0M8 11.9V14M5.8 14h4.4"/>
+          </svg>
           <span>离线语音</span>
         </button>
       </nav>
 
-      <div class="sidebar-footer">
-        <button id="btn-mini" class="btn primary full-width">打开桌面迷你屏</button>
-        <button id="btn-theme" class="btn subtle full-width">切换深色外观</button>
+      <div class="sidebar-bottom">
+        <button id="btn-mini" class="mac-btn full">桌面迷你屏</button>
       </div>
     </aside>
 
-    <main class="content">
-      <!-- 1. 总览与连接 -->
+    <main class="pane">
+      <!-- 1. 总览 -->
       <section class="panel active" data-panel="overview">
-        <header class="panel-head">
-          <div>
-            <h1>总览与连接</h1>
-            <p class="sub">扫码接入旧手机副屏，查看本机 Agent 实时状态与音乐同步</p>
-          </div>
-        </header>
+        <h1 class="pane-title">总览</h1>
 
-        <div class="overview-grid">
-          <div class="card qr-card">
-            <h2>手机扫码连副屏（0 安装 PWA）</h2>
-            <div id="qr-box" class="qr-box">加载二维码中…</div>
-            <div class="url-row">
-              <code id="lan-url">--</code>
-              <button id="btn-copy" class="btn">复制</button>
+        <div class="group-label">副屏配对</div>
+        <div class="inset-group pair-row">
+          <div id="qr-box" class="qr-box">加载中…</div>
+          <div class="pair-info">
+            <div class="row-title">局域网访问地址</div>
+            <div class="row-desc">手机与本机在同一 Wi-Fi 下扫码即可连接副屏。</div>
+            <div class="inline-field">
+              <code id="lan-url" class="mono-pill">--</code>
+              <button id="btn-copy" class="mac-btn">复制</button>
             </div>
-            <p class="hint">同 Wi-Fi 下用旧手机浏览器扫码，点「添加到主屏幕」即可全屏常亮运行。</p>
           </div>
+        </div>
 
-          <div class="stack">
-            <div class="card">
-              <h2>AI Agent 实时状态</h2>
-              <div id="active-apps" class="chips">当前无活跃 Agent</div>
-
-              <h2 class="section-gap">订阅额度概览</h2>
-              <div id="quotas" class="list">正在读取本机用量…</div>
-            </div>
-
-            <div class="card">
-              <h2>系统音乐同步</h2>
-              <div id="music-now" class="row-box">未在播放</div>
-              <div class="actions" style="margin-top:10px;">
-                <button class="btn" data-music-cmd="prev">上一首</button>
-                <button class="btn" data-music-cmd="toggle">播放 / 暂停</button>
-                <button class="btn" data-music-cmd="next">下一首</button>
+        <div class="group-label">实时状态</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">活跃 Agent</span>
+            <div id="active-apps" class="cell-value muted">无</div>
+          </div>
+          <div class="cell">
+            <span class="cell-label">正在播放</span>
+            <div class="cell-value music-inline">
+              <span id="music-now" class="truncate muted">未在播放</span>
+              <div class="seg-group">
+                <button class="seg-btn" data-music-cmd="prev" title="上一首">‹‹</button>
+                <button class="seg-btn" data-music-cmd="toggle" title="播放 / 暂停">⏯</button>
+                <button class="seg-btn" data-music-cmd="next" title="下一首">››</button>
               </div>
             </div>
+          </div>
+        </div>
 
-            <div class="card">
-              <h2>快速联调测试</h2>
-              <div class="actions">
-                <button id="btn-test-vr" class="btn">测试 VR 多图标</button>
-                <button id="btn-test-approval" class="btn">测试审批弹窗</button>
-                <button id="btn-test-clear" class="btn">清除测试状态</button>
-              </div>
+        <div class="group-label">订阅额度</div>
+        <div id="quotas" class="inset-group">
+          <div class="cell"><span class="muted">正在读取…</span></div>
+        </div>
+
+        <div class="group-label">联调测试</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">副屏状态模拟</span>
+            <div class="btn-row">
+              <button id="btn-test-vr" class="mac-btn">多图标</button>
+              <button id="btn-test-approval" class="mac-btn">审批弹窗</button>
+              <button id="btn-test-clear" class="mac-btn">清除</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 2. Agent 与派活 -->
+      <!-- 2. Agent 接入 -->
       <section class="panel" data-panel="agents">
-        <header class="panel-head">
-          <div>
-            <h1>Agent 与派活</h1>
-            <p class="sub">无损接入本机编程工具 Hook，并支持后台派发任务与原会话追问</p>
-          </div>
-        </header>
+        <h1 class="pane-title">Agent 接入</h1>
 
-        <div class="stack">
-          <div class="card">
-            <h2>AI 工具无损接入（自动备份原配置）</h2>
-            <div id="hooks-list" class="list">正在检测本机 AI 工具…</div>
-            <p id="hook-toast" class="hint toast"></p>
-          </div>
+        <div class="group-label">接入状态</div>
+        <div id="hooks-list" class="inset-group">
+          <div class="cell"><span class="muted">正在检测本机工具…</span></div>
+        </div>
+        <div id="hook-toast" class="footnote"></div>
 
-          <div class="card">
-            <h2>后台编程派活与原会话追问</h2>
-            <div class="form-row">
-              <select id="dispatch-agent" class="input" style="max-width:140px;">
-                <option value="claude">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="antigravity">Antigravity</option>
-              </select>
-              <input id="dispatch-prompt" class="input" type="text" placeholder="输入后台任务或追问指令…" />
+        <div class="group-label">后台派活与追问</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">目标 Agent</span>
+            <select id="dispatch-agent" class="mac-select">
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+              <option value="antigravity">Antigravity</option>
+            </select>
+          </div>
+          <div class="cell">
+            <span class="cell-label">任务指令</span>
+            <input id="dispatch-prompt" class="mac-input" type="text" placeholder="输入后台任务或原会话追问…" />
+          </div>
+          <div class="cell">
+            <span class="cell-label">执行</span>
+            <div class="btn-row">
+              <button id="btn-dispatch" class="mac-btn primary">派发任务</button>
+              <button id="btn-followup" class="mac-btn">原会话追问</button>
             </div>
-            <div class="actions" style="margin-top:12px;">
-              <button id="btn-dispatch" class="btn primary">派发新任务</button>
-              <button id="btn-followup" class="btn">原会话追问</button>
-            </div>
-            <div id="last-task-box" class="row-box col" style="margin-top:12px;">
-              <span class="muted">暂无最近后台任务</span>
-            </div>
+          </div>
+          <div class="cell col" id="last-task-box">
+            <span class="muted">暂无最近任务</span>
           </div>
         </div>
       </section>
 
-      <!-- 3. 模型配置 -->
+      <!-- 3. 模型 -->
       <section class="panel" data-panel="llm">
-        <header class="panel-head">
-          <div>
-            <h1>模型配置</h1>
-            <p class="sub">支持任意 OpenAI 兼容协议，配置仅保存在本机 ~/.xiaoju-desk/config.json</p>
-          </div>
-        </header>
+        <h1 class="pane-title">模型</h1>
 
-        <div class="card">
-          <h2>快捷预设</h2>
-          <div class="actions" style="margin-bottom:16px;">
-            <button class="btn" data-preset="gemini">Gemini</button>
-            <button class="btn" data-preset="openai">OpenAI</button>
-            <button class="btn" data-preset="deepseek">DeepSeek</button>
-            <button class="btn" data-preset="qwen">通义千问</button>
-            <button class="btn" data-preset="ollama">Ollama 本地</button>
+        <div class="group-label">服务商预设</div>
+        <div class="inset-group">
+          <div class="cell">
+            <div class="seg-group full-seg">
+              <button class="seg-btn" data-preset="gemini">Gemini</button>
+              <button class="seg-btn" data-preset="openai">OpenAI</button>
+              <button class="seg-btn" data-preset="deepseek">DeepSeek</button>
+              <button class="seg-btn" data-preset="qwen">通义千问</button>
+              <button class="seg-btn" data-preset="ollama">Ollama</button>
+            </div>
           </div>
+        </div>
 
-          <div class="form-col">
-            <label class="field">
-              <span>Base URL</span>
-              <input id="llm-base-url" class="input" type="text" placeholder="例如 https://api.openai.com/v1" />
-            </label>
-            <label class="field">
-              <span>模型名称</span>
-              <input id="llm-model" class="input" type="text" placeholder="例如 gemini-2.5-flash" />
-            </label>
-            <label class="field">
-              <span>API Key</span>
-              <input id="llm-api-key" class="input" type="password" placeholder="Ollama 本地可留空" />
-            </label>
-            <label class="field">
-              <span>默认工作目录</span>
-              <input id="workspace-root" class="input" type="text" placeholder="例如 ~/workspace" />
-            </label>
+        <div class="group-label">连接参数</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">Base URL</span>
+            <input id="llm-base-url" class="mac-input" type="text" placeholder="https://api.openai.com/v1" />
           </div>
+          <div class="cell">
+            <span class="cell-label">模型名称</span>
+            <input id="llm-model" class="mac-input" type="text" placeholder="gemini-2.5-flash" />
+          </div>
+          <div class="cell">
+            <span class="cell-label">API Key</span>
+            <input id="llm-api-key" class="mac-input" type="password" placeholder="Ollama 本地可留空" />
+          </div>
+          <div class="cell">
+            <span class="cell-label">工作目录</span>
+            <input id="workspace-root" class="mac-input" type="text" placeholder="~/workspace" />
+          </div>
+        </div>
 
-          <div class="actions" style="margin-top:16px;align-items:center;">
-            <button id="btn-save-llm" class="btn primary">保存配置</button>
-            <span id="llm-toast" class="hint toast" style="margin:0;"></span>
-          </div>
+        <div class="footer-bar">
+          <span id="llm-toast" class="footnote inline"></span>
+          <button id="btn-save-llm" class="mac-btn primary">保存</button>
         </div>
       </section>
 
-      <!-- 4. MCP 生态 -->
+      <!-- 4. MCP 服务 -->
       <section class="panel" data-panel="mcp">
-        <header class="panel-head">
-          <div>
-            <h1>MCP 生态</h1>
-            <p class="sub">将桌面副屏能力暴露给外部 AI，同时导入第三方 MCP 工具供语音助手调用</p>
-          </div>
-        </header>
+        <h1 class="pane-title">MCP 服务</h1>
 
-        <div class="stack">
-          <div class="card">
-            <h2>本机 MCP Server 端点</h2>
-            <div class="url-row">
-              <code id="mcp-url">--</code>
-              <button id="btn-copy-mcp" class="btn">复制</button>
+        <div class="group-label">本机硬件端点</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">JSON-RPC 地址</span>
+            <div class="inline-field">
+              <code id="mcp-url" class="mono-pill">--</code>
+              <button id="btn-copy-mcp" class="mac-btn">复制</button>
             </div>
-            <p class="hint">已暴露 5 个硬件工具（xiaoju_speak / xiaoju_ask_approval / xiaoju_set_status / xiaoju_dispatch_agent / xiaoju_look_camera），支持任意外部 AI 客户端直连。</p>
           </div>
+          <div class="cell">
+            <span class="cell-label">已暴露工具</span>
+            <span class="cell-value muted">5 项（speak / approval / status / dispatch / camera）</span>
+          </div>
+        </div>
 
-          <div class="card">
-            <h2>MCP Client 工具导入（标准 mcp.json）</h2>
-            <textarea id="mcp-json-input" class="input textarea" placeholder="粘贴 Claude Desktop / Cursor 的 mcp.json（含 mcpServers 对象）"></textarea>
-            <div class="actions" style="margin-top:10px;align-items:center;">
-              <button id="btn-import-mcp" class="btn primary">解析并导入</button>
-              <span id="mcp-toast" class="hint toast" style="margin:0;"></span>
-            </div>
-            <div id="mcp-servers-list" class="list" style="margin-top:14px;">暂未导入外部 MCP Server</div>
+        <div class="group-label">外部 MCP 导入（mcp.json）</div>
+        <div class="inset-group">
+          <div class="cell col">
+            <textarea id="mcp-json-input" class="mac-textarea" placeholder="粘贴包含 mcpServers 对象的 JSON…"></textarea>
           </div>
+          <div class="cell">
+            <span id="mcp-toast" class="footnote inline"></span>
+            <button id="btn-import-mcp" class="mac-btn primary">导入</button>
+          </div>
+        </div>
+
+        <div class="group-label">已导入服务</div>
+        <div id="mcp-servers-list" class="inset-group">
+          <div class="cell"><span class="muted">暂无外部服务</span></div>
         </div>
       </section>
 
       <!-- 5. 离线语音 -->
       <section class="panel" data-panel="voice">
-        <header class="panel-head">
-          <div>
-            <h1>离线语音</h1>
-            <p class="sub">语音模型不打包进安装器，按需双源下载到本机目录</p>
+        <h1 class="pane-title">离线语音</h1>
+
+        <div class="group-label">按需模型</div>
+        <div id="voice-models-list" class="inset-group">
+          <div class="cell"><span class="muted">正在检测模型…</span></div>
+        </div>
+        <div id="voice-model-toast" class="footnote"></div>
+
+        <div class="group-label">语音参数</div>
+        <div class="inset-group">
+          <div class="cell">
+            <span class="cell-label">唤醒词</span>
+            <input id="voice-wake-word" class="mac-input short" type="text" placeholder="小橘" />
           </div>
-        </header>
-
-        <div class="stack">
-          <div class="card">
-            <h2>按需模型管理</h2>
-            <div id="voice-models-list" class="list">正在检测本地语音模型…</div>
-            <p id="voice-model-toast" class="hint toast"></p>
+          <div class="cell">
+            <span class="cell-label">TTS 音色</span>
+            <input id="voice-tts-voice" class="mac-input short" type="text" placeholder="Tingting" />
           </div>
+          <div class="cell">
+            <span class="cell-label">国内加速镜像</span>
+            <label class="mac-switch">
+              <input id="voice-cn-mirror" type="checkbox" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
 
-          <div class="card">
-            <h2>唤醒词、TTS 与指令联调</h2>
-            <div class="form-col">
-              <div class="form-row">
-                <label class="field">
-                  <span>唤醒词</span>
-                  <input id="voice-wake-word" class="input" type="text" placeholder="默认：小橘" />
-                </label>
-                <label class="field">
-                  <span>TTS 音色</span>
-                  <input id="voice-tts-voice" class="input" type="text" placeholder="默认：Tingting" />
-                </label>
-              </div>
-              <label class="checkbox-row">
-                <input id="voice-cn-mirror" type="checkbox" checked />
-                <span>优先使用国内加速镜像（失败自动回退主源）</span>
-              </label>
-              <div class="actions" style="align-items:center;">
-                <button id="btn-save-voice" class="btn primary">保存语音设置</button>
-                <span id="voice-cfg-toast" class="hint toast" style="margin:0;"></span>
-              </div>
-            </div>
+        <div class="footer-bar">
+          <span id="voice-cfg-toast" class="footnote inline"></span>
+          <button id="btn-save-voice" class="mac-btn primary">保存</button>
+        </div>
 
-            <div class="divider"></div>
-
-            <div class="form-row">
-              <input id="voice-sim-input" class="input" type="text" placeholder="模拟语音指令（如：放行 / 下一首 / 让 Claude 跑测试）" />
-              <button id="btn-voice-sim" class="btn">执行指令</button>
-            </div>
-            <div id="voice-state-box" class="row-box col" style="margin-top:10px;">
-              <span class="muted">语音管线待机中</span>
-            </div>
+        <div class="group-label">指令联调</div>
+        <div class="inset-group">
+          <div class="cell">
+            <input id="voice-sim-input" class="mac-input" type="text" placeholder="输入测试指令，如：放行 / 下一首 / 让 Claude 跑测试" />
+            <button id="btn-voice-sim" class="mac-btn">执行</button>
+          </div>
+          <div class="cell col" id="voice-state-box">
+            <span class="muted">语音管线待机中</span>
           </div>
         </div>
       </section>

@@ -11,6 +11,8 @@ pub struct HookStatus {
     pub label: String,
     pub detected: bool,
     pub installed: bool,
+    /// "hook" | "passive" | "uninstalled" | "missing"
+    pub mode: String,
     pub config_path: String,
     pub detail: String,
 }
@@ -114,11 +116,18 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
         label: "Claude Code".into(),
         detected: claude_dir.is_dir(),
         installed: claude_installed,
+        mode: if claude_installed {
+            "hook".into()
+        } else if claude_dir.is_dir() {
+            "uninstalled".into()
+        } else {
+            "missing".into()
+        },
         config_path: claude_cfg.display().to_string(),
         detail: if claude_installed {
-            "已接入忙碌监听与 OLED 权限审批".into()
+            "已接入忙碌状态与权限审批".into()
         } else if claude_dir.is_dir() {
-            "检测到本机已安装，可一键无损接入".into()
+            "检测到本机配置，可无损接入".into()
         } else {
             "未检测到 ~/.claude 目录".into()
         },
@@ -137,14 +146,23 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
         tool: "codex".into(),
         label: "Codex".into(),
         detected: codex_dir.is_dir(),
-        installed: codex_installed,
+        installed: codex_installed || codex_has_custom_notify,
+        mode: if codex_installed {
+            "hook".into()
+        } else if codex_has_custom_notify {
+            "passive".into()
+        } else if codex_dir.is_dir() {
+            "uninstalled".into()
+        } else {
+            "missing".into()
+        },
         config_path: codex_cfg.display().to_string(),
         detail: if codex_installed {
-            "已接入 notify 结束回调 + 文件监听".into()
+            "已接入 notify 回调与会话监听".into()
         } else if codex_has_custom_notify {
-            "已启用无侵入文件监听（保留现有 notify 链）".into()
+            "无侵入会话监听（保留现有 notify 配置）".into()
         } else if codex_dir.is_dir() {
-            "检测到本机已安装，可一键接入 notify 回调".into()
+            "检测到本机配置，可无损接入".into()
         } else {
             "未检测到 ~/.codex 目录".into()
         },
@@ -157,9 +175,14 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
         label: "Antigravity / Gemini".into(),
         detected: gemini_dir.is_dir(),
         installed: gemini_dir.is_dir(),
+        mode: if gemini_dir.is_dir() {
+            "passive".into()
+        } else {
+            "missing".into()
+        },
         config_path: gemini_dir.display().to_string(),
         detail: if gemini_dir.is_dir() {
-            "已自动开启无侵入文件监听".into()
+            "无侵入会话文件监听".into()
         } else {
             "未检测到 ~/.gemini 目录".into()
         },
@@ -180,7 +203,7 @@ pub fn install_hook(tool: &str) -> Result<String, String> {
             let raw = fs::read_to_string(&cfg).unwrap_or_default();
             let updated = merge_claude_settings(&raw, &exe)?;
             fs::write(&cfg, updated).map_err(|e| e.to_string())?;
-            Ok("已无损接入 Claude Code（原配置已备份为 settings.json.xiaoju.bak）".into())
+            Ok("已无损接入 Claude Code（原配置已备份）".into())
         }
         "codex" => {
             let dir = home.join(".codex");
@@ -196,12 +219,12 @@ pub fn install_hook(tool: &str) -> Result<String, String> {
                 let t = l.trim();
                 t.starts_with("notify") && t.contains('=')
             }) {
-                return Ok("检测到已有自定义 notify 链，为避免破坏原配置已保持无侵入文件监听".into());
+                return Ok("已启用无侵入监听（保留现有 notify 配置）".into());
             }
             backup_once(&cfg);
             let line = format!("\nnotify = [\"{}\", \"hook\", \"codex-done\"]\n", exe);
             fs::write(&cfg, format!("{}{}", raw.trim_end(), line)).map_err(|e| e.to_string())?;
-            Ok("已无损接入 Codex（原配置已备份为 config.toml.xiaoju.bak）".into())
+            Ok("已无损接入 Codex（原配置已备份）".into())
         }
         _ => Ok("该工具已通过无侵入文件监听自动支持".into()),
     }
@@ -218,7 +241,7 @@ pub fn uninstall_hook(tool: &str) -> Result<String, String> {
             let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
             let stripped = strip_claude_settings(&raw)?;
             fs::write(&cfg, stripped).map_err(|e| e.to_string())?;
-            Ok("已干净移除 XiaoJu 的 Claude Code Hooks（保留原有其他配置）".into())
+            Ok("已移除 XiaoJu 的 Claude Code Hooks".into())
         }
         "codex" => {
             let cfg = home.join(".codex").join("config.toml");
@@ -257,11 +280,9 @@ mod tests {
         assert!(merged.contains("hook claude-pre"));
         assert!(merged.contains("hook claude-stop"));
 
-        // Running merge twice must stay idempotent (no duplicate XiaoJu entries)
         let merged2 = merge_claude_settings(&merged, "/Applications/XiaoJu Desk.app/Contents/MacOS/xiaoju-desk-app").unwrap();
         assert_eq!(merged2.matches("hook claude-permission").count(), 1);
 
-        // Stripping removes only XiaoJu entries while keeping existing-hook and model
         let stripped = strip_claude_settings(&merged2).unwrap();
         assert!(stripped.contains("existing-hook"));
         assert!(stripped.contains("\"model\": \"sonnet\""));
