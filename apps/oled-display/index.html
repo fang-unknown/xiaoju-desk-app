@@ -731,7 +731,7 @@ function drawVoiceStage(t) {
 let M = { state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0 };
 let musicBtns = [];
 let musicPausedAt = 0;
-const MUSIC_PAUSE_HIDE_MS = 20000;
+const MUSIC_PAUSE_HIDE_MS = 3000;
 let coverImg = new Image();
 let loadedCoverId = 0;
 let coverReady = false;
@@ -788,6 +788,10 @@ pollLiveBeat();
 function isMusicStageActive() {
   if (M.state === 'playing' || M.state === 'voice_paused') return true;
   if (M.state === 'paused') {
+    if (P.agent_busy && P.agent_busy.active) {
+      if (scene !== 'eyes') scene = 'eyes';
+      return false;
+    }
     if (!musicPausedAt) musicPausedAt = performance.now();
     const active = (performance.now() - musicPausedAt) < MUSIC_PAUSE_HIDE_MS;
     if (!active && scene !== 'eyes') scene = 'eyes';
@@ -3541,10 +3545,17 @@ function drawPixelCatCamp(t, alpha) {
     rpgBar('CLAUDE 5H', cl5 != null ? `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}` : '等待同步…', cl5 ?? 0, cl5 != null && cl5 < 20 ? '#fbbf24' : '#ff7b47', 156);
     rpgBar('CLAUDE 7D', cl7 != null ? `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}` : '--', cl7 ?? 0, '#fb923c', 198);
 
-    ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
-    ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 248);
-    ctx.fillStyle = '#93c5fd'; ctx.font = '600 13px monospace';
-    ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 272);
+    const ag5 = typeof ag.rem_5h === 'number' ? ag.rem_5h : null;
+    const ag7 = typeof ag.rem_7d === 'number' ? ag.rem_7d : null;
+    if (ag5 != null || ag7 != null) {
+      rpgBar('AGY 5H', ag5 != null ? `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次` : '--', ag5 ?? 0, ag5 != null && ag5 < 20 ? '#fbbf24' : '#4285f4', 244);
+      rpgBar('AGY 7D', ag7 != null ? `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟` : '--', ag7 ?? 0, '#60a5fa', 284);
+    } else {
+      ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
+      ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 248);
+      ctx.fillStyle = '#93c5fd'; ctx.font = '600 13px monospace';
+      ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 272);
+    }
   }
 
   ctx.restore();

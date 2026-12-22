@@ -113,6 +113,15 @@ pub async fn handle_voice_utterance(
     transcript: String,
     speak: bool,
 ) -> VoicePipelineState {
+    handle_voice_utterance_ex(state, transcript, speak, false).await
+}
+
+pub async fn handle_voice_utterance_ex(
+    state: AppState,
+    transcript: String,
+    speak: bool,
+    sync_speak: bool,
+) -> VoicePipelineState {
     let pending_id = state
         .inner
         .read()
@@ -204,6 +213,16 @@ pub async fn handle_voice_utterance(
     };
     state.set_voice_state(vs.clone());
 
+    if sync_speak {
+        if speak {
+            speak_with_system_tts(&reply, &cfg).await;
+        }
+        vs.status = "followup_window".into();
+        vs.ts = now_secs();
+        state.set_voice_state(vs.clone());
+        return vs;
+    }
+
     let state_bg = state.clone();
     let reply_bg = reply;
     let vs_bg = vs.clone();
@@ -220,7 +239,11 @@ pub async fn handle_voice_utterance(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let mut done = vs_bg;
-        done.status = "idle".into();
+        done.status = if are_core_models_ready() {
+            "listening_kws".into()
+        } else {
+            "idle".into()
+        };
         done.followup_remaining_sec = 0;
         done.ts = now_secs();
         state_bg.set_voice_state(done);

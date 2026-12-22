@@ -309,11 +309,15 @@ pub fn spawn_download_model(
         }
 
         set_progress(&id_str, false, 100, None);
+        let ready = are_core_models_ready();
         let mut vs = state.get_voice_state();
         vs.status = "idle".into();
-        vs.models_ready = are_core_models_ready();
+        vs.models_ready = ready;
         vs.ts = now_secs();
         state.set_voice_state(vs);
+        if ready {
+            crate::voice::daemon::restart_voice_daemon(state.clone());
+        }
     });
 
     Ok(serde_json::json!({

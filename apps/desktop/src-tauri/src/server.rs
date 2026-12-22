@@ -419,20 +419,79 @@ async fn get_voice_state_api(State(st): State<AppState>) -> Json<serde_json::Val
     Json(serde_json::to_value(st.get_voice_state()).unwrap_or_default())
 }
 
+async fn get_oled_voice_state(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let vs = st.get_voice_state();
+    let (phase, text) = match vs.status.as_str() {
+        "listening" => (
+            "listening",
+            if vs.last_transcript.is_empty() {
+                "我在听，请说…".to_string()
+            } else {
+                vs.last_transcript.clone()
+            },
+        ),
+        "followup_window" => (
+            "listening",
+            if vs.last_transcript.is_empty() {
+                "继续说，我在听…".to_string()
+            } else {
+                vs.last_transcript.clone()
+            },
+        ),
+        "thinking" => ("thinking", vs.last_transcript.clone()),
+        "speaking" => ("speaking", vs.last_reply.clone()),
+        _ => ("idle", String::new()),
+    };
+    let utterance_id = (vs.ts * 1000.0) as u64;
+    Json(serde_json::json!({
+        "phase": phase,
+        "text": text,
+        "utterance_id": utterance_id,
+        "ts": vs.ts,
+    }))
+}
+
+#[derive(Deserialize)]
+struct VoicePhasePayload {
+    status: String,
+    text: Option<String>,
+    last_reply: Option<String>,
+}
+
+async fn post_voice_phase(
+    State(st): State<AppState>,
+    Json(body): Json<VoicePhasePayload>,
+) -> &'static str {
+    let mut vs = st.get_voice_state();
+    vs.status = body.status;
+    if let Some(txt) = body.text {
+        vs.last_transcript = txt;
+    }
+    if let Some(rep) = body.last_reply {
+        vs.last_reply = rep;
+    }
+    vs.models_ready = crate::voice::model_manager::are_core_models_ready();
+    vs.ts = now_secs();
+    st.set_voice_state(vs);
+    "ok"
+}
+
 #[derive(Deserialize)]
 struct VoiceUtterancePayload {
     text: String,
     speak: Option<bool>,
+    sync_speak: Option<bool>,
 }
 
 async fn post_voice_utterance(
     State(st): State<AppState>,
     Json(body): Json<VoiceUtterancePayload>,
 ) -> Json<serde_json::Value> {
-    let vs = crate::voice::pipeline::handle_voice_utterance(
+    let vs = crate::voice::pipeline::handle_voice_utterance_ex(
         st,
         body.text,
         body.speak.unwrap_or(false),
+        body.sync_speak.unwrap_or(false),
     )
     .await;
     Json(serde_json::to_value(vs).unwrap_or_default())
@@ -581,6 +640,8 @@ pub async fn run_server(state: AppState) {
         .route("/api/voice/models/download", post(post_voice_model_download))
         .route("/api/voice/models/delete", post(post_voice_model_delete))
         .route("/api/voice/state", get(get_voice_state_api))
+        .route("/api/voice_state", get(get_oled_voice_state))
+        .route("/api/voice/phase", post(post_voice_phase))
         .route("/api/voice/utterance", post(post_voice_utterance))
         .route("/api/llm/chat", post(post_llm_chat))
         .route("/api/llm/react", post(post_llm_react))

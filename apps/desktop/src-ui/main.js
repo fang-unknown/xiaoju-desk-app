@@ -1,6 +1,36 @@
 const invoke = window.__TAURI__?.core?.invoke;
 let currentPreset = 'gemini';
 
+const AGENT_ICONS = {
+  antigravity: { src: 'icons/antigravity.png', cls: 'is-antigravity' },
+  agy: { src: 'icons/antigravity.png', cls: 'is-antigravity' },
+  claude: { src: 'icons/claude.png', cls: '' },
+  codex: { src: 'icons/codex.png', cls: '' },
+  cursor: { src: 'icons/cursor.png', cls: '' },
+  doubao: { src: 'icons/doubao.png', cls: '' },
+  gemini: { src: 'icons/gemini.png', cls: 'is-gemini' },
+};
+
+function agentIconHtml(name, size = 'md') {
+  const key = String(name || '').toLowerCase().trim();
+  const meta = AGENT_ICONS[key] || Object.entries(AGENT_ICONS).find(([k]) => key.includes(k))?.[1];
+  if (!meta) return '';
+  return `<span class="agent-icon ${size} ${meta.cls}"><img src="${meta.src}" alt="${name}" /></span>`;
+}
+
+function formatVoiceStatus(vs, wakeWord) {
+  const wakeLbl = wakeWord || '小橘';
+  switch (vs.status) {
+    case 'listening_kws': return `麦克风待命（喊「${wakeLbl}」唤醒）`;
+    case 'listening': return '正在听你说话…';
+    case 'thinking': return '思考中…';
+    case 'speaking': return '正在播报…';
+    case 'followup_window': return `追问窗口（剩余 ${vs.followup_remaining_sec}s）`;
+    case 'error': return '唤醒服务异常';
+    default: return vs.models_ready ? '就绪' : '空闲';
+  }
+}
+
 function initNavigation() {
   const nav = document.getElementById('sidebar-nav');
   if (!nav) return;
@@ -42,7 +72,7 @@ async function refreshSummary() {
 
     const appsEl = document.getElementById('active-apps');
     if (s.active_apps && s.active_apps.length > 0) {
-      appsEl.innerHTML = s.active_apps.map((a) => `<span class="chip">${a}</span>`).join('');
+      appsEl.innerHTML = s.active_apps.map((a) => `<span class="chip agent-chip">${agentIconHtml(a, 'xs')}<span>${a}</span></span>`).join('');
     } else {
       appsEl.textContent = '无';
     }
@@ -51,13 +81,13 @@ async function refreshSummary() {
     const q = s.ai_quotas || {};
     const rows = [];
     if (q.codex) {
-      rows.push(`<div class="cell"><span class="cell-label">Codex</span><span class="cell-value muted">5H 剩 ${q.codex.rem_5h ?? '--'}% · 7D 剩 ${q.codex.rem_7d ?? '--'}%</span></div>`);
+      rows.push(`<div class="cell"><span class="cell-label with-icon">${agentIconHtml('codex', 'sm')}<span>Codex</span></span><span class="cell-value muted">5H 剩 ${q.codex.rem_5h ?? '--'}% · 7D 剩 ${q.codex.rem_7d ?? '--'}%</span></div>`);
     }
     if (q.claude) {
-      rows.push(`<div class="cell"><span class="cell-label">Claude</span><span class="cell-value muted">5H 剩 ${q.claude.rem_5h ?? '--'}%</span></div>`);
+      rows.push(`<div class="cell"><span class="cell-label with-icon">${agentIconHtml('claude', 'sm')}<span>Claude</span></span><span class="cell-value muted">5H 剩 ${q.claude.rem_5h ?? '--'}%</span></div>`);
     }
     if (q.antigravity) {
-      rows.push(`<div class="cell"><span class="cell-label">Antigravity</span><span class="cell-value muted">今日 ${q.antigravity.runs_today ?? 0} 次</span></div>`);
+      rows.push(`<div class="cell"><span class="cell-label with-icon">${agentIconHtml('antigravity', 'sm')}<span>Antigravity</span></span><span class="cell-value muted">今日 ${q.antigravity.runs_today ?? 0} 次</span></div>`);
     }
     qEl.innerHTML = rows.length ? rows.join('') : '<div class="cell"><span class="muted">暂未检测到本机用量</span></div>';
 
@@ -87,11 +117,10 @@ async function refreshSummary() {
     if (vsEl && s.voice_state) {
       const vs = s.voice_state;
       const readyTag = vs.models_ready ? '离线模型就绪' : '仅指令模拟（未下载模型）';
-      const statusText = vs.status === 'followup_window'
-        ? `追问窗口（剩余 ${vs.followup_remaining_sec}s）`
-        : vs.status;
+      const wakeWord = document.getElementById('voice-wake-word')?.value?.trim() || '小橘';
+      const statusText = formatVoiceStatus(vs, wakeWord);
       vsEl.innerHTML = `<div style="display:flex;justify-content:space-between;gap:8px;"><span class="row-title">状态：${statusText}</span><span class="muted" style="font-size:11px;">${readyTag}</span></div>` +
-        (vs.last_reply ? `<div class="row-desc">最近回复：${vs.last_reply}</div>` : '');
+        (vs.last_reply ? `<div class="row-desc">${vs.status === 'error' ? vs.last_reply : '最近回复：' + vs.last_reply}</div>` : '');
     }
   } catch (e) {
     console.error(e);
@@ -121,9 +150,12 @@ async function refreshHooks() {
         rightHtml = '<span class="status-badge"><span class="dot"></span>未检测到</span>';
       }
       return `<div class="cell">
-        <div>
-          <div class="row-title">${item.label}</div>
-          <div class="row-desc">${item.detail}</div>
+        <div class="agent-row-left">
+          ${agentIconHtml(item.tool || item.label, 'md')}
+          <div>
+            <div class="row-title">${item.label}</div>
+            <div class="row-desc">${item.detail}</div>
+          </div>
         </div>
         ${rightHtml}
       </div>`;
@@ -260,7 +292,8 @@ document.getElementById('btn-save-voice')?.addEventListener('click', async () =>
       custom_mirror_base: '',
     };
     await invoke('save_voice_config', { voice });
-    toast.textContent = '已保存';
+    toast.textContent = `已保存，正在监听「${voice.wake_word}」`;
+    setTimeout(refreshSummary, 800);
   } catch (err) {
     toast.textContent = String(err);
   }

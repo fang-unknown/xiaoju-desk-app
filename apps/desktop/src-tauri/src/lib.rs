@@ -180,10 +180,11 @@ fn delete_voice_model(model_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn save_voice_config(voice: VoiceConfig) -> Result<AppConfig, String> {
+fn save_voice_config(state: State<AppState>, voice: VoiceConfig) -> Result<AppConfig, String> {
     let mut cfg = config::load_config();
     cfg.voice = voice;
     config::save_config(&cfg)?;
+    voice::daemon::restart_voice_daemon(state.inner().clone());
     Ok(cfg)
 }
 
@@ -307,6 +308,7 @@ pub fn run() {
     let quota_state = app_state.clone();
     let presence_state = app_state.clone();
     let media_state = app_state.clone();
+    let voice_state = app_state.clone();
 
     tauri::Builder::default()
         .manage(app_state)
@@ -320,6 +322,8 @@ pub fn run() {
                 presence::spawn_presence_watcher(presence_state);
                 media::spawn_media_watchers(media_state);
                 discovery::spawn_mdns_advertiser(8088);
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                voice::daemon::restart_voice_daemon(voice_state);
             });
 
             let open_item =
@@ -340,7 +344,10 @@ pub fn run() {
                     let st = app_handle.state::<AppState>();
                     open_mini_oled_window(app_handle.clone(), st);
                 }
-                "quit" => app_handle.exit(0),
+                "quit" => {
+                    voice::daemon::stop_voice_daemon();
+                    app_handle.exit(0);
+                }
                 _ => {}
             })
             .build(app)?;
