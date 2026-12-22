@@ -133,11 +133,77 @@ pub struct McpServerEntry {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceModelInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub size_mb: u32,
+    pub artifact: String,
+    pub local_dir: String,
+    pub required_files: Vec<String>,
+    pub installed: bool,
+    pub downloading: bool,
+    pub progress_pct: u8,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    pub wake_word: String,
+    pub tts_engine: String,
+    pub tts_voice: String,
+    pub followup_window_sec: u64,
+    pub use_cn_mirror: bool,
+    #[serde(default)]
+    pub custom_mirror_base: String,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            wake_word: "小橘".into(),
+            tts_engine: "macos_say".into(),
+            tts_voice: "Tingting".into(),
+            followup_window_sec: 6,
+            use_cn_mirror: true,
+            custom_mirror_base: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePipelineState {
+    pub status: String,
+    pub last_transcript: String,
+    pub last_reply: String,
+    pub followup_remaining_sec: u64,
+    pub models_ready: bool,
+    pub ts: f64,
+}
+
+impl Default for VoicePipelineState {
+    fn default() -> Self {
+        Self {
+            status: "idle".into(),
+            last_transcript: String::new(),
+            last_reply: String::new(),
+            followup_remaining_sec: 0,
+            models_ready: false,
+            ts: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     pub llm: LlmConfig,
     pub mcp_servers: Vec<McpServerEntry>,
     pub workspace_root: String,
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -159,5 +225,6 @@ pub struct DesktopSummary {
     pub pending_approval: Option<ApprovalRequest>,
     pub music: MusicState,
     pub last_task: Option<LastAgentTask>,
+    pub voice_state: VoicePipelineState,
     pub port: u16,
 }

@@ -23,9 +23,9 @@
 - [x] 落地双向 MCP：Client 支持标准 `mcp.json`（stdio / http）解析导入；Server 暴露 `POST /mcp` JSON-RPC 2.0 端点与 4 个原生硬件工具（`xiaoju_speak` / `xiaoju_ask_approval` / `xiaoju_set_status` / `xiaoju_dispatch_agent`）
 - [x] 迁入后台编程派活（`dispatch.rs`）与 `LastAgentTask` 原会话续接（Claude `--resume` / Codex `exec resume --last`）+ 25 秒追问胶囊广播与桌面控制台 UI
 
-## Step 5：Phase 3B — 按需下载离线语音助手
-- [ ] `voice/model_manager.rs` 双源按需下载 `sherpa-onnx` 唤醒词与 SenseVoice 模型（不进安装包）
-- [ ] 串联电脑麦 -> 本地唤醒 -> 转写 -> Agent ReAct -> 免费/自定义 TTS -> 播后 6 秒追问窗
+## Step 5：Phase 3B — 按需下载离线语音助手（已全部完成）
+- [x] `voice/model_manager.rs` 双源按需下载 `sherpa-onnx` 唤醒词、SenseVoice Int8 与 Silero VAD 模型（不进安装包，支持国内镜像优先 + 自动回退 + 自定义局域网镜像）
+- [x] `voice/pipeline.rs` 离线意图路由（语音审批放行/拒绝、音乐切歌/暂停、后台派活与原会话续接）+ macOS 原生免费 TTS + 播后 6 秒追问窗 SSE 实时倒计时广播与控制台面板
 
 ## Step 6：Phase 4 — 手机端极薄原生 App（单机可用 + 双端合体）
 - [ ] 建 3–5 MB Android Kotlin 原生壳（内嵌 `apps/oled-display` + `window.XiaoJuNative` Bridge）

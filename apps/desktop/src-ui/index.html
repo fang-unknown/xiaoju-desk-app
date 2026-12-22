@@ -111,6 +111,40 @@
         <div id="mcp-servers-list" class="quotas" style="margin-top:10px;">暂未导入外部 MCP Server</div>
       </div>
     </section>
+
+    <section class="card" style="margin-top:14px;">
+      <h2>离线语音助手与按需模型管理（不进安装包，双源下载）</h2>
+      <div class="grid-2">
+        <div>
+          <div id="voice-models-list" class="quotas">正在检测本地语音模型…</div>
+          <p id="voice-model-toast" class="hint" style="margin-top:6px;"></p>
+        </div>
+        <div>
+          <div class="form-col">
+            <div class="form-row">
+              <input id="voice-wake-word" class="input" type="text" placeholder="唤醒词（默认：小橘）" />
+              <input id="voice-tts-voice" class="input" type="text" placeholder="TTS 音色（默认：Tingting）" />
+            </div>
+            <label class="hint" style="display:flex;align-items:center;gap:6px;margin:0;">
+              <input id="voice-cn-mirror" type="checkbox" checked />
+              优先使用国内加速镜像（失败自动回退主源）
+            </label>
+            <div class="actions">
+              <button id="btn-save-voice" class="btn primary">保存语音设置</button>
+              <span id="voice-cfg-toast" class="hint" style="margin:0;"></span>
+            </div>
+          </div>
+
+          <div class="form-row" style="margin-top:10px;">
+            <input id="voice-sim-input" class="input" type="text" placeholder="模拟语音指令（如：放行 / 下一首 / 让 Claude 跑测试）" />
+            <button id="btn-voice-sim" class="btn">执行指令</button>
+          </div>
+          <div id="voice-state-box" class="q-row" style="margin-top:8px;flex-direction:column;gap:4px;">
+            <span style="color:#94a3b8;">语音管线待机中</span>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
   <script src="./main.js"></script>
 </body>

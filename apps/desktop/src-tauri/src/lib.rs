@@ -7,6 +7,7 @@ mod media;
 mod presence;
 mod server;
 mod state;
+mod voice;
 
 use qrcode::render::svg;
 use qrcode::QrCode;
@@ -15,7 +16,10 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
-use xiaoju_core::{AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry};
+use xiaoju_core::{
+    AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry, VoiceConfig,
+    VoiceModelInfo, VoicePipelineState,
+};
 
 use crate::hooks::HookStatus;
 use crate::state::{now_secs, AppState};
@@ -40,7 +44,7 @@ fn open_or_focus_settings(app: &AppHandle) {
     }
     let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
         .title("XiaoJu Desk 控制台")
-        .inner_size(900.0, 720.0)
+        .inner_size(920.0, 760.0)
         .resizable(true)
         .build();
 }
@@ -50,7 +54,7 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
     let lan_url = state.lan_url();
     let mcp_endpoint = format!("{}/mcp", state.local_url());
     let busy = state.active_busy_state();
-    let (ai_quotas, pending_approval, music, last_task) = state
+    let (ai_quotas, pending_approval, music, last_task, mut voice_state) = state
         .inner
         .read()
         .map(|g| {
@@ -59,9 +63,19 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
                 g.pending_approval.clone(),
                 g.music_state.clone(),
                 g.last_task.clone(),
+                g.voice_state.clone(),
             )
         })
-        .unwrap_or_else(|_| (serde_json::json!({}), None, Default::default(), None));
+        .unwrap_or_else(|_| {
+            (
+                serde_json::json!({}),
+                None,
+                Default::default(),
+                None,
+                Default::default(),
+            )
+        });
+    voice_state.models_ready = voice::model_manager::are_core_models_ready();
     DesktopSummary {
         qr_svg: make_qr_svg(&lan_url),
         lan_url,
@@ -71,6 +85,7 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         pending_approval,
         music,
         last_task,
+        voice_state,
         port: state.port,
     }
 }
@@ -139,6 +154,48 @@ fn followup_agent_task(
     prompt: String,
 ) -> Result<serde_json::Value, String> {
     dispatch::followup_last_task(state.inner().clone(), prompt)
+}
+
+#[tauri::command]
+fn get_voice_models() -> Vec<VoiceModelInfo> {
+    voice::model_manager::list_models()
+}
+
+#[tauri::command]
+fn download_voice_model(
+    state: State<AppState>,
+    model_id: String,
+    use_cn_mirror: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let cn = use_cn_mirror.unwrap_or_else(|| config::load_config().voice.use_cn_mirror);
+    voice::model_manager::spawn_download_model(state.inner().clone(), model_id, cn)
+}
+
+#[tauri::command]
+fn delete_voice_model(model_id: String) -> Result<String, String> {
+    voice::model_manager::delete_model(&model_id)
+}
+
+#[tauri::command]
+fn save_voice_config(voice: VoiceConfig) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.voice = voice;
+    config::save_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn simulate_voice_utterance(
+    state: State<'_, AppState>,
+    text: String,
+    speak: Option<bool>,
+) -> Result<VoicePipelineState, String> {
+    Ok(voice::pipeline::handle_voice_utterance(
+        state.inner().clone(),
+        text,
+        speak.unwrap_or(false),
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -262,6 +319,11 @@ pub fn run() {
             import_mcp_servers,
             dispatch_agent_task,
             followup_agent_task,
+            get_voice_models,
+            download_voice_model,
+            delete_voice_model,
+            save_voice_config,
+            simulate_voice_utterance,
             get_hook_statuses,
             install_tool_hook,
             uninstall_tool_hook,

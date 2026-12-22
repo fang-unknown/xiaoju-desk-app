@@ -379,6 +379,61 @@ async fn get_event_stream(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+async fn get_voice_models_api() -> Json<serde_json::Value> {
+    Json(serde_json::to_value(crate::voice::model_manager::list_models()).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct VoiceModelActionPayload {
+    model_id: String,
+    use_cn_mirror: Option<bool>,
+}
+
+async fn post_voice_model_download(
+    State(st): State<AppState>,
+    Json(body): Json<VoiceModelActionPayload>,
+) -> Json<serde_json::Value> {
+    let cn = body
+        .use_cn_mirror
+        .unwrap_or_else(|| crate::config::load_config().voice.use_cn_mirror);
+    match crate::voice::model_manager::spawn_download_model(st, body.model_id, cn) {
+        Ok(v) => Json(v),
+        Err(e) => Json(serde_json::json!({ "error": e })),
+    }
+}
+
+async fn post_voice_model_delete(
+    Json(body): Json<VoiceModelActionPayload>,
+) -> Json<serde_json::Value> {
+    match crate::voice::model_manager::delete_model(&body.model_id) {
+        Ok(msg) => Json(serde_json::json!({ "ok": true, "message": msg })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn get_voice_state_api(State(st): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::to_value(st.get_voice_state()).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct VoiceUtterancePayload {
+    text: String,
+    speak: Option<bool>,
+}
+
+async fn post_voice_utterance(
+    State(st): State<AppState>,
+    Json(body): Json<VoiceUtterancePayload>,
+) -> Json<serde_json::Value> {
+    let vs = crate::voice::pipeline::handle_voice_utterance(
+        st,
+        body.text,
+        body.speak.unwrap_or(false),
+    )
+    .await;
+    Json(serde_json::to_value(vs).unwrap_or_default())
+}
+
 pub async fn run_server(state: AppState) {
     let port = state.port;
     let app = Router::new()
@@ -408,6 +463,11 @@ pub async fn run_server(state: AppState) {
         .route("/api/dispatch", post(post_dispatch))
         .route("/api/dispatch/followup", post(post_dispatch_followup))
         .route("/api/dispatch/last", get(get_dispatch_last))
+        .route("/api/voice/models", get(get_voice_models_api))
+        .route("/api/voice/models/download", post(post_voice_model_download))
+        .route("/api/voice/models/delete", post(post_voice_model_delete))
+        .route("/api/voice/state", get(get_voice_state_api))
+        .route("/api/voice/utterance", post(post_voice_utterance))
         .with_state(state);
 
     let addr = format!("0.0.0.0:{}", port);

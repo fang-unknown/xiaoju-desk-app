@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, Notify};
 use xiaoju_core::{
     AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FollowupHint,
-    LastAgentTask, LiveBeat, MusicState, PetEvent,
+    LastAgentTask, LiveBeat, MusicState, PetEvent, VoicePipelineState,
 };
 
 pub fn now_secs() -> f64 {
@@ -24,6 +24,7 @@ pub struct InnerState {
     pub approval_decisions: HashMap<String, ApprovalDecision>,
     pub followup_hint: FollowupHint,
     pub last_task: Option<LastAgentTask>,
+    pub voice_state: VoicePipelineState,
     pub latest_pet_event: Option<PetEvent>,
     pub music_state: MusicState,
     pub music_cover: Vec<u8>,
@@ -42,6 +43,7 @@ impl Default for InnerState {
             approval_decisions: HashMap::new(),
             followup_hint: FollowupHint::default(),
             last_task: None,
+            voice_state: VoicePipelineState::default(),
             latest_pet_event: None,
             music_state: MusicState::default(),
             music_cover: Vec::new(),
@@ -253,5 +255,21 @@ impl AppState {
         if let Ok(v) = serde_json::to_value(&hint) {
             self.broadcast("followup_hint", v);
         }
+    }
+
+    pub fn set_voice_state(&self, vs: VoicePipelineState) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.voice_state = vs.clone();
+        }
+        if let Ok(v) = serde_json::to_value(&vs) {
+            self.broadcast("voice_state", v);
+        }
+    }
+
+    pub fn get_voice_state(&self) -> VoicePipelineState {
+        self.inner
+            .read()
+            .map(|g| g.voice_state.clone())
+            .unwrap_or_default()
     }
 }

@@ -50,6 +50,17 @@ async function refreshSummary() {
         ltEl.innerHTML = '<span style="color:#94a3b8;">暂无最近后台任务</span>';
       }
     }
+
+    const vsEl = document.getElementById('voice-state-box');
+    if (vsEl && s.voice_state) {
+      const vs = s.voice_state;
+      const readyTag = vs.models_ready ? '离线模型就绪' : '未下载离线模型（可用指令模拟）';
+      const statusText = vs.status === 'followup_window'
+        ? `播后追问窗（剩余 ${vs.followup_remaining_sec}s）`
+        : vs.status;
+      vsEl.innerHTML = `<div style="display:flex;justify-content:space-between;"><span style="font-weight:600;">状态：${statusText}</span><span style="font-size:11px;color:#38bdf8;">${readyTag}</span></div>` +
+        (vs.last_reply ? `<div style="font-size:11px;color:#94a3b8;">最近回复：${vs.last_reply}</div>` : '');
+    }
   } catch (e) {
     console.error(e);
   }
@@ -72,6 +83,36 @@ async function refreshHooks() {
           <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${item.detail}</div>
         </div>
         ${actionBtn}
+      </div>`;
+    }).join('');
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function refreshVoiceModels() {
+  if (!invoke) return;
+  try {
+    const list = await invoke('get_voice_models');
+    const el = document.getElementById('voice-models-list');
+    if (!el) return;
+    el.innerHTML = list.map((m) => {
+      let btn = '';
+      if (m.downloading) {
+        btn = `<span style="color:#38bdf8;font-size:11px;">下载中 ${m.progress_pct}%</span>`;
+      } else if (m.installed) {
+        btn = `<button class="btn" data-voice-action="delete" data-model-id="${m.id}">清理</button>`;
+      } else {
+        btn = `<button class="btn primary" data-voice-action="download" data-model-id="${m.id}">下载 (${m.size_mb}MB)</button>`;
+      }
+      const errHtml = m.error ? `<div style="font-size:11px;color:#f87171;margin-top:2px;">${m.error}</div>` : '';
+      return `<div class="q-row" style="align-items:center;">
+        <div>
+          <div style="font-weight:600;">${m.name}</div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${m.installed ? '已就绪' : '未安装'} · ${m.kind.toUpperCase()}</div>
+          ${errHtml}
+        </div>
+        ${btn}
       </div>`;
     }).join('');
   } catch (e) {
@@ -112,6 +153,11 @@ async function loadAppConfig() {
     }
     document.getElementById('workspace-root').value = cfg?.workspace_root || '';
     renderMcpServers(cfg?.mcp_servers || []);
+    if (cfg?.voice) {
+      document.getElementById('voice-wake-word').value = cfg.voice.wake_word || '小橘';
+      document.getElementById('voice-tts-voice').value = cfg.voice.tts_voice || 'Tingting';
+      document.getElementById('voice-cn-mirror').checked = cfg.voice.use_cn_mirror !== false;
+    }
   } catch (e) {
     console.error(e);
   }
@@ -129,6 +175,61 @@ document.getElementById('hooks-list')?.addEventListener('click', async (ev) => {
     refreshHooks();
   } catch (err) {
     toast.textContent = String(err);
+  }
+});
+
+document.getElementById('voice-models-list')?.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-voice-action]');
+  if (!btn || !invoke) return;
+  const action = btn.getAttribute('data-voice-action');
+  const modelId = btn.getAttribute('data-model-id');
+  const useCnMirror = document.getElementById('voice-cn-mirror')?.checked ?? true;
+  const toast = document.getElementById('voice-model-toast');
+  try {
+    if (action === 'download') {
+      await invoke('download_voice_model', { modelId, useCnMirror });
+      toast.textContent = `已启动 ${modelId} 双源按需下载…`;
+    } else {
+      const msg = await invoke('delete_voice_model', { modelId });
+      toast.textContent = msg;
+    }
+    refreshVoiceModels();
+  } catch (err) {
+    toast.textContent = String(err);
+  }
+});
+
+document.getElementById('btn-save-voice')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const toast = document.getElementById('voice-cfg-toast');
+  try {
+    const voice = {
+      enabled: true,
+      wake_word: document.getElementById('voice-wake-word').value.trim() || '小橘',
+      tts_engine: 'macos_say',
+      tts_voice: document.getElementById('voice-tts-voice').value.trim() || 'Tingting',
+      followup_window_sec: 6,
+      use_cn_mirror: document.getElementById('voice-cn-mirror').checked,
+      custom_mirror_base: '',
+    };
+    await invoke('save_voice_config', { voice });
+    toast.textContent = '语音设置已保存';
+  } catch (err) {
+    toast.textContent = String(err);
+  }
+});
+
+document.getElementById('btn-voice-sim')?.addEventListener('click', async () => {
+  if (!invoke) return;
+  const input = document.getElementById('voice-sim-input');
+  const text = input.value.trim();
+  if (!text) return;
+  try {
+    await invoke('simulate_voice_utterance', { text, speak: false });
+    input.value = '';
+    refreshSummary();
+  } catch (err) {
+    console.error(err);
   }
 });
 
@@ -253,4 +354,8 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
 loadAppConfig();
 refreshSummary();
 refreshHooks();
-setInterval(refreshSummary, 2000);
+refreshVoiceModels();
+setInterval(() => {
+  refreshSummary();
+  refreshVoiceModels();
+}, 2000);
