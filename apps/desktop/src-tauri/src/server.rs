@@ -435,6 +435,58 @@ async fn post_voice_utterance(
     Json(serde_json::to_value(vs).unwrap_or_default())
 }
 
+#[derive(Deserialize)]
+struct LlmChatPayload {
+    prompt: String,
+    system: Option<String>,
+}
+
+async fn post_llm_chat(Json(body): Json<LlmChatPayload>) -> Json<serde_json::Value> {
+    let cfg = crate::config::load_config().llm;
+    let sys = body
+        .system
+        .unwrap_or_else(|| "你是小橘桌面助手，用简短自然的中文回复。".into());
+    match crate::llm::chat_completion(&cfg, &sys, &body.prompt).await {
+        Ok(reply) => Json(serde_json::json!({ "ok": true, "reply": reply })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpClientListPayload {
+    server_name: String,
+}
+
+async fn post_mcp_client_list(Json(body): Json<McpClientListPayload>) -> Json<serde_json::Value> {
+    let cfg = crate::config::load_config();
+    let Some(entry) = cfg.mcp_servers.iter().find(|e| e.name == body.server_name) else {
+        return Json(serde_json::json!({ "ok": false, "error": "未找到该 MCP Server" }));
+    };
+    match crate::mcp_client::list_server_tools(entry).await {
+        Ok(res) => Json(serde_json::json!({ "ok": true, "result": res })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpClientCallPayload {
+    server_name: String,
+    tool_name: String,
+    arguments: Option<serde_json::Value>,
+}
+
+async fn post_mcp_client_call(Json(body): Json<McpClientCallPayload>) -> Json<serde_json::Value> {
+    let cfg = crate::config::load_config();
+    let Some(entry) = cfg.mcp_servers.iter().find(|e| e.name == body.server_name) else {
+        return Json(serde_json::json!({ "ok": false, "error": "未找到该 MCP Server" }));
+    };
+    let args = body.arguments.unwrap_or_else(|| serde_json::json!({}));
+    match crate::mcp_client::call_server_tool(entry, &body.tool_name, args).await {
+        Ok(res) => Json(serde_json::json!({ "ok": true, "result": res })),
+        Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
 async fn cors_middleware(req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return (
@@ -495,6 +547,9 @@ pub async fn run_server(state: AppState) {
         .route("/api/voice/models/delete", post(post_voice_model_delete))
         .route("/api/voice/state", get(get_voice_state_api))
         .route("/api/voice/utterance", post(post_voice_utterance))
+        .route("/api/llm/chat", post(post_llm_chat))
+        .route("/api/mcp/client/list", post(post_mcp_client_list))
+        .route("/api/mcp/client/call", post(post_mcp_client_call))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state);
 

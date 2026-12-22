@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 xiaoju-core = { path = "../../../crates/xiaoju-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio", "query"] }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rust-embed = "8"

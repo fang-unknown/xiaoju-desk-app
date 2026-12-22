@@ -3,7 +3,9 @@ mod config;
 mod discovery;
 mod dispatch;
 mod hooks;
+mod llm;
 mod mcp;
+mod mcp_client;
 mod media;
 mod presence;
 mod server;
@@ -200,6 +202,39 @@ async fn simulate_voice_utterance(
 }
 
 #[tauri::command]
+async fn ask_llm(prompt: String, system: Option<String>) -> Result<String, String> {
+    let cfg = config::load_config().llm;
+    let sys = system.unwrap_or_else(|| "你是小橘桌面助手，用简短自然的中文回复。".into());
+    llm::chat_completion(&cfg, &sys, &prompt).await
+}
+
+#[tauri::command]
+async fn list_mcp_client_tools(server_name: String) -> Result<serde_json::Value, String> {
+    let cfg = config::load_config();
+    let entry = cfg
+        .mcp_servers
+        .iter()
+        .find(|e| e.name == server_name)
+        .ok_or("未找到该 MCP Server")?;
+    mcp_client::list_server_tools(entry).await
+}
+
+#[tauri::command]
+async fn call_mcp_client_tool(
+    server_name: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let cfg = config::load_config();
+    let entry = cfg
+        .mcp_servers
+        .iter()
+        .find(|e| e.name == server_name)
+        .ok_or("未找到该 MCP Server")?;
+    mcp_client::call_server_tool(entry, &tool_name, arguments).await
+}
+
+#[tauri::command]
 fn get_hook_statuses() -> Vec<HookStatus> {
     hooks::get_all_hook_statuses()
 }
@@ -326,6 +361,9 @@ pub fn run() {
             delete_voice_model,
             save_voice_config,
             simulate_voice_utterance,
+            ask_llm,
+            list_mcp_client_tools,
+            call_mcp_client_tool,
             get_hook_statuses,
             install_tool_hook,
             uninstall_tool_hook,

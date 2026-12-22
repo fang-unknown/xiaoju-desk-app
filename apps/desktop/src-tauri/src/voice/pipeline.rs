@@ -170,7 +170,23 @@ pub async fn handle_voice_utterance(
         }
         VoiceIntent::StatusQuery => {
             let busy = state.active_busy_state();
-            if busy.active {
+            let llm_cfg = crate::config::load_config().llm;
+            if crate::llm::is_llm_configured(&llm_cfg) {
+                let sys = format!(
+                    "你是小橘桌面助手，用简短自然的口语中文回复（不超过 60 字）。当前活跃 AI Agent：{}。",
+                    if busy.active { busy.apps.join("、") } else { "无".into() }
+                );
+                match crate::llm::chat_completion(&llm_cfg, &sys, &transcript).await {
+                    Ok(ans) => ans,
+                    Err(_) => {
+                        if busy.active {
+                            format!("当前 {} 正在后台干活。", busy.apps.join("、"))
+                        } else {
+                            "目前所有 AI Agent 都空闲，随时可以吩咐我。".into()
+                        }
+                    }
+                }
+            } else if busy.active {
                 format!("当前 {} 正在后台干活。", busy.apps.join("、"))
             } else {
                 "目前所有 AI Agent 都空闲，随时可以吩咐我。".into()
