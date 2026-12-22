@@ -57,11 +57,28 @@
     else window.addEventListener('DOMContentLoaded', attach, { once: true });
   }
 
+  let noSleepStarting = false;
+
   function hideWakeHint() {
     if (wakeHintEl) {
       try { wakeHintEl.remove(); } catch (_) {}
       wakeHintEl = null;
     }
+  }
+
+  function flashWakeBadge(text) {
+    if (!isMobileBrowser() || !document.body) return;
+    const badge = document.createElement('div');
+    badge.textContent = text;
+    badge.style.cssText =
+      'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:9999;' +
+      'padding:6px 14px;border-radius:999px;background:rgba(48,209,88,0.22);' +
+      'border:1px solid rgba(48,209,88,0.48);color:rgba(255,255,255,0.95);' +
+      'font-size:12px;font-family:-apple-system,sans-serif;pointer-events:none;' +
+      'transition:opacity 0.35s ease;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);';
+    document.body.appendChild(badge);
+    setTimeout(() => { badge.style.opacity = '0'; }, 1600);
+    setTimeout(() => { try { badge.remove(); } catch (_) {} }, 2000);
   }
 
   function ensureNoSleepVideo() {
@@ -82,8 +99,10 @@
       'position:fixed;inset:0;width:100vw;height:100vh;object-fit:cover;opacity:1;pointer-events:none;z-index:0;background:#000;';
     v.addEventListener('playing', () => {
       if (!v.muted) {
+        const wasActive = noSleepActive;
         noSleepActive = true;
         hideWakeHint();
+        if (!wasActive) flashWakeBadge('常亮已开启');
       }
     });
     v.addEventListener('pause', () => {
@@ -102,6 +121,8 @@
   }
 
   async function startNoSleepFallback(fromGesture) {
+    if (noSleepStarting) return;
+    noSleepStarting = true;
     try {
       const v = ensureNoSleepVideo();
       if (document.body && !v.parentNode) {
@@ -113,8 +134,10 @@
         await p;
       }
       if (!v.paused && fromGesture) {
+        const wasActive = noSleepActive;
         noSleepActive = true;
         hideWakeHint();
+        if (!wasActive) flashWakeBadge('常亮已开启');
       } else {
         noSleepActive = false;
         showWakeHint();
@@ -122,6 +145,8 @@
     } catch (_) {
       noSleepActive = false;
       showWakeHint();
+    } finally {
+      noSleepStarting = false;
     }
   }
 
@@ -136,6 +161,7 @@
         wakeLock = await navigator.wakeLock.request('screen');
         wakeLock.addEventListener('release', () => { wakeLock = null; });
         hideWakeHint();
+        if (fromGesture) flashWakeBadge('常亮已开启');
         return;
       } catch (_) {
         wakeLock = null;

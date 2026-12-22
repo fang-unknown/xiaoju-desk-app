@@ -26,7 +26,10 @@ fn static_resp(path: &str, content_type: &'static str) -> Response {
     match OledAssets::get(path) {
         Some(f) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, content_type)],
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+            ],
             f.data.into_owned(),
         )
             .into_response(),
