@@ -229,7 +229,7 @@ pub fn spawn_download_model(
     vs.ts = now_secs();
     state.set_voice_state(vs);
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         if let Err(e) = fs::create_dir_all(&target_dir) {
             set_progress(&id_str, false, 0, Some(format!("创建目录失败: {}", e)));
             return;

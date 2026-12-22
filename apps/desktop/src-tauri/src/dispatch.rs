@@ -159,7 +159,7 @@ pub fn spawn_agent_dispatch(
 
     let dir_clone = dir.clone();
     let prompt_clone = prompt.clone();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         state.set_app_busy(busy_app, true, 200.0);
         let mut cmd = Command::new(&cli);
         cmd.args(&args)

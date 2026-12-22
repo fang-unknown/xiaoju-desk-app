@@ -135,8 +135,8 @@ fn import_mcp_servers(raw_json: String) -> Result<Vec<McpServerEntry>, String> {
 }
 
 #[tauri::command]
-fn dispatch_agent_task(
-    state: State<AppState>,
+async fn dispatch_agent_task(
+    state: State<'_, AppState>,
     agent: String,
     prompt: String,
     workdir: Option<String>,
@@ -152,8 +152,8 @@ fn dispatch_agent_task(
 }
 
 #[tauri::command]
-fn followup_agent_task(
-    state: State<AppState>,
+async fn followup_agent_task(
+    state: State<'_, AppState>,
     prompt: String,
 ) -> Result<serde_json::Value, String> {
     dispatch::followup_last_task(state.inner().clone(), prompt)
@@ -165,8 +165,8 @@ fn get_voice_models() -> Vec<VoiceModelInfo> {
 }
 
 #[tauri::command]
-fn download_voice_model(
-    state: State<AppState>,
+async fn download_voice_model(
+    state: State<'_, AppState>,
     model_id: String,
     use_cn_mirror: Option<bool>,
 ) -> Result<serde_json::Value, String> {
