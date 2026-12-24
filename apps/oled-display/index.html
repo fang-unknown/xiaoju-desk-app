@@ -3495,6 +3495,17 @@ let eyePatUntil = 0, eyePatScore = 0, lastPatX = 0, lastPatEventAt = 0;
 const patParticles = [];
 let eyeTappedPomo = false;
 let volDragStartY = 0, volDragStartVal = 50;
+function isEyesInteractive() {
+  const now = performance.now();
+  return scene === 'eyes'
+    && !hydrateActive
+    && !isMusicStageActive()
+    && !isVideoStageActive()
+    && !isOnAirStageActive()
+    && !isVoiceStageActive(now)
+    && !(P.approval && P.approval.id)
+    && now >= eyeBlackoutUntil;
+}
 function onDown(x, y) {
   ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
   eyeTappedEye = false;
@@ -3507,7 +3518,7 @@ function onDown(x, y) {
     volDragStartVal = sysVol.volume;
     return;
   }
-  if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
+  if (isEyesInteractive()) {
     if (isPomoActive()) {
       const g = getPomoClockGeom();
       if (Math.hypot(x - g.px, y - g.py) <= g.pr + g.bezel + 22) {
@@ -3543,7 +3554,7 @@ function onMove(x, y) {
     }
     return;
   }
-  if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
+  if (isEyesInteractive()) {
     if (eyeDragMode === 'poke') {
       checkEyePoke(x, y, false);
     } else if (eyeDragMode === 'pat') {
