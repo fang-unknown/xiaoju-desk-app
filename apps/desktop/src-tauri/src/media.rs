@@ -850,6 +850,10 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
         || low.contains("xiaoju")
         || low.contains("ffmpeg")
         || low.contains("coreaudiod")
+        || low.contains("replayd")
+        || low.contains("audiomxd")
+        || low.contains("scrcpy")
+        || low.contains("blackhole_sink")
     {
         return None;
     }
@@ -2341,6 +2345,8 @@ mod tests {
         assert_eq!(classify_mic_app("CapsWriter-Client.exe"), Some(("dictation", "CapsWriter")));
         assert_eq!(classify_mic_app("DictationIM"), Some(("dictation", "系统听写")));
         assert_eq!(classify_mic_app("SomeCustomVoiceApp"), Some(("dictation", "语音输入")));
+        assert_eq!(classify_mic_app("com.apple.replayd"), None);
+        assert_eq!(classify_mic_app("com.tencent.inputmethod.wetype"), Some(("dictation", "微信输入法")));
     }
 
     #[test]
