@@ -258,8 +258,17 @@
           }
         } catch (_) {}
       };
+      es.onerror = () => {
+        if (es.readyState === EventSource.CLOSED) {
+          try { es.close(); } catch (_) {}
+          if (eventSource === es) eventSource = null;
+          setTimeout(connectEventStream, 3000);
+        }
+      };
       eventSource = es;
-    } catch (_) {}
+    } catch (_) {
+      setTimeout(connectEventStream, 3000);
+    }
   }
 
   connectEventStream();

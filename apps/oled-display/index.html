@@ -457,6 +457,7 @@ async function fetchPresence() {
     const j = await (await fetch('/api/presence', { cache: 'no-store' })).json();
     if (!j || typeof j.idle_sec !== 'number') return;
     P = j;
+    if (j.theme_color) applyThemeColor(j.theme_color);
     const now = performance.now();
     // 1. 刚回到桌前：开心迎接 + 按需开启 25 秒前置摄像头追脸
     if (j.return_ts && j.return_ts !== seenReturnTs) {
