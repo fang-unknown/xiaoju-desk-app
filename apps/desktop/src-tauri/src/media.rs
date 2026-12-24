@@ -1760,8 +1760,19 @@ fn ensure_nowplaying_helper_running() {
     if !need_spawn {
         return;
     }
-    if spawn_macos_swift_helper("xiaoju-nowplaying-watch", NOWPLAYING_SWIFT_SRC) {
-        NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+    // macOS 15.4+ restricts MediaRemote to Apple-signed binaries, so run via /usr/bin/swift
+    // (interpreted swift-frontend retains Apple signature) instead of an ad-hoc swiftc binary.
+    let tmp_script = PathBuf::from("/tmp/xiaoju_nowplaying_watch.swift");
+    if fs::write(&tmp_script, NOWPLAYING_SWIFT_SRC).is_ok() {
+        if let Ok(child) = std::process::Command::new("/usr/bin/swift")
+            .arg(&tmp_script)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            crate::lifecycle::register_child_pid(child.id());
+            NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
