@@ -1,4 +1,5 @@
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use xiaoju_core::{VoiceConfig, VoicePipelineState};
@@ -80,10 +81,40 @@ pub fn parse_voice_intent(utterance: &str, has_pending_approval: bool) -> VoiceI
     VoiceIntent::StatusQuery
 }
 
+static SPEAKING_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static SPEAKING_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn is_tts_speaking() -> bool {
+    SPEAKING_DEPTH.load(Ordering::Relaxed) > 0
+        || now_epoch_ms() < SPEAKING_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+struct SpeakingGuard;
+impl SpeakingGuard {
+    fn enter() -> Self {
+        SPEAKING_DEPTH.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for SpeakingGuard {
+    fn drop(&mut self) {
+        SPEAKING_COOLDOWN_UNTIL_MS.store(now_epoch_ms().saturating_add(450), Ordering::Relaxed);
+        SPEAKING_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn speak_with_system_tts(text: &str, cfg: &VoiceConfig) {
     if text.trim().is_empty() {
         return;
     }
+    let _guard = SpeakingGuard::enter();
     let engine = cfg.tts_engine.trim();
     if engine.is_empty() || engine == "edge_tts" {
         let voice = if cfg.tts_voice.trim().is_empty() || !cfg.tts_voice.contains('-') {

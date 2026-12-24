@@ -859,8 +859,9 @@ mod imp {
                 let Some(samples) = recv_chunk(&rx, &stop) else {
                     break;
                 };
-                // Suppress local wake-word while user is in a meeting or using external voice input
-                if state.is_external_mic_busy() {
+                // Suppress local wake-word while user is in a meeting, using external voice input,
+                // or while XiaoJu is playing TTS / voice preview (prevents speaker echo self-trigger).
+                if state.is_external_mic_busy() || crate::voice::pipeline::is_tts_speaking() {
                     state.set_mic_level(0.0);
                     if !was_ext_busy {
                         unsafe { xj_kws_reset(kws_handle) };
