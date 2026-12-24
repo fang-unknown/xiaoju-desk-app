@@ -376,7 +376,10 @@ async function loadAppConfig() {
       setChk('sensing-oled-night-dim', s.oled_night_dim);
     }
     const playerEl = document.getElementById('select-music-player');
-    if (playerEl) playerEl.value = cfg?.preferred_music_player || 'auto';
+    if (playerEl) {
+      const pVal = cfg?.preferred_music_player || 'auto';
+      playerEl.value = ['auto', 'metrolist', 'apple_music', 'youtube_music'].includes(pVal) ? pVal : 'auto';
+    }
     try {
       const autoOn = await invoke('get_autostart_enabled');
       const autoEl = document.getElementById('chk-autostart');

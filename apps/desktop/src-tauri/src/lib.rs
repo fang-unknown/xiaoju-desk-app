@@ -523,7 +523,7 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 #[tauri::command]
 fn save_preferred_music_player(player: String) -> Result<String, String> {
     let norm = match player.trim().to_lowercase().as_str() {
-        "apple_music" | "spotify" | "netease" | "qqmusic" | "metrolist" | "youtube_music" => {
+        "apple_music" | "metrolist" | "youtube_music" => {
             player.trim().to_lowercase()
         }
         _ => "auto".to_string(),

@@ -112,15 +112,6 @@ pub fn resolve_target_player(preferred: &str) -> &'static str {
         if std::path::Path::new("/Applications/Metrolist.app").exists() {
             return "metrolist";
         }
-        if std::path::Path::new("/Applications/Spotify.app").exists() {
-            return "spotify";
-        }
-        if std::path::Path::new("/Applications/NeteaseMusic.app").exists() {
-            return "netease";
-        }
-        if std::path::Path::new("/Applications/QQMusic.app").exists() {
-            return "qqmusic";
-        }
         "apple_music"
     }
     #[cfg(not(target_os = "macos"))]
