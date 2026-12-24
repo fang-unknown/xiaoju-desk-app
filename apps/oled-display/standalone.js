@@ -730,7 +730,6 @@
 
   // ===== 3. Minimal Frosted Control Sheet UI =====
   let sheetEl = null;
-  let triggerEl = null;
 
   function openSheet(focusSection) {
     if (!sheetEl) return;
@@ -827,19 +826,9 @@
   }
 
   function mountUi() {
-    if (document.getElementById('xj-standalone-trigger')) return;
+    if (document.getElementById('xj-standalone-sheet')) return;
     const style = document.createElement('style');
     style.textContent = `
-      #xj-standalone-trigger{
-        position:fixed;right:12px;bottom:12px;z-index:50;
-        width:32px;height:32px;border-radius:999px;
-        border:1px solid rgba(255,255,255,0.16);
-        background:rgba(15,23,42,0.42);color:rgba(255,255,255,0.72);
-        font-size:15px;display:flex;align-items:center;justify-content:center;
-        opacity:0.26;transition:opacity .25s ease,transform .18s ease;
-        cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
-      }
-      #xj-standalone-trigger:hover,#xj-standalone-trigger:active{opacity:0.95;transform:scale(1.06);}
       #xj-standalone-sheet{
         position:fixed;inset:0;z-index:90;display:none;align-items:flex-end;justify-content:center;
         background:rgba(0,0,0,0.58);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
@@ -876,16 +865,54 @@
     `;
     document.head.appendChild(style);
 
-    triggerEl = document.createElement('button');
-    triggerEl.id = 'xj-standalone-trigger';
-    triggerEl.type = 'button';
-    triggerEl.title = '独立模式与快捷控制';
-    triggerEl.textContent = '⚙';
-    triggerEl.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openSheet();
-    });
-    document.body.appendChild(triggerEl);
+    // Pure-black OLED friendly: no permanent corner icon (avoids camera cutout & burn-in).
+    // Open the control sheet via 600ms long-press or bottom-edge swipe up.
+    let pressTimer = null;
+    let startX = 0;
+    let startY = 0;
+    let fromBottom = false;
+
+    const clearPress = () => {
+      if (pressTimer) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+    };
+
+    document.addEventListener('touchstart', (ev) => {
+      if (sheetEl?.classList.contains('open') || ev.touches.length !== 1) {
+        clearPress();
+        return;
+      }
+      const t = ev.touches[0];
+      startX = t.clientX;
+      startY = t.clientY;
+      fromBottom = startY >= window.innerHeight * 0.72;
+      clearPress();
+      pressTimer = setTimeout(() => {
+        pressTimer = null;
+        window.XiaoJuBridge?.haptic?.('light');
+        openSheet();
+      }, 600);
+    }, { passive: true });
+
+    document.addEventListener('touchmove', (ev) => {
+      if (!ev.touches.length) return;
+      const t = ev.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      if (Math.hypot(dx, dy) > 18) {
+        clearPress();
+      }
+      if (fromBottom && dy < -55 && Math.abs(dx) < 50 && !sheetEl?.classList.contains('open')) {
+        fromBottom = false;
+        window.XiaoJuBridge?.haptic?.('light');
+        openSheet();
+      }
+    }, { passive: true });
+
+    document.addEventListener('touchend', clearPress, { passive: true });
+    document.addEventListener('touchcancel', clearPress, { passive: true });
 
     sheetEl = document.createElement('div');
     sheetEl.id = 'xj-standalone-sheet';
