@@ -176,27 +176,50 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
         },
     };
 
-    // 3. Antigravity / Gemini
-    let gemini_dir = home.join(".gemini");
+    // 3. Antigravity
+    let agy_dir = home.join(".gemini").join("antigravity");
+    let agy_detected = agy_dir.is_dir() || home.join(".gemini").is_dir();
     let agy_status = HookStatus {
         tool: "antigravity".into(),
-        label: "Antigravity / Gemini".into(),
-        detected: gemini_dir.is_dir(),
-        installed: gemini_dir.is_dir(),
-        mode: if gemini_dir.is_dir() {
+        label: "Antigravity".into(),
+        detected: agy_detected,
+        installed: agy_detected,
+        mode: if agy_detected {
             "passive".into()
         } else {
             "missing".into()
         },
-        config_path: gemini_dir.display().to_string(),
-        detail: if gemini_dir.is_dir() {
+        config_path: agy_dir.display().to_string(),
+        detail: if agy_detected {
             "无侵入会话文件监听".into()
         } else {
-            "未检测到 ~/.gemini 目录".into()
+            "未检测到 ~/.gemini/antigravity 目录".into()
         },
     };
 
-    vec![claude_status, codex_status, agy_status]
+    // 4. Gemini (Gemini CLI / Gemini Desktop App)
+    let gemini_tmp = home.join(".gemini").join("tmp");
+    let gemini_app = std::path::Path::new("/Applications/Gemini.app").exists();
+    let gemini_detected = gemini_tmp.is_dir() || gemini_app || home.join(".gemini").is_dir();
+    let gemini_status = HookStatus {
+        tool: "gemini".into(),
+        label: "Gemini".into(),
+        detected: gemini_detected,
+        installed: gemini_detected,
+        mode: if gemini_detected {
+            "passive".into()
+        } else {
+            "missing".into()
+        },
+        config_path: gemini_tmp.display().to_string(),
+        detail: if gemini_detected {
+            "无侵入 CLI 会话 + 桌面通知监听".into()
+        } else {
+            "未检测到 Gemini CLI 或 Gemini.app".into()
+        },
+    };
+
+    vec![claude_status, codex_status, agy_status, gemini_status]
 }
 
 pub fn install_hook(tool: &str) -> Result<String, String> {
