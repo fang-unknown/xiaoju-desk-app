@@ -945,6 +945,9 @@ setInterval(fetchMusicState, 900);
 fetchMusicState();
 
 let liveBeat = { energy: 0, beat: 0, bands: [], ts: 0 };
+window.liveBeat = liveBeat;
+let lastLiveBeatServerTs = 0;
+let lastLiveBeatRxAt = 0;
 let dispBars = new Array(18).fill(0.14);
 let barFloor = new Array(18).fill(0.02);
 let barCeil = new Array(18).fill(0.25);
@@ -956,7 +959,13 @@ async function pollLiveBeat() {
   try {
     if (isMusicStageActive() && M.state === 'playing') {
       const j = await (await fetch('/api/live_beat', { cache: 'no-store' })).json();
-      if (j && typeof j.energy === 'number') liveBeat = j;
+      if (j && typeof j.energy === 'number') {
+        Object.assign(liveBeat, j);
+        if (j.ts && Number(j.ts) !== lastLiveBeatServerTs) {
+          lastLiveBeatServerTs = Number(j.ts);
+          lastLiveBeatRxAt = performance.now();
+        }
+      }
     }
   } catch (e) {}
   setTimeout(pollLiveBeat, 45);
@@ -1050,7 +1059,11 @@ function triggerMusicCatReact(tx, ty) {
 
 function getMusicBeat(M, elapsed, isPlaying) {
   if (!isPlaying) return { energy: 0.12, beat: 0, bands: null, real: false };
-  if (liveBeat.ts && (Date.now() / 1000 - Number(liveBeat.ts)) < 1.2 && Array.isArray(liveBeat.bands) && liveBeat.bands.length >= 9) {
+  if (liveBeat.ts && Number(liveBeat.ts) !== lastLiveBeatServerTs) {
+    lastLiveBeatServerTs = Number(liveBeat.ts);
+    lastLiveBeatRxAt = performance.now();
+  }
+  if (liveBeat.ts && (performance.now() - lastLiveBeatRxAt) < 1500 && Array.isArray(liveBeat.bands) && liveBeat.bands.length >= 9) {
     const low = ((Number(liveBeat.bands[0] || 0) + Number(liveBeat.bands[1] || 0)) / 200);
     lowBeatAvg = lowBeatAvg * 0.90 + low * 0.10;
     const kickDelta = Math.max(0, (low - lowBeatAvg) * 10.0);
@@ -1137,6 +1150,15 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
   const bandCol = party ? partyCols[Math.floor(t / 320) % partyCols.length] : tPrimary;
 
   ctx.save();
+  if (isPlaying || react) {
+    const tilt = react
+      ? Math.sin(t * 0.028) * 0.09
+      : Math.sin(t * (party ? 0.0085 : 0.0042)) * (party ? 0.075 : (0.025 + bEn * 0.03));
+    const vibX = (!react && bHit > 0.35) ? Math.sin(t * 0.09) * bHit * (u * 0.32) : 0;
+    ctx.translate(cx + vibX, cy0);
+    ctx.rotate(tilt);
+    ctx.translate(-cx, -cy0);
+  }
   // 1. 像素耳机头梁（平时跟随主题色，快歌蹦迪时随节拍炫彩变色）
   ctx.strokeStyle = bandCol;
   ctx.lineWidth = Math.max(4, u * 0.78);
