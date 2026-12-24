@@ -1864,9 +1864,17 @@ fn read_windows_focus_mode() -> FocusModeState {
 
 #[cfg(target_os = "macos")]
 fn ensure_nowplaying_helper_running() {
-    if NOWPLAYING_SPAWNED.load(Ordering::Relaxed) {
+    use std::sync::atomic::AtomicU64;
+    static LAST_SPAWN_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_SPAWN_MS.load(Ordering::Relaxed);
+    if prev > 0 && now_ms.saturating_sub(prev) < 15_000 {
         return;
     }
+
     let need_spawn = match fs::read_to_string(now_playing_json_path())
         .ok()
         .and_then(|s| serde_json::from_str::<RawNowPlaying>(&s).ok())
@@ -1877,6 +1885,12 @@ fn ensure_nowplaying_helper_running() {
     if !need_spawn {
         return;
     }
+    LAST_SPAWN_MS.store(now_ms, Ordering::Relaxed);
+    let _ = std::process::Command::new("/usr/bin/pkill")
+        .args(["-f", "xiaoju_nowplaying_watch.swift"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
     // macOS 15.4+ restricts MediaRemote to Apple-signed binaries, so run via /usr/bin/swift
     // (interpreted swift-frontend retains Apple signature) instead of an ad-hoc swiftc binary.
     let tmp_script = PathBuf::from("/tmp/xiaoju_nowplaying_watch.swift");
@@ -2052,9 +2066,14 @@ pub fn spawn_media_watchers(state: AppState) {
         let lyric_slot: Arc<Mutex<(String, Vec<(f64, String)>)>> =
             Arc::new(Mutex::new((String::new(), Vec::new())));
         let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut watchdog_ticks: u32 = 0;
 
         loop {
             interval.tick().await;
+            watchdog_ticks = watchdog_ticks.wrapping_add(1);
+            if watchdog_ticks % 10 == 0 {
+                ensure_nowplaying_helper_running();
+            }
             let now = now_secs();
 
             if let Ok(raw_txt) = fs::read_to_string(now_playing_json_path()) {
