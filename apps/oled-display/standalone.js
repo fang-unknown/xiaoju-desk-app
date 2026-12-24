@@ -865,54 +865,43 @@
     `;
     document.head.appendChild(style);
 
-    // Pure-black OLED friendly: no permanent corner icon (avoids camera cutout & burn-in).
-    // Open the control sheet via 600ms long-press or bottom-edge swipe up.
-    let pressTimer = null;
-    let startX = 0;
-    let startY = 0;
-    let fromBottom = false;
-
-    const clearPress = () => {
-      if (pressTimer) {
-        clearTimeout(pressTimer);
-        pressTimer = null;
-      }
-    };
+    // Pure-black OLED friendly & conflict-free across Flyme/MIUI/ColorOS/iOS:
+    // Open the control sheet via a quick two-finger tap anywhere on screen
+    // (never collides with single-finger long-press AI screen-recognition or edge swipes).
+    let twoFingerStart = 0;
+    let twoFingerMoved = false;
 
     document.addEventListener('touchstart', (ev) => {
-      if (sheetEl?.classList.contains('open') || ev.touches.length !== 1) {
-        clearPress();
-        return;
+      if (sheetEl?.classList.contains('open')) return;
+      if (ev.touches.length === 2) {
+        twoFingerStart = Date.now();
+        twoFingerMoved = false;
+      } else if (ev.touches.length > 2) {
+        twoFingerStart = 0;
       }
-      const t = ev.touches[0];
-      startX = t.clientX;
-      startY = t.clientY;
-      fromBottom = startY >= window.innerHeight * 0.72;
-      clearPress();
-      pressTimer = setTimeout(() => {
-        pressTimer = null;
-        window.XiaoJuBridge?.haptic?.('light');
-        openSheet();
-      }, 600);
     }, { passive: true });
 
     document.addEventListener('touchmove', (ev) => {
-      if (!ev.touches.length) return;
-      const t = ev.touches[0];
-      const dx = t.clientX - startX;
-      const dy = t.clientY - startY;
-      if (Math.hypot(dx, dy) > 18) {
-        clearPress();
-      }
-      if (fromBottom && dy < -55 && Math.abs(dx) < 50 && !sheetEl?.classList.contains('open')) {
-        fromBottom = false;
-        window.XiaoJuBridge?.haptic?.('light');
-        openSheet();
+      if (twoFingerStart && ev.touches.length === 2) {
+        twoFingerMoved = true;
       }
     }, { passive: true });
 
-    document.addEventListener('touchend', clearPress, { passive: true });
-    document.addEventListener('touchcancel', clearPress, { passive: true });
+    document.addEventListener('touchend', (ev) => {
+      if (!twoFingerStart) return;
+      const dt = Date.now() - twoFingerStart;
+      if (!twoFingerMoved && dt < 450 && ev.touches.length === 0) {
+        twoFingerStart = 0;
+        window.XiaoJuBridge?.haptic?.('light');
+        openSheet();
+      } else if (ev.touches.length === 0) {
+        twoFingerStart = 0;
+      }
+    }, { passive: true });
+
+    document.addEventListener('touchcancel', () => {
+      twoFingerStart = 0;
+    }, { passive: true });
 
     sheetEl = document.createElement('div');
     sheetEl.id = 'xj-standalone-sheet';
