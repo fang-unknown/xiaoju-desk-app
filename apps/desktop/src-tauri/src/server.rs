@@ -788,6 +788,7 @@ pub async fn run_server(state: AppState) {
         .route("/icon-192.png", get(icon_192))
         .route("/icon-512.png", get(icon_512))
         .route("/api/app_icon/:name", get(app_icon))
+        .route("/assets/app_icons/:name", get(app_icon))
         .route("/api/data", get(get_data))
         .route("/api/status", get(get_data))
         .route("/api/theme", post(post_theme_color))
