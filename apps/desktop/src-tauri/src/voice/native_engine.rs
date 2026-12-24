@@ -494,6 +494,7 @@ mod imp {
     }
 
     fn record_utterance(
+        state: &AppState,
         rx: &mpsc::Receiver<Vec<f32>>,
         stop: &AtomicBool,
         noise_floor: f32,
@@ -510,9 +511,19 @@ mod imp {
         let mut silent_dur = 0.0f32;
 
         while !stop.load(Ordering::Relaxed) {
+            if state.is_external_mic_busy() {
+                state.set_mic_level(0.0);
+                while rx.try_recv().is_ok() {}
+                return Vec::new();
+            }
             let Some(samples) = recv_chunk(rx, stop) else {
                 return Vec::new();
             };
+            if state.is_external_mic_busy() {
+                state.set_mic_level(0.0);
+                while rx.try_recv().is_ok() {}
+                return Vec::new();
+            }
             let rms = chunk_rms(&samples);
             if !started {
                 pre_roll.push(samples);
@@ -852,6 +863,8 @@ mod imp {
             let mut diag_chunks = 0u32;
             let mut diag_peak = 0.0f32;
             let mut was_ext_busy = false;
+            let mut was_ext_paused = false;
+            let mut ext_cooldown_until: f64 = 0.0;
             let mut kw_buf = vec![0u8; 256];
             let mut asr_buf = vec![0u8; 4096];
 
@@ -859,17 +872,32 @@ mod imp {
                 let Some(samples) = recv_chunk(&rx, &stop) else {
                     break;
                 };
-                // Suppress local wake-word while user is in a meeting, using external voice input,
-                // or while XiaoJu is playing TTS / voice preview (prevents speaker echo self-trigger).
-                if state.is_external_mic_busy() || crate::voice::pipeline::is_tts_speaking() {
+                let ext_busy = state.is_external_mic_busy();
+                if ext_busy {
+                    ext_cooldown_until = now_secs() + 1.2;
+                }
+                let in_cooldown = now_secs() < ext_cooldown_until;
+                // Suppress local wake-word while user is in a meeting, using external voice input
+                // (plus a 1.2s post-dictation drain/cooldown), or while XiaoJu is playing TTS.
+                if ext_busy || in_cooldown || crate::voice::pipeline::is_tts_speaking() {
                     state.set_mic_level(0.0);
+                    while rx.try_recv().is_ok() {}
                     if !was_ext_busy {
                         unsafe { xj_kws_reset(kws_handle) };
                         was_ext_busy = true;
                     }
+                    if ext_busy && !was_ext_paused {
+                        set_phase(&state, "paused_external_mic", "", None);
+                        was_ext_paused = true;
+                    }
                     continue;
                 } else if was_ext_busy {
+                    unsafe { xj_kws_reset(kws_handle) };
                     was_ext_busy = false;
+                    if was_ext_paused {
+                        set_phase(&state, "listening_kws", "", None);
+                        was_ext_paused = false;
+                    }
                 }
                 let rms = chunk_rms(&samples);
                 state.set_mic_level((rms * 14.0).clamp(0.0, 1.0));
@@ -912,8 +940,18 @@ mod imp {
                 play_chime();
                 set_phase(&state, "listening", "我在听，请说…", None);
                 let _ = flush_mic(&rx, &stop, 0.25);
+                if state.is_external_mic_busy() {
+                    ext_cooldown_until = now_secs() + 1.2;
+                    was_ext_busy = true;
+                    was_ext_paused = true;
+                    set_phase(&state, "paused_external_mic", "", None);
+                    continue;
+                }
 
                 let mut handle_audio = |audio: &[f32], nf: &mut f32| -> bool {
+                    if state.is_external_mic_busy() {
+                        return false;
+                    }
                     if audio.len() < (SAMPLE_RATE as f32 * 0.35) as usize {
                         return false;
                     }
@@ -927,7 +965,7 @@ mod imp {
                             asr_buf.len() as c_int,
                         )
                     };
-                    if ok == 0 {
+                    if ok == 0 || state.is_external_mic_busy() {
                         return false;
                     }
                     let raw = unsafe {
@@ -964,11 +1002,11 @@ mod imp {
                     true
                 };
 
-                let audio = record_utterance(&rx, &stop, noise_floor, 4.8, 8.5, 1.05);
+                let audio = record_utterance(&state, &rx, &stop, noise_floor, 4.8, 8.5, 1.05);
                 if !audio.is_empty() && handle_audio(&audio, &mut noise_floor) {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !stop.load(Ordering::Relaxed) && !state.is_external_mic_busy() {
                         set_phase(&state, "followup_window", "继续说，我在听…", None);
-                        let fu = record_utterance(&rx, &stop, noise_floor, followup_sec, 8.5, 1.05);
+                        let fu = record_utterance(&state, &rx, &stop, noise_floor, followup_sec, 8.5, 1.05);
                         if fu.is_empty() {
                             break;
                         }
@@ -979,7 +1017,14 @@ mod imp {
                 }
 
                 unsafe { xj_kws_reset(kws_handle) };
-                set_phase(&state, "listening_kws", "", None);
+                if state.is_external_mic_busy() {
+                    ext_cooldown_until = now_secs() + 1.2;
+                    was_ext_busy = true;
+                    was_ext_paused = true;
+                    set_phase(&state, "paused_external_mic", "", None);
+                } else {
+                    set_phase(&state, "listening_kws", "", None);
+                }
             }
 
             state.set_mic_level(0.0);

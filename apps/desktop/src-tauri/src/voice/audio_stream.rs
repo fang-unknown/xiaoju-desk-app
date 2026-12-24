@@ -109,6 +109,19 @@ pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
         });
     }
 
+    if state.is_external_mic_busy() {
+        if let Ok(mut buf) = global_audio_buf().lock() {
+            buf.in_speech = false;
+            buf.silence_samples = 0;
+            buf.samples.clear();
+        }
+        return serde_json::json!({
+            "ok": true,
+            "routed": "suppressed_external_mic",
+            "utterance_dispatched": false
+        });
+    }
+
     let wav_opt = global_audio_buf()
         .lock()
         .ok()

@@ -91,6 +91,7 @@ function formatVoiceStatus(vs, wakeWord) {
   const wakeLbl = wakeWord || '小橘';
   switch (vs.status) {
     case 'listening_kws': return `麦克风待命（喊「${wakeLbl}」唤醒）`;
+    case 'paused_external_mic': return '语音输入中，已暂停监听';
     case 'listening': return '正在听你说话…';
     case 'thinking': return '思考中…';
     case 'speaking': return '正在播报…';
@@ -240,7 +241,7 @@ async function refreshSummary() {
           (vs.last_reply ? `<div class="row-desc">${vs.status === 'error' ? vs.last_reply : '最近回复：' + vs.last_reply}</div>` : '');
       }
       if (voicePill) {
-        const dotCls = vs.status === 'error' ? '' : (vs.status === 'listening_kws' ? 'ok' : 'accent');
+        const dotCls = (vs.status === 'error' || vs.status === 'paused_external_mic') ? '' : (vs.status === 'listening_kws' ? 'ok' : 'accent');
         voicePill.innerHTML = `<span class="dot ${dotCls}"></span><span>${statusText}</span>`;
       }
       obState.step3 = !!vs.models_ready;
@@ -491,7 +492,7 @@ async function autoSaveVoiceConfig() {
       custom_mirror_base: '',
     };
     await invoke('save_voice_config', { voice });
-    if (toast) toast.textContent = `已自动保存，正在监听「${voice.wake_word}」`;
+    if (toast) toast.textContent = '';
     setTimeout(refreshSummary, 800);
   } catch (err) {
     if (toast) toast.textContent = String(err);
@@ -556,11 +557,14 @@ async function autoSaveSensingConfig() {
   try {
     await invoke('save_sensing_config', { sensing });
     if (toast) {
-      toast.textContent = '已自动保存并实时同步到副屏';
-      setTimeout(() => { if (toast.textContent.includes('已自动保存')) toast.textContent = ''; }, 2400);
+      toast.textContent = '';
+      toast.className = 'footnote';
     }
   } catch (err) {
-    if (toast) toast.textContent = `保存失败：${err}`;
+    if (toast) {
+      toast.textContent = `保存失败：${err}`;
+      toast.className = 'footnote text-err';
+    }
   }
 }
 
@@ -582,14 +586,14 @@ document.getElementById('chk-autostart')?.addEventListener('change', async (ev) 
     const res = await invoke('set_autostart_enabled', { enabled: !!el.checked });
     el.checked = !!res;
     if (toast) {
-      toast.textContent = res ? '已开启开机自动启动' : '已关闭开机自动启动';
-      toast.className = 'toast ok';
+      toast.textContent = '';
+      toast.className = 'footnote';
     }
   } catch (err) {
     el.checked = !el.checked;
     if (toast) {
       toast.textContent = `开机自启设置失败：${err}`;
-      toast.className = 'toast err';
+      toast.className = 'footnote text-err';
     }
   }
 });
@@ -599,13 +603,13 @@ document.getElementById('select-music-player')?.addEventListener('change', async
   try {
     await invoke('save_preferred_music_player', { player: ev.target.value || 'auto' });
     if (toast) {
-      toast.textContent = '已保存首选点歌播放器';
-      toast.className = 'toast ok';
+      toast.textContent = '';
+      toast.className = 'footnote';
     }
   } catch (err) {
     if (toast) {
       toast.textContent = `保存失败：${err}`;
-      toast.className = 'toast err';
+      toast.className = 'footnote text-err';
     }
   }
 });

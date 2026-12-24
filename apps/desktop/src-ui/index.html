@@ -127,16 +127,11 @@
           <div class="pair-layout">
             <div id="qr-box" class="qr-box">加载中…</div>
             <div class="pair-details">
-              <div class="pair-heading">扫码打开 OLED 副屏</div>
-              <div class="pair-sub">手机与本机连接同一局域网即可配对。</div>
+              <div class="pair-heading">手机浏览器扫码打开副屏</div>
+              <div class="pair-sub">手机与本机同一局域网即可</div>
               <div class="pair-action-row">
                 <code id="lan-url" class="url-code">--</code>
-                <button id="btn-copy" class="mac-btn">复制地址</button>
-              </div>
-              <div class="pair-port-row">
-                <span class="port-caption">服务端口</span>
                 <input id="server-port" class="mac-input port-input" type="number" min="1024" max="65535" placeholder="8089" />
-                <span id="port-toast" class="footnote inline">修改后自动保存</span>
               </div>
             </div>
           </div>
@@ -287,7 +282,7 @@
                 <div class="row-title">首选点歌播放器</div>
                 <div class="row-desc">语音点歌、点整张专辑时优先调用的音乐平台</div>
               </div>
-              <select id="select-music-player" class="mac-select" style="min-width:140px;">
+              <select id="select-music-player" class="mac-select">
                 <option value="auto">自动适配</option>
                 <option value="metrolist">Metrolist</option>
                 <option value="apple_music">Apple Music</option>
@@ -346,31 +341,6 @@
         </div>
         <div id="hook-toast" class="footnote"></div>
 
-        <div class="section-label">后台派活与追问</div>
-        <div class="card">
-          <div class="cell">
-            <span class="cell-label">目标 Agent</span>
-            <select id="dispatch-agent" class="mac-select">
-              <option value="claude">Claude Code</option>
-              <option value="codex">Codex</option>
-              <option value="antigravity">Antigravity</option>
-            </select>
-          </div>
-          <div class="cell">
-            <span class="cell-label">任务指令</span>
-            <input id="dispatch-prompt" class="mac-input" type="text" placeholder="输入后台任务或原会话追问…" />
-          </div>
-          <div class="cell">
-            <span class="cell-label">执行</span>
-            <div class="btn-row">
-              <button id="btn-dispatch" class="mac-btn primary">派发任务</button>
-              <button id="btn-followup" class="mac-btn">原会话追问</button>
-            </div>
-          </div>
-          <div class="cell col" id="last-task-box">
-            <span class="muted">暂无最近任务</span>
-          </div>
-        </div>
       </section>
 
       <!-- 3. 模型 -->
@@ -483,8 +453,8 @@
           </div>
           <div class="cell">
             <span class="cell-label">TTS 音色</span>
-            <div class="inline-field form-field">
-              <select id="voice-tts-voice" class="mac-select" style="flex:1;min-width:0;"></select>
+            <div class="inline-field">
+              <select id="voice-tts-voice" class="mac-select"></select>
               <button id="btn-preview-tts" class="mac-btn" type="button">试听</button>
             </div>
           </div>
@@ -505,18 +475,8 @@
             </label>
           </div>
         </div>
-        <div id="voice-cfg-toast" class="footnote">修改后自动保存生效</div>
+        <div id="voice-cfg-toast" class="footnote"></div>
 
-        <div class="section-label">指令联调</div>
-        <div class="card">
-          <div class="cell">
-            <input id="voice-sim-input" class="mac-input" type="text" placeholder="输入测试指令，如：放行 / 下一首 / 让 Claude 跑测试" />
-            <button id="btn-voice-sim" class="mac-btn">执行</button>
-          </div>
-          <div class="cell col" id="voice-state-box">
-            <span class="muted">语音管线待机中</span>
-          </div>
-        </div>
       </section>
     </main>
   </div>

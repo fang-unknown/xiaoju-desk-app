@@ -2254,7 +2254,7 @@ pub fn spawn_media_watchers(state: AppState) {
         let mut paused_by_mode: Option<&'static str> = None;
         let mut quiet_ticks: u32 = 0;
         let mut last_state_key = (String::from("idle"), String::new(), false, false);
-        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
 
         loop {
             interval.tick().await;
@@ -2313,7 +2313,7 @@ pub fn spawn_media_watchers(state: AppState) {
                 if prev_mode == "dictation" {
                     quiet_ticks += 1;
                     // Wait ~1.2s after dictation ends before resuming music
-                    if quiet_ticks >= 6 {
+                    if quiet_ticks >= 12 {
                         let _ = send_media_command("play");
                         paused_by_mode = None;
                         quiet_ticks = 0;
