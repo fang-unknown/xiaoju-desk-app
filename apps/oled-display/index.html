@@ -979,9 +979,9 @@ function isVideoStageActive() {
   if (M.media_kind !== 'video') return false;
   if (M.state === 'playing') return true;
   if (M.state === 'paused') {
-    if (P.agent_busy && P.agent_busy.active) return false;
     if (!musicPausedAt) musicPausedAt = performance.now();
-    return (performance.now() - musicPausedAt) < MUSIC_PAUSE_HIDE_MS;
+    const hideMs = (P.agent_busy && P.agent_busy.active) ? 3000 : MUSIC_PAUSE_HIDE_MS;
+    return (performance.now() - musicPausedAt) < hideMs;
   }
   return false;
 }
@@ -991,12 +991,9 @@ function isMusicStageActive() {
   if (forceCrt || forceFgRaw || forceFocus || forcePomo || forcePowerNet || forcePeripheral || M.media_kind === 'video') return false;
   if (M.state === 'playing' || M.state === 'voice_paused') return true;
   if (M.state === 'paused') {
-    if (P.agent_busy && P.agent_busy.active) {
-      if (scene !== 'eyes') scene = 'eyes';
-      return false;
-    }
     if (!musicPausedAt) musicPausedAt = performance.now();
-    const active = (performance.now() - musicPausedAt) < MUSIC_PAUSE_HIDE_MS;
+    const hideMs = (P.agent_busy && P.agent_busy.active) ? 3000 : MUSIC_PAUSE_HIDE_MS;
+    const active = (performance.now() - musicPausedAt) < hideMs;
     if (!active && scene !== 'eyes') scene = 'eyes';
     return active;
   }
