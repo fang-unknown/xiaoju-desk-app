@@ -316,7 +316,7 @@ let activeTaskFlash = null;
 const appIconImgs = {};
 ['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor'].forEach(k => {
   const im = new Image();
-  im.src = '/api/app_icon/' + k + '.png';
+  im.src = './assets/app_icons/' + k + '.png';
   appIconImgs[k] = im;
 });
 function handleIncomingTaskFlash(tf) {
@@ -908,7 +908,8 @@ async function fetchMusicState() {
       if (j.has_cover && j.cover_id && j.cover_id !== loadedCoverId) {
         loadedCoverId = j.cover_id;
         coverReady = false;
-        coverImg.src = '/api/music_cover?v=' + encodeURIComponent(j.cover_id);
+        const coverPath = '/api/music_cover?v=' + encodeURIComponent(j.cover_id);
+        coverImg.src = window.XiaoJuBridge?.apiUrl ? window.XiaoJuBridge.apiUrl(coverPath) : coverPath;
       } else if (!j.has_cover) {
         loadedCoverId = 0;
         coverReady = false;

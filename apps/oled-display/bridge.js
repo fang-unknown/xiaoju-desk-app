@@ -274,6 +274,11 @@
     getApiBase() {
       return apiBase;
     },
+    apiUrl(path) {
+      if (!path) return apiBase;
+      if (/^https?:\/\//i.test(path)) return path;
+      return apiBase ? `${apiBase}${path.startsWith('/') ? '' : '/'}${path}` : path;
+    },
     onModeChange(mode, baseUrl) {
       currentMode = mode || 'standalone';
       apiBase = (baseUrl || '').replace(/\/+$/, '');
