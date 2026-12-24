@@ -1129,11 +1129,15 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
   const cy0 = cy + bob;
   musicCatHit = { x: cx - u * 7.2, y: cy0 - u * 9.5, w: u * 14.4, h: u * 13.5 };
   const pulse = isPlaying ? (0.45 + 0.55 * Math.max(bHit, 0.5 + 0.5 * Math.sin(t * 0.009))) : 0.2;
-  const partyCols = ['#29e3ff', '#fb7185', '#ffe57f', '#a78bfa'];
-  const bandCol = party ? partyCols[Math.floor(t / 320) % partyCols.length] : '#ff8a3d';
+  const tPrimary = activeTheme.primary;
+  const tSoft = activeTheme.soft;
+  const tRgb = activeTheme.rgb.join(',');
+  const tA2Rgb = activeTheme.a2Rgb.join(',');
+  const partyCols = [tPrimary, '#fb7185', '#ffe57f', `rgb(${tA2Rgb})`];
+  const bandCol = party ? partyCols[Math.floor(t / 320) % partyCols.length] : tPrimary;
 
   ctx.save();
-  // 1. 像素耳机头梁（快歌蹦迪时随节拍炫彩变色）
+  // 1. 像素耳机头梁（平时跟随主题色，快歌蹦迪时随节拍炫彩变色）
   ctx.strokeStyle = bandCol;
   ctx.lineWidth = Math.max(4, u * 0.78);
   ctx.lineCap = 'round';
@@ -1144,7 +1148,7 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
   ctx.stroke();
 
   ctx.shadowBlur = 0;
-  ctx.strokeStyle = '#ffd8a8';
+  ctx.strokeStyle = tSoft;
   ctx.lineWidth = Math.max(2, u * 0.22);
   ctx.beginPath();
   ctx.arc(cx, cy0 - u * 0.2, u * 5.8, Math.PI * 1.2, Math.PI * 1.8);
@@ -1156,17 +1160,17 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
     const ey = cy0 - u * 1.7;
     ctx.fillStyle = '#181e29';
     ctx.fillRect(ex, ey, u * 1.6, u * 3.4);
-    ctx.strokeStyle = isPlaying ? '#ff8a3d' : '#64748b';
+    ctx.strokeStyle = isPlaying ? tPrimary : '#64748b';
     ctx.lineWidth = 2;
     ctx.strokeRect(ex, ey, u * 1.6, u * 3.4);
     // 耳罩中心律动光条
-    ctx.fillStyle = isPlaying ? `rgba(41, 227, 255, ${0.45 + 0.55 * pulse})` : '#475569';
+    ctx.fillStyle = isPlaying ? `rgba(${tA2Rgb}, ${0.45 + 0.55 * pulse})` : '#475569';
     ctx.fillRect(ex + u * 0.45, ey + u * 0.8, u * 0.7, u * 1.8);
   }
 
   // 3. 中间小橘子的大眼睛（听歌摇摆 + 偶尔眨眼 + 点击隐藏表情）
   const blink = (t % 3800) > 3680;
-  const eyeCol = react ? (musicCatReactMode === 'shy' ? '#fb7185' : '#4dffb5') : (isPlaying ? '#29e3ff' : '#fbbf24');
+  const eyeCol = react ? (musicCatReactMode === 'shy' ? '#fb7185' : '#4dffb5') : (isPlaying ? tPrimary : tSoft);
   const eyeW = u * 1.95;
   const eyeH = (!isPlaying || blink) ? u * 0.55 : u * 2.05;
   const eyeY = cy0 - eyeH * 0.5 - u * 0.35;
@@ -1265,7 +1269,7 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
       const p = ((t * 0.00055 + i * 0.33) % 1);
       const nx = cx + (i - 1) * u * 3.8 + Math.sin(t * 0.004 + i) * u * 0.6;
       const ny = cy0 - u * (5.8 + p * 3.6);
-      ctx.fillStyle = i % 2 === 0 ? `rgba(255, 138, 61, ${1 - p})` : `rgba(41, 227, 255, ${1 - p})`;
+      ctx.fillStyle = i % 2 === 0 ? `rgba(${tRgb}, ${1 - p})` : `rgba(${tA2Rgb}, ${1 - p})`;
       ctx.fillText(notes[i], nx, ny);
     }
   }
@@ -1290,8 +1294,9 @@ function drawHeadphoneEyes(cx, cy, u, isPlaying, t, beatObj) {
 function drawRoundedCover(cx, top, size, isPlaying) {
   const x = cx - size * 0.5;
   const r = Math.max(10, size * 0.08);
+  const tRgb = activeTheme.rgb.join(',');
   ctx.save();
-  ctx.shadowColor = isPlaying ? '#ff8a3d' : '#334155';
+  ctx.shadowColor = isPlaying ? activeTheme.primary : '#334155';
   ctx.shadowBlur = isPlaying ? 18 : 6;
   ctx.beginPath();
   ctx.moveTo(x + r, top);
@@ -1307,7 +1312,7 @@ function drawRoundedCover(cx, top, size, isPlaying) {
   ctx.clip();
   ctx.drawImage(coverImg, x, top, size, size);
   ctx.restore();
-  ctx.strokeStyle = isPlaying ? 'rgba(255,138,61,0.65)' : 'rgba(148,163,184,0.3)';
+  ctx.strokeStyle = isPlaying ? `rgba(${tRgb},0.65)` : 'rgba(148,163,184,0.3)';
   ctx.lineWidth = 1.5;
   ctx.stroke();
   ctx.restore();
@@ -1316,8 +1321,9 @@ function drawRoundedCover(cx, top, size, isPlaying) {
 function drawMusicIcon(type, cx, cy, s, primary) {
   ctx.save();
   if (primary) {
-    ctx.fillStyle = 'rgba(255,255,255,0.06)';
-    ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+    const tRgb = activeTheme.rgb.join(',');
+    ctx.fillStyle = `rgba(${tRgb},0.12)`;
+    ctx.strokeStyle = `rgba(${tRgb},0.48)`;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.arc(cx, cy, s * 1.45, 0, Math.PI * 2);
@@ -1401,7 +1407,7 @@ function drawTopLyrics(M, elapsed, W, H, driftX, driftY, t) {
 
   ctx.globalAlpha = 0.25 + 0.75 * ease;
   ctx.font = '600 16px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-  ctx.fillStyle = '#fef3c7';
+  ctx.fillStyle = activeTheme.soft;
   ctx.fillText(wrapVoiceLines(curTxt, maxW, 1)[0] || '', cx, topY + slideY);
 
   if (nextTxt) {
@@ -1458,10 +1464,13 @@ function drawMusicStage(t) {
     const centerY = hasLyrics ? (safeTop + H - 10) * 0.5 : H * 0.5;
     let y = Math.max(safeTop + 10, centerY - blockH * 0.5 + 7) + driftY;
 
+    const tPrimary = activeTheme.primary;
+    const tA2 = `rgb(${activeTheme.a2Rgb.join(',')})`;
+    const tTrack = `rgba(${activeTheme.rgb.join(',')}, 0.18)`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.font = '700 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-    ctx.fillStyle = isPlaying ? '#ff8a3d' : '#94a3b8';
+    ctx.fillStyle = isPlaying ? tPrimary : '#94a3b8';
     const qInfo = M.queue_len ? `  ${M.index || 1} / ${M.queue_len}` : '';
     ctx.fillText((isPlaying ? '♪ NOW PLAYING' : '⏸ PAUSED') + qInfo, rx, y);
 
@@ -1478,7 +1487,7 @@ function drawMusicStage(t) {
     ctx.fillText(subLines[0] || '', rx, y);
     y += 28;
 
-    // 18 根律动频谱柱（真实 FFT 频段实时映射，低频在左、人声在中、高频在右）
+    // 18 根律动频谱柱（跟随当前主题色双色映射，低频在左、人声在中、高频在右）
     const bars = 18;
     const gap = 4;
     const bw = Math.max(6, Math.floor((rw - (bars - 1) * gap) / bars));
@@ -1486,15 +1495,15 @@ function drawMusicStage(t) {
     const barVals = getBarHeights(bars, t, isPlaying, beatObj);
     for (let i = 0; i < bars; i++) {
       const bh = Math.max(4, maxBh * barVals[i]);
-      ctx.fillStyle = i % 3 === 0 ? '#29e3ff' : '#ff8a3d';
+      ctx.fillStyle = i % 3 === 0 ? tA2 : tPrimary;
       ctx.fillRect(rx + i * (bw + gap), baseY - bh, bw, bh);
     }
     y = baseY + 22;
 
     // 进度条
-    ctx.fillStyle = '#1e293b';
+    ctx.fillStyle = tTrack;
     ctx.fillRect(rx, y, rw, 4);
-    ctx.fillStyle = '#ff8a3d';
+    ctx.fillStyle = tPrimary;
     ctx.fillRect(rx, y, rw * ratio, 4);
     ctx.fillStyle = '#94a3b8';
     ctx.font = '500 12px ui-monospace, SFMono-Regular, monospace';
@@ -1534,10 +1543,13 @@ function drawMusicStage(t) {
     const rx = (W - rw) * 0.5 + driftX;
     let y = H * 0.48 + driftY;
 
+    const tPrimary = activeTheme.primary;
+    const tA2 = `rgb(${activeTheme.a2Rgb.join(',')})`;
+    const tTrack = `rgba(${activeTheme.rgb.join(',')}, 0.18)`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.font = '700 13px -apple-system, sans-serif';
-    ctx.fillStyle = isPlaying ? '#ff8a3d' : '#94a3b8';
+    ctx.fillStyle = isPlaying ? tPrimary : '#94a3b8';
     const qInfo = M.queue_len ? `  ${M.index || 1} / ${M.queue_len}` : '';
     ctx.fillText((isPlaying ? '♪ NOW PLAYING' : '⏸ PAUSED') + qInfo, W * 0.5 + driftX, y);
 
@@ -1562,14 +1574,14 @@ function drawMusicStage(t) {
     const barVals = getBarHeights(bars, t, isPlaying, beatObj);
     for (let i = 0; i < bars; i++) {
       const bh = Math.max(4, maxBh * barVals[i]);
-      ctx.fillStyle = i % 3 === 0 ? '#29e3ff' : '#ff8a3d';
+      ctx.fillStyle = i % 3 === 0 ? tA2 : tPrimary;
       ctx.fillRect(rx + i * (bw + gap), baseY - bh, bw, bh);
     }
     y = baseY + 22;
 
-    ctx.fillStyle = '#1e293b';
+    ctx.fillStyle = tTrack;
     ctx.fillRect(rx, y, rw, 4);
-    ctx.fillStyle = '#ff8a3d';
+    ctx.fillStyle = tPrimary;
     ctx.fillRect(rx, y, rw * ratio, 4);
     ctx.fillStyle = '#94a3b8';
     ctx.font = '500 12px ui-monospace, monospace';
@@ -2314,19 +2326,21 @@ function drawDictationPill(t) {
   const textW = ctx.measureText(text).width;
   const pw = Math.min(W - 80, Math.max(138, textW + 52));
   const ph = 30;
-  const px = (W - pw) * 0.5;
   const volVisible = t < sysVol.showUntil;
-  const py = volVisible ? 56 : 14;
+  const onMusicStage = isMusicStageActive();
+  let px = (W - pw) * 0.5;
+  let py = volVisible ? 56 : 14;
+  if (onMusicStage) {
+    // 播歌页顶部正中是歌词区，将聆听胶囊移至底部（横屏对齐左栏封面正下方，竖屏底部居中）
+    py = H - ph - 14;
+    if (W >= H) {
+      px = Math.max(16, Math.min(W * 0.45 - pw, W * 0.25 - pw * 0.5));
+    }
+  }
 
-  ctx.globalAlpha = 0.98;
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
-  ctx.shadowBlur = 14;
-  ctx.fillStyle = '#0a0a10';
-  roundRect(px, py, pw, ph, ph * 0.5);
-  ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = 'rgba(251, 146, 60, 0.62)';
-  ctx.lineWidth = 1.2;
+  ctx.globalAlpha = 0.96;
+  ctx.strokeStyle = 'rgba(251, 146, 60, 0.45)';
+  ctx.lineWidth = 1.1;
   roundRect(px, py, pw, ph, ph * 0.5);
   ctx.stroke();
 
@@ -2349,6 +2363,8 @@ function drawDictationPill(t) {
     ctx.fill();
   }
 
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+  ctx.shadowBlur = 6;
   ctx.fillStyle = '#ffedd5';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
@@ -2514,7 +2530,6 @@ let crtBlinkAt = 0, crtNextBlink = 2800;
 let crtSlapAt = -9999;
 let crtSignalBad = forceCrtSnow;
 let crtNextGlitchAt = performance.now() + 38000;
-let crtSmackToastUntil = 0;
 
 function slapCrtTv(now) {
   crtSlapAt = now;
@@ -2523,7 +2538,6 @@ function slapCrtTv(now) {
   if (crtSignalBad) {
     crtSignalBad = false;
     crtNextGlitchAt = now + 45000 + Math.random() * 35000;
-    crtSmackToastUntil = now + 1800;
   } else {
     crtSwitchAt = now;
   }
@@ -3089,27 +3103,11 @@ function drawCrtVideoStage(t) {
       ctx.fillRect(sx, sy, sw, 1.8);
     }
     if (crtSignalBad) {
-      // 经典老电视横向同步撕裂条 + 底部微提示“拍一拍电视顶”
+      // 经典老电视横向同步撕裂条
       const tearY = ty + ((t * 0.14) % th);
       ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
       ctx.fillRect(tx, tearY, tw, 4);
-      ctx.fillStyle = 'rgba(253, 224, 184, 0.72)';
-      ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('信号雪花 · 拍一下电视机顶试试', crtCx, ty + th - 14);
     }
-    ctx.restore();
-  }
-  if (t < crtSmackToastUntil) {
-    const tf = Math.min(1, (crtSmackToastUntil - t) / 450);
-    ctx.save();
-    ctx.globalAlpha = 0.88 * tf;
-    ctx.fillStyle = '#4ade80';
-    ctx.shadowColor = '#22c55e';
-    ctx.shadowBlur = 8;
-    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('啪！信号好啦 ✓', crtCx, ty + th - 14);
     ctx.restore();
   }
 

@@ -858,7 +858,29 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
         return None;
     }
 
-    // 1. Meeting / voice-call / streaming apps -> "meeting" (ON AIR DND stage)
+    // 1. Voice-input / dictation / transcription apps -> "dictation"
+    // Checked before meeting_rules so "微信输入法" never collides with "微信" (WeChat call).
+    let dictation_rules: &[(&[&str], &str)] = &[
+        (&["wetype", "微信输入法", "微信輸入法"], "微信输入法"),
+        (&["dictationim", "corespeechd", "textinputhost"], "系统听写"),
+        (&["wispr"], "Wispr Flow"),
+        (&["typeless"], "Typeless"),
+        (&["superwhisper"], "Superwhisper"),
+        (&["macwhisper"], "MacWhisper"),
+        (&["spokenly"], "Spokenly"),
+        (&["capswriter"], "CapsWriter"),
+        (&["voiceink"], "VoiceInk"),
+        (&["aquavoice", "aqua voice"], "Aqua Voice"),
+        (&["sogou", "搜狗"], "搜狗语音"),
+        (&["ifly", "讯飞"], "讯飞语音"),
+    ];
+    for (keys, label) in dictation_rules {
+        if keys.iter().any(|k| low.contains(k)) {
+            return Some(("dictation", label));
+        }
+    }
+
+    // 2. Meeting / voice-call / streaming apps -> "meeting" (ON AIR DND stage)
     let meeting_rules: &[(&[&str], &str)] = &[
         (&["wemeet", "tencentmeeting", "腾讯会议"], "腾讯会议"),
         (&["cpthost", "zoom.us", "zoom"], "Zoom"),
@@ -878,28 +900,123 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
         }
     }
 
-    // 2. Voice-input / dictation / transcription apps -> "dictation"
-    let dictation_rules: &[(&[&str], &str)] = &[
-        (&["dictationim", "corespeechd", "textinputhost"], "系统听写"),
-        (&["wispr"], "Wispr Flow"),
-        (&["typeless"], "Typeless"),
-        (&["superwhisper"], "Superwhisper"),
-        (&["macwhisper"], "MacWhisper"),
-        (&["spokenly"], "Spokenly"),
-        (&["capswriter"], "CapsWriter"),
-        (&["voiceink"], "VoiceInk"),
-        (&["aquavoice", "aqua voice"], "Aqua Voice"),
-        (&["wetype", "微信输入法"], "微信输入法"),
-        (&["sogou", "搜狗"], "搜狗语音"),
-        (&["ifly", "讯飞"], "讯飞语音"),
-    ];
-    for (keys, label) in dictation_rules {
-        if keys.iter().any(|k| low.contains(k)) {
-            return Some(("dictation", label));
-        }
+    Some(("dictation", "语音输入"))
+}
+
+/// Native macOS WeType (微信输入法) voice-input floating window detector.
+/// Mirrors legacy dictation_watch.swift without needing an external helper binary:
+/// checks on-screen windows owned by WeType/微信输入法 when either the window title
+/// indicates voice mode or no keyboard keyDown happened in the last 0.85s.
+#[cfg(target_os = "macos")]
+fn macos_wetype_voice_active() -> bool {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+        fn CGEventSourceSecondsSinceLastEventType(source_state_id: i32, event_type: u32) -> f64;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
     }
 
-    Some(("dictation", "语音输入"))
+    const K_CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_EVENT_KEY_DOWN: u32 = 10;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    unsafe {
+        let since_key = CGEventSourceSecondsSinceLastEventType(0, K_CG_EVENT_KEY_DOWN);
+        let arr = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_ON_SCREEN_ONLY, 0);
+        if arr.is_null() {
+            return false;
+        }
+        let k_owner = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowOwnerName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let k_name = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+
+        let mut active = false;
+        let count = CFArrayGetCount(arr);
+        let mut buf = [0i8; 256];
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr, i);
+            if dict.is_null() {
+                continue;
+            }
+            let owner_ref = CFDictionaryGetValue(dict, k_owner);
+            if owner_ref.is_null() {
+                continue;
+            }
+            if !CFStringGetCString(
+                owner_ref,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) {
+                continue;
+            }
+            let owner = CStr::from_ptr(buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .to_lowercase();
+            if owner.contains("wetype")
+                || owner.contains("微信输入法")
+                || owner.contains("微信輸入法")
+            {
+                let mut wname = String::new();
+                let name_ref = CFDictionaryGetValue(dict, k_name);
+                if !name_ref.is_null()
+                    && CFStringGetCString(
+                        name_ref,
+                        buf.as_mut_ptr() as *mut c_char,
+                        buf.len() as isize,
+                        K_CF_STRING_ENCODING_UTF8,
+                    )
+                {
+                    wname = CStr::from_ptr(buf.as_ptr() as *const c_char)
+                        .to_string_lossy()
+                        .to_lowercase();
+                }
+                if wname.contains("语音")
+                    || wname.contains("voice")
+                    || wname.contains("dictat")
+                    || since_key > 0.85
+                {
+                    active = true;
+                    break;
+                }
+            }
+        }
+
+        if !k_owner.is_null() {
+            CFRelease(k_owner);
+        }
+        if !k_name.is_null() {
+            CFRelease(k_name);
+        }
+        CFRelease(arr);
+        active
+    }
 }
 
 /// Query macOS CoreAudio per-process input status (`kAudioHardwarePropertyProcessObjectList` +
@@ -2126,9 +2243,17 @@ pub fn spawn_media_watchers(state: AppState) {
             let flags0 = unsafe { CGEventSourceFlagsState(0) };
             let flags1 = unsafe { CGEventSourceFlagsState(1) };
             let fn_held = ((flags0 | flags1) & MASK_SECONDARY_FN) != 0;
-            let wt_voice = fs::read_to_string("/tmp/wetype_voice")
-                .map(|s| s.trim() == "1")
+            let wt_file_fresh = fs::metadata("/tmp/wetype_voice")
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|e| e.as_secs_f64() < 10.0)
                 .unwrap_or(false);
+            let wt_voice = macos_wetype_voice_active()
+                || (wt_file_fresh
+                    && fs::read_to_string("/tmp/wetype_voice")
+                        .map(|s| s.trim() == "1")
+                        .unwrap_or(false));
 
             let (mode, app, mic_in_use) = if let Some((m, a)) = macos_active_input_process() {
                 (m, a, true)

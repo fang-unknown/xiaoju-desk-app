@@ -69,26 +69,81 @@ class DesktopDiscovery(
         }
     }
 
+    private val usbProbeRunning = AtomicBoolean(false)
+    private var usbProbeThread: Thread? = null
+
     fun start() {
-        val mgr = nsdManager ?: return
-        if (!running.compareAndSet(false, true)) return
-        try {
-            mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
-        } catch (_: Exception) {
-            running.set(false)
+        val mgr = nsdManager
+        if (mgr != null && running.compareAndSet(false, true)) {
+            try {
+                mgr.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            } catch (_: Exception) {
+                running.set(false)
+            }
         }
+        startUsbLoopbackProbe()
     }
 
     fun stop() {
-        val mgr = nsdManager ?: return
-        if (!running.compareAndSet(true, false)) return
-        try {
-            mgr.stopServiceDiscovery(discoveryListener)
+        val mgr = nsdManager
+        if (mgr != null && running.compareAndSet(true, false)) {
+            try {
+                mgr.stopServiceDiscovery(discoveryListener)
+            } catch (_: Exception) {
+            }
+        }
+        usbProbeRunning.set(false)
+        usbProbeThread?.interrupt()
+        usbProbeThread = null
+    }
+
+    private fun startUsbLoopbackProbe() {
+        if (!usbProbeRunning.compareAndSet(false, true)) return
+        usbProbeThread = Thread {
+            val scheme = "http"
+            val loopbackHost = "127.0.0.1"
+            val usbUrl = "$scheme://$loopbackHost:$DEFAULT_PORT"
+            var usbConnected = false
+            while (usbProbeRunning.get()) {
+                if (activeServiceName == null) {
+                    val reachable = probeStatus("$usbUrl/api/status")
+                    if (reachable && !usbConnected) {
+                        usbConnected = true
+                        onDesktopFound(usbUrl)
+                    } else if (!reachable && usbConnected) {
+                        usbConnected = false
+                        onDesktopLost()
+                    }
+                }
+                try {
+                    Thread.sleep(3000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun probeStatus(urlStr: String): Boolean {
+        return try {
+            val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 600
+                readTimeout = 600
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            code in 200..299
         } catch (_: Exception) {
+            false
         }
     }
 
     companion object {
         const val SERVICE_TYPE = "_xiaoju-desk._tcp."
+        const val DEFAULT_PORT = 8089
     }
 }
