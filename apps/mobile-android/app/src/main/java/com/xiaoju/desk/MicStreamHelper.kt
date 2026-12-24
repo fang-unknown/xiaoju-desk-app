@@ -33,7 +33,7 @@ class MicStreamHelper(
         if (!running.compareAndSet(false, true)) return true
 
         val sampleRate = 16000
-        val chunkBytes = 6400 // 200ms of 16kHz 16-bit mono PCM
+        val chunkBytes = 3200 // 100ms of 16kHz 16-bit mono PCM (aligns with desktop KWS frame)
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -111,10 +111,10 @@ class MicStreamHelper(
             conn.outputStream.use { os ->
                 os.write(data, 0, length)
             }
-            conn.responseCode
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            stream?.use { it.readBytes() }
         } catch (_: Exception) {
-        } finally {
-            conn?.disconnect()
         }
     }
 }

@@ -214,6 +214,28 @@
             Object.assign(window.M, msg.data);
           } else if (msg.type === 'agent_busy' && typeof window.P === 'object') {
             window.P.agent_busy = msg.data;
+          } else if (msg.type === 'agent_log' && typeof window.pushAgentHudLog === 'function') {
+            window.pushAgentHudLog(msg.data);
+          } else if (msg.type === 'pomodoro' && typeof window.D === 'object') {
+            window.D.pomodoro = msg.data;
+          } else if (msg.type === 'theme_color' && typeof window.applyThemeColor === 'function') {
+            window.applyThemeColor(msg.data?.color || msg.data);
+          } else if (msg.type === 'sensing' && typeof window.onSensingUpdate === 'function') {
+            window.onSensingUpdate(msg.data);
+          } else if (msg.type === 'system_volume' && typeof window.onSystemVolumeUpdate === 'function') {
+            window.onSystemVolumeUpdate(msg.data);
+          } else if (msg.type === 'mic_activity' && typeof window.onMicActivityUpdate === 'function') {
+            window.onMicActivityUpdate(msg.data);
+          } else if (msg.type === 'foreground_app' && typeof window.onForegroundAppUpdate === 'function') {
+            window.onForegroundAppUpdate(msg.data);
+          } else if (msg.type === 'screen_lock' && typeof window.onScreenLockUpdate === 'function') {
+            window.onScreenLockUpdate(msg.data);
+          } else if (msg.type === 'focus_mode' && typeof window.onFocusModeUpdate === 'function') {
+            window.onFocusModeUpdate(msg.data);
+          } else if (msg.type === 'power_net' && typeof window.onPowerNetUpdate === 'function') {
+            window.onPowerNetUpdate(msg.data);
+          } else if (msg.type === 'peripheral_event' && typeof window.onPeripheralEvent === 'function') {
+            window.onPeripheralEvent(msg.data);
           } else if (msg.type === 'approval' && typeof window.P === 'object') {
             window.P.approval = msg.data;
             if (msg.data) window.XiaoJuBridge?.haptic('heavy');
@@ -286,6 +308,60 @@
     },
     stopMicStream() {
       try { window.XiaoJuNative?.stopMicStream?.(); } catch (_) {}
+    },
+    setManualDesktopUrl(url) {
+      const clean = String(url || '').trim().replace(/\/+$/, '');
+      if (window.XiaoJuNative && typeof window.XiaoJuNative.setManualDesktopUrl === 'function') {
+        try { window.XiaoJuNative.setManualDesktopUrl(clean); } catch (_) {}
+        return;
+      }
+      if (clean) {
+        this.onModeChange('paired', clean);
+      } else {
+        this.onModeChange('standalone', '');
+      }
+    },
+    speakText(text) {
+      const clean = String(text || '').trim();
+      if (!clean) return;
+      if (window.XiaoJuNative && typeof window.XiaoJuNative.speakText === 'function') {
+        try { window.XiaoJuNative.speakText(clean); return; } catch (_) {}
+      }
+      if (typeof window.speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined') {
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(clean);
+          u.lang = 'zh-CN';
+          window.speechSynthesis.speak(u);
+        } catch (_) {}
+      }
+    },
+    getDeviceInfo() {
+      if (window.XiaoJuNative && typeof window.XiaoJuNative.getDeviceInfo === 'function') {
+        try {
+          return JSON.parse(window.XiaoJuNative.getDeviceInfo() || '{}');
+        } catch (_) {}
+      }
+      return null;
+    },
+    hasNotificationAccess() {
+      try {
+        return Boolean(window.XiaoJuNative?.hasNotificationAccess?.());
+      } catch (_) {
+        return false;
+      }
+    },
+    openNotificationAccessSettings() {
+      try {
+        window.XiaoJuNative?.openNotificationAccessSettings?.();
+      } catch (_) {}
+    },
+    sendMediaControl(action) {
+      try {
+        return Boolean(window.XiaoJuNative?.sendMediaControl?.(String(action || '')));
+      } catch (_) {
+        return false;
+      }
     },
   };
 })();

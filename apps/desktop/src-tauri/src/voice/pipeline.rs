@@ -80,29 +80,48 @@ pub fn parse_voice_intent(utterance: &str, has_pending_approval: bool) -> VoiceI
     VoiceIntent::StatusQuery
 }
 
-async fn speak_with_system_tts(text: &str, cfg: &VoiceConfig) {
+pub async fn speak_with_system_tts(text: &str, cfg: &VoiceConfig) {
     if text.trim().is_empty() {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        if cfg.tts_engine == "macos_say" || cfg.tts_engine.is_empty() {
-            let voice = if cfg.tts_voice.trim().is_empty() {
-                "Tingting"
-            } else {
-                cfg.tts_voice.trim()
-            };
-            let _ = Command::new("/usr/bin/say")
-                .args(["-v", voice, text])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+    let engine = cfg.tts_engine.trim();
+    if engine.is_empty() || engine == "edge_tts" {
+        let voice = if cfg.tts_voice.trim().is_empty() || !cfg.tts_voice.contains('-') {
+            "zh-CN-XiaoxiaoNeural"
+        } else {
+            cfg.tts_voice.trim()
+        };
+        if crate::voice::edge_tts::speak_edge_tts(text, voice).await.is_ok() {
+            return;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = cfg;
+        let voice = if cfg.tts_voice.trim().is_empty() || cfg.tts_voice.contains('-') {
+            "Tingting"
+        } else {
+            cfg.tts_voice.trim()
+        };
+        let _ = Command::new("/usr/bin/say")
+            .args(["-v", voice, text])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let safe = text.replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak('{}');",
+            safe
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     }
 }
 
@@ -209,6 +228,7 @@ pub async fn handle_voice_utterance_ex(
         last_reply: reply.clone(),
         followup_remaining_sec: window_sec,
         models_ready,
+        mic_level: state.get_mic_level(),
         ts: now_secs(),
     };
     state.set_voice_state(vs.clone());

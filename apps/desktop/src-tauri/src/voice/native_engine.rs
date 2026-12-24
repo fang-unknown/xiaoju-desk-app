@@ -1,0 +1,851 @@
+#[cfg(has_native_sherpa)]
+mod imp {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use pinyin::ToPinyin;
+    use std::collections::HashSet;
+    use std::ffi::{c_char, c_float, c_int, c_void, CStr, CString};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    use crate::state::{now_secs, AppState};
+    use crate::voice::model_manager::{are_core_models_ready, models_root_dir};
+
+    const SAMPLE_RATE: usize = 16000;
+    const CHUNK_SAMPLES: usize = 1600; // 100ms @ 16kHz
+
+    const INITIALS: &[&str] = &[
+        "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x",
+        "r", "z", "c", "s", "y", "w",
+    ];
+
+    extern "C" {
+        fn xj_kws_create(
+            tokens: *const c_char,
+            encoder: *const c_char,
+            decoder: *const c_char,
+            joiner: *const c_char,
+            keywords_file: *const c_char,
+            num_threads: c_int,
+            keywords_score: c_float,
+            keywords_threshold: c_float,
+        ) -> *mut c_void;
+        fn xj_kws_feed(
+            handle: *mut c_void,
+            samples: *const c_float,
+            n: c_int,
+            out_buf: *mut c_char,
+            out_cap: c_int,
+        ) -> c_int;
+        fn xj_kws_reset(handle: *mut c_void);
+        fn xj_kws_destroy(handle: *mut c_void);
+
+        fn xj_asr_create(
+            tokens: *const c_char,
+            model: *const c_char,
+            num_threads: c_int,
+        ) -> *mut c_void;
+        fn xj_asr_decode(
+            handle: *mut c_void,
+            samples: *const c_float,
+            n: c_int,
+            out_buf: *mut c_char,
+            out_cap: c_int,
+        ) -> c_int;
+        fn xj_asr_destroy(handle: *mut c_void);
+    }
+
+    fn stop_flag_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+        static SLOT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn remote_tx_slot() -> &'static Mutex<Option<mpsc::SyncSender<Vec<f32>>>> {
+        static SLOT: OnceLock<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    static LAST_REMOTE_PCM_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn is_remote_mic_active() -> bool {
+        let last = LAST_REMOTE_PCM_MS.load(Ordering::Relaxed);
+        last > 0 && now_epoch_ms().saturating_sub(last) < 2000
+    }
+
+    /// Feed 16kHz / 16-bit signed LE mono PCM from a paired mobile app directly into
+    /// the native Sherpa-ONNX KWS + SenseVoice pipeline.
+    pub fn push_remote_pcm_le(bytes: &[u8]) -> bool {
+        if bytes.len() < 2 {
+            return false;
+        }
+        let tx = match remote_tx_slot().lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return false,
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        let mut samples = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]);
+            samples.push(s as f32 / 32768.0);
+        }
+        LAST_REMOTE_PCM_MS.store(now_epoch_ms(), Ordering::Relaxed);
+        for slice in samples.chunks(CHUNK_SAMPLES) {
+            if !slice.is_empty() {
+                let _ = tx.try_send(slice.to_vec());
+            }
+        }
+        true
+    }
+
+    fn log_line(msg: &str) {
+        if let Some(home) = dirs::home_dir() {
+            let p = home.join(".xiaoju-desk/runtime/voice_native.log");
+            if let Some(par) = p.parent() {
+                let _ = fs::create_dir_all(par);
+            }
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
+                use std::io::Write;
+                let _ = writeln!(f, "[voice_native] {}", msg);
+            }
+        }
+    }
+
+    /// Pure-Rust cross-platform Mandarin -> tone-marked pinyin converter (works on macOS, Windows, Linux).
+    fn mandarin_to_pinyin_tones(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for ch in text.chars() {
+            if let Some(py) = ch.to_pinyin() {
+                out.push(py.with_tone().to_lowercase());
+            } else if ch.is_ascii_alphabetic() {
+                out.push(ch.to_ascii_lowercase().to_string());
+            }
+        }
+        out
+    }
+
+    fn load_tokens(path: &Path) -> HashSet<String> {
+        let mut set = HashSet::new();
+        if let Ok(txt) = fs::read_to_string(path) {
+            for line in txt.lines() {
+                if let Some(tok) = line.split_whitespace().next() {
+                    set.insert(tok.to_string());
+                }
+            }
+        }
+        set
+    }
+
+    fn split_syllable(syl: &str, tokens: &HashSet<String>) -> Vec<String> {
+        let cleaned: String = syl.chars().filter(|c| c.is_alphabetic()).collect();
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        if tokens.contains(&cleaned) {
+            return vec![cleaned];
+        }
+        for &ini in INITIALS {
+            if let Some(fin) = cleaned.strip_prefix(ini) {
+                if !fin.is_empty() && tokens.contains(ini) && tokens.contains(fin) {
+                    return vec![ini.to_string(), fin.to_string()];
+                }
+            }
+        }
+        vec![cleaned]
+    }
+
+    fn build_keywords_lines(wake_word_raw: &str, tokens_path: &Path) -> Vec<String> {
+        let tokens = load_tokens(tokens_path);
+        let replaced = wake_word_raw
+            .replace('，', ",")
+            .replace('/', ",")
+            .replace('|', ",")
+            .replace('\n', ",");
+        let mut words: Vec<String> = Vec::new();
+        for item in replaced.split(',') {
+            let w = item.trim();
+            if !w.is_empty() && !words.iter().any(|x| x == w) {
+                words.push(w.to_string());
+            }
+        }
+        if words.is_empty() {
+            words.push("小橘".into());
+        }
+
+        let mut lines = Vec::new();
+        for word in &words {
+            let pys = mandarin_to_pinyin_tones(word);
+            let mut toks = Vec::new();
+            for p in pys {
+                toks.extend(split_syllable(&p, &tokens));
+            }
+            let valid: Vec<String> = toks.into_iter().filter(|t| tokens.contains(t)).collect();
+            if !valid.is_empty() {
+                lines.push(format!("{} @{}", valid.join(" "), word));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("x iǎo j ú @小橘".into());
+        }
+        lines
+    }
+
+    fn find_model_file(dir: &Path, predicates: &[&dyn Fn(&str) -> bool]) -> Option<PathBuf> {
+        if !dir.is_dir() {
+            return None;
+        }
+        let mut dirs_to_scan = vec![dir.to_path_buf()];
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    dirs_to_scan.push(p);
+                }
+            }
+        }
+        for pred in predicates {
+            for d in &dirs_to_scan {
+                if let Ok(rd) = fs::read_dir(d) {
+                    let mut matches: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|s| pred(s))
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    matches.sort();
+                    if let Some(first) = matches.into_iter().next() {
+                        return Some(first);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn chunk_rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = samples.iter().map(|v| v * v).sum();
+        (sum / samples.len() as f32).sqrt()
+    }
+
+    /// Cross-platform soft wake chime synthesized in memory via rodio (no OS sound files required).
+    fn play_chime() {
+        std::thread::spawn(|| {
+            use rodio::Source;
+            let Ok((_stream, handle)) = rodio::OutputStream::try_default() else {
+                return;
+            };
+            let Ok(sink) = rodio::Sink::try_new(&handle) else {
+                return;
+            };
+            let tone1 = rodio::source::SineWave::new(880.0)
+                .take_duration(Duration::from_millis(90))
+                .amplify(0.18);
+            let tone2 = rodio::source::SineWave::new(1174.66)
+                .take_duration(Duration::from_millis(120))
+                .amplify(0.16);
+            sink.append(tone1);
+            sink.append(tone2);
+            sink.sleep_until_end();
+        });
+    }
+
+    fn clean_transcript(raw: &str, wake_words: &[String]) -> String {
+        let mut t = raw.trim().to_string();
+        for w in wake_words {
+            if let Some(rest) = t.strip_prefix(w.as_str()) {
+                t = rest
+                    .trim_start_matches([' ', '，', ',', '。', '！', '!', '？', '?', '、', '…', '.'])
+                    .to_string();
+            }
+        }
+        let cleaned = t
+            .trim_matches([
+                ' ', '\t', '\r', '\n', '，', ',', '。', '！', '!', '？', '?', '、', '…', '.', '~',
+                '～', '-', '—',
+            ])
+            .to_string();
+        let has_content = cleaned
+            .chars()
+            .any(|ch| ch.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        if has_content {
+            cleaned
+        } else {
+            String::new()
+        }
+    }
+
+    fn set_phase(state: &AppState, status: &str, transcript: &str, last_reply: Option<&str>) {
+        let mut vs = state.get_voice_state();
+        vs.models_ready = true;
+        vs.status = status.to_string();
+        if !transcript.is_empty() || status == "listening_kws" {
+            vs.last_transcript = transcript.to_string();
+        }
+        if let Some(rep) = last_reply {
+            vs.last_reply = rep.to_string();
+        }
+        vs.ts = now_secs();
+        state.set_voice_state(vs);
+    }
+
+    fn recv_chunk(rx: &mpsc::Receiver<Vec<f32>>, stop: &AtomicBool) -> Option<Vec<f32>> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(v) => return Some(v),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    fn flush_mic(rx: &mpsc::Receiver<Vec<f32>>, stop: &AtomicBool, dur_sec: f32) -> f32 {
+        let chunks = ((dur_sec / 0.1).round() as usize).max(1);
+        let mut vals = Vec::with_capacity(chunks);
+        for _ in 0..chunks {
+            let Some(s) = recv_chunk(rx, stop) else {
+                break;
+            };
+            vals.push(chunk_rms(&s));
+        }
+        if vals.is_empty() {
+            return 0.0;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        vals[vals.len() / 2]
+    }
+
+    fn record_utterance(
+        rx: &mpsc::Receiver<Vec<f32>>,
+        stop: &AtomicBool,
+        noise_floor: f32,
+        max_wait_sec: f32,
+        max_record_sec: f32,
+        silence_end_sec: f32,
+    ) -> Vec<f32> {
+        let threshold = (noise_floor * 2.6 + 0.008).clamp(0.014, 0.08);
+        let mut pre_roll: Vec<Vec<f32>> = Vec::with_capacity(4);
+        let mut captured: Vec<f32> = Vec::new();
+        let mut started = false;
+        let mut waited = 0.0f32;
+        let mut recorded = 0.0f32;
+        let mut silent_dur = 0.0f32;
+
+        while !stop.load(Ordering::Relaxed) {
+            let Some(samples) = recv_chunk(rx, stop) else {
+                return Vec::new();
+            };
+            let rms = chunk_rms(&samples);
+            if !started {
+                pre_roll.push(samples);
+                if pre_roll.len() > 3 {
+                    pre_roll.remove(0);
+                }
+                if rms >= threshold {
+                    started = true;
+                    for pr in pre_roll.drain(..) {
+                        captured.extend_from_slice(&pr);
+                    }
+                    recorded = (captured.len() as f32) / (SAMPLE_RATE as f32);
+                    silent_dur = 0.0;
+                } else {
+                    waited += 0.1;
+                    if waited >= max_wait_sec {
+                        return Vec::new();
+                    }
+                }
+            } else {
+                captured.extend_from_slice(&samples);
+                recorded += 0.1;
+                if rms < threshold * 0.72 {
+                    silent_dur += 0.1;
+                } else {
+                    silent_dur = 0.0;
+                }
+                if silent_dur >= silence_end_sec || recorded >= max_record_sec {
+                    break;
+                }
+            }
+        }
+        captured
+    }
+
+    struct LinearResampler {
+        step: f64,
+        pos: f64,
+        prev_sample: f32,
+        has_prev: bool,
+        out_buf: Vec<f32>,
+    }
+
+    impl LinearResampler {
+        fn new(in_rate: u32, out_rate: u32) -> Self {
+            Self {
+                step: (in_rate as f64) / (out_rate as f64),
+                pos: 0.0,
+                prev_sample: 0.0,
+                has_prev: false,
+                out_buf: Vec::with_capacity(CHUNK_SAMPLES * 2),
+            }
+        }
+
+        fn push_mono(&mut self, mono: &[f32], tx: &mpsc::SyncSender<Vec<f32>>) {
+            if mono.is_empty() {
+                return;
+            }
+            if (self.step - 1.0).abs() < 1e-6 {
+                self.out_buf.extend_from_slice(mono);
+            } else {
+                let mut combined = Vec::with_capacity(mono.len() + 1);
+                if self.has_prev {
+                    combined.push(self.prev_sample);
+                } else {
+                    combined.push(mono[0]);
+                }
+                combined.extend_from_slice(mono);
+                let limit = (combined.len() - 1) as f64;
+                while self.pos < limit {
+                    let idx = self.pos.floor() as usize;
+                    let frac = (self.pos - (idx as f64)) as f32;
+                    let s0 = combined[idx];
+                    let s1 = combined[(idx + 1).min(combined.len() - 1)];
+                    self.out_buf.push(s0 + (s1 - s0) * frac);
+                    self.pos += self.step;
+                }
+                self.pos -= (mono.len()) as f64;
+                if self.pos < 0.0 {
+                    self.pos = 0.0;
+                }
+                self.prev_sample = *mono.last().unwrap();
+                self.has_prev = true;
+            }
+
+            while self.out_buf.len() >= CHUNK_SAMPLES {
+                let chunk: Vec<f32> = self.out_buf.drain(..CHUNK_SAMPLES).collect();
+                if !is_remote_mic_active() {
+                    let _ = tx.try_send(chunk);
+                }
+            }
+        }
+    }
+
+    fn build_cpal_stream(
+        tx: mpsc::SyncSender<Vec<f32>>,
+    ) -> Result<(cpal::Stream, String, u32, u16), String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or_else(|| "未检测到默认麦克风输入设备".to_string())?;
+        let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("读取麦克风配置失败: {}", e))?;
+        let in_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        let sample_fmt = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+
+        let err_fn = |err| {
+            log_line(&format!("cpal stream error: {}", err));
+        };
+
+        let mut resampler = LinearResampler::new(in_rate, SAMPLE_RATE as u32);
+        let ch = channels as usize;
+
+        let stream = match sample_fmt {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    let mut mono = Vec::with_capacity(data.len() / ch.max(1));
+                    for frame in data.chunks(ch.max(1)) {
+                        let avg = frame.iter().copied().sum::<f32>() / (frame.len() as f32);
+                        mono.push(avg);
+                    }
+                    resampler.push_mono(&mono, &tx);
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    let mut mono = Vec::with_capacity(data.len() / ch.max(1));
+                    for frame in data.chunks(ch.max(1)) {
+                        let avg = frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>()
+                            / (frame.len() as f32);
+                        mono.push(avg);
+                    }
+                    resampler.push_mono(&mono, &tx);
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    let mut mono = Vec::with_capacity(data.len() / ch.max(1));
+                    for frame in data.chunks(ch.max(1)) {
+                        let avg = frame
+                            .iter()
+                            .map(|&v| (v as f32 / 32768.0) - 1.0)
+                            .sum::<f32>()
+                            / (frame.len() as f32);
+                        mono.push(avg);
+                    }
+                    resampler.push_mono(&mono, &tx);
+                },
+                err_fn,
+                None,
+            ),
+            other => return Err(format!("不支持的麦克风采样格式: {:?}", other)),
+        }
+        .map_err(|e| format!("打开麦克风输入流失败: {}", e))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("启动麦克风采集失败: {}", e))?;
+        Ok((stream, dev_name, in_rate, channels))
+    }
+
+    pub fn stop_native_voice() {
+        if let Ok(mut guard) = stop_flag_slot().lock() {
+            if let Some(flag) = guard.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut guard) = remote_tx_slot().lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn restart_native_voice(state: AppState) {
+        stop_native_voice();
+
+        if !are_core_models_ready() {
+            let mut vs = state.get_voice_state();
+            vs.models_ready = false;
+            vs.status = "idle".into();
+            vs.ts = now_secs();
+            state.set_voice_state(vs);
+            return;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = stop_flag_slot().lock() {
+            *guard = Some(stop.clone());
+        }
+
+        let cfg = crate::config::load_config().voice;
+        let wake_word_raw = if cfg.wake_word.trim().is_empty() {
+            "小橘".to_string()
+        } else {
+            cfg.wake_word.trim().to_string()
+        };
+        let followup_sec = cfg.followup_window_sec.clamp(3, 15) as f32;
+        let models_dir = models_root_dir();
+
+        std::thread::spawn(move || {
+            let kws_dir = models_dir.join("kws-wenetspeech-3.3m");
+            let asr_dir = models_dir.join("asr-sense-voice-int8");
+
+            let kws_tokens = find_model_file(&kws_dir, &[&|n| n == "tokens.txt"]);
+            let kws_encoder = find_model_file(
+                &kws_dir,
+                &[
+                    &|n| n.starts_with("encoder") && n.ends_with(".int8.onnx"),
+                    &|n| n.starts_with("encoder") && n.ends_with(".onnx"),
+                ],
+            );
+            let kws_decoder = find_model_file(
+                &kws_dir,
+                &[
+                    &|n| n.starts_with("decoder") && n.ends_with(".int8.onnx"),
+                    &|n| n.starts_with("decoder") && n.ends_with(".onnx"),
+                ],
+            );
+            let kws_joiner = find_model_file(
+                &kws_dir,
+                &[
+                    &|n| n.starts_with("joiner") && n.ends_with(".int8.onnx"),
+                    &|n| n.starts_with("joiner") && n.ends_with(".onnx"),
+                ],
+            );
+            let asr_tokens = find_model_file(&asr_dir, &[&|n| n == "tokens.txt"]);
+            let asr_model = find_model_file(
+                &asr_dir,
+                &[&|n| n == "model.int8.onnx", &|n| n == "model.onnx"],
+            );
+
+            let (
+                Some(kws_tokens),
+                Some(kws_encoder),
+                Some(kws_decoder),
+                Some(kws_joiner),
+                Some(asr_tokens),
+                Some(asr_model),
+            ) = (
+                kws_tokens,
+                kws_encoder,
+                kws_decoder,
+                kws_joiner,
+                asr_tokens,
+                asr_model,
+            )
+            else {
+                log_line("KWS or ASR model files incomplete");
+                set_phase(&state, "error", "", Some("离线语音模型文件不完整"));
+                return;
+            };
+
+            let kw_lines = build_keywords_lines(&wake_word_raw, &kws_tokens);
+            let runtime_dir = dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".xiaoju-desk/runtime");
+            let _ = fs::create_dir_all(&runtime_dir);
+            let kw_file = runtime_dir.join("keywords.txt");
+            let _ = fs::write(&kw_file, kw_lines.join("\n") + "\n");
+
+            let c_kws_tokens = CString::new(kws_tokens.to_string_lossy().as_ref()).unwrap();
+            let c_kws_enc = CString::new(kws_encoder.to_string_lossy().as_ref()).unwrap();
+            let c_kws_dec = CString::new(kws_decoder.to_string_lossy().as_ref()).unwrap();
+            let c_kws_join = CString::new(kws_joiner.to_string_lossy().as_ref()).unwrap();
+            let c_kw_file = CString::new(kw_file.to_string_lossy().as_ref()).unwrap();
+
+            let kws_handle = unsafe {
+                xj_kws_create(
+                    c_kws_tokens.as_ptr(),
+                    c_kws_enc.as_ptr(),
+                    c_kws_dec.as_ptr(),
+                    c_kws_join.as_ptr(),
+                    c_kw_file.as_ptr(),
+                    2,
+                    1.8,
+                    0.18,
+                )
+            };
+            if kws_handle.is_null() {
+                log_line("xj_kws_create returned null");
+                set_phase(&state, "error", "", Some("初始化本地唤醒词引擎失败"));
+                return;
+            }
+
+            let c_asr_tokens = CString::new(asr_tokens.to_string_lossy().as_ref()).unwrap();
+            let c_asr_model = CString::new(asr_model.to_string_lossy().as_ref()).unwrap();
+            let asr_handle = unsafe { xj_asr_create(c_asr_tokens.as_ptr(), c_asr_model.as_ptr(), 2) };
+            if asr_handle.is_null() {
+                unsafe { xj_kws_destroy(kws_handle) };
+                log_line("xj_asr_create returned null");
+                set_phase(&state, "error", "", Some("初始化 SenseVoice 离线识别失败"));
+                return;
+            }
+
+            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
+            if let Ok(mut guard) = remote_tx_slot().lock() {
+                *guard = Some(tx.clone());
+            }
+            let (_stream, dev_desc) = match build_cpal_stream(tx) {
+                Ok((stream, dev_name, in_rate, channels)) => (
+                    Some(stream),
+                    format!("local='{}' ({}Hz {}ch) + remote Android mic", dev_name, in_rate, channels),
+                ),
+                Err(e) => {
+                    log_line(&format!(
+                        "No local mic ({}); running in remote Android App mic mode",
+                        e
+                    ));
+                    (None, "remote Android App mic (/api/audio/chunk)".to_string())
+                }
+            };
+
+            let wake_words: Vec<String> = wake_word_raw
+                .replace('，', ",")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            log_line(&format!(
+                "Pure-Rust native voice engine ready! source=[{}] kw={:?}",
+                dev_desc, kw_lines
+            ));
+            set_phase(&state, "listening_kws", "", None);
+
+            let mut noise_floor: f32 = 0.008;
+            let mut diag_chunks = 0u32;
+            let mut diag_peak = 0.0f32;
+            let mut was_ext_busy = false;
+            let mut kw_buf = vec![0u8; 256];
+            let mut asr_buf = vec![0u8; 4096];
+
+            while !stop.load(Ordering::Relaxed) {
+                let Some(samples) = recv_chunk(&rx, &stop) else {
+                    break;
+                };
+                // Suppress local wake-word while user is in a meeting or using external voice input
+                if state.is_external_mic_busy() {
+                    state.set_mic_level(0.0);
+                    if !was_ext_busy {
+                        unsafe { xj_kws_reset(kws_handle) };
+                        was_ext_busy = true;
+                    }
+                    continue;
+                } else if was_ext_busy {
+                    was_ext_busy = false;
+                }
+                let rms = chunk_rms(&samples);
+                state.set_mic_level((rms * 14.0).clamp(0.0, 1.0));
+                if diag_chunks < 20 {
+                    diag_chunks += 1;
+                    if rms > diag_peak {
+                        diag_peak = rms;
+                    }
+                    if diag_chunks == 20 {
+                        log_line(&format!(
+                            "Mic 2s check: peak_rms={:.6} (noise_floor={:.6})",
+                            diag_peak, noise_floor
+                        ));
+                    }
+                }
+                if rms < 0.04 {
+                    noise_floor = noise_floor * 0.96 + rms * 0.04;
+                }
+
+                let hit = unsafe {
+                    xj_kws_feed(
+                        kws_handle,
+                        samples.as_ptr(),
+                        samples.len() as c_int,
+                        kw_buf.as_mut_ptr() as *mut c_char,
+                        kw_buf.len() as c_int,
+                    )
+                };
+                if hit == 0 {
+                    continue;
+                }
+
+                let triggered = unsafe {
+                    CStr::from_ptr(kw_buf.as_ptr() as *const c_char)
+                        .to_string_lossy()
+                        .to_string()
+                };
+                log_line(&format!("Wake word triggered: {}", triggered));
+                unsafe { xj_kws_reset(kws_handle) };
+                play_chime();
+                set_phase(&state, "listening", "我在听，请说…", None);
+                let _ = flush_mic(&rx, &stop, 0.25);
+
+                let mut handle_audio = |audio: &[f32], nf: &mut f32| -> bool {
+                    if audio.len() < (SAMPLE_RATE as f32 * 0.35) as usize {
+                        return false;
+                    }
+                    set_phase(&state, "thinking", "正在识别…", None);
+                    let ok = unsafe {
+                        xj_asr_decode(
+                            asr_handle,
+                            audio.as_ptr(),
+                            audio.len() as c_int,
+                            asr_buf.as_mut_ptr() as *mut c_char,
+                            asr_buf.len() as c_int,
+                        )
+                    };
+                    if ok == 0 {
+                        return false;
+                    }
+                    let raw = unsafe {
+                        CStr::from_ptr(asr_buf.as_ptr() as *const c_char)
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    let transcript = clean_transcript(&raw, &wake_words);
+                    log_line(&format!("ASR raw={:?} cleaned={:?}", raw, transcript));
+                    if transcript.is_empty() {
+                        return false;
+                    }
+                    set_phase(&state, "thinking", &transcript, None);
+
+                    let done = Arc::new(AtomicBool::new(false));
+                    let done_bg = done.clone();
+                    let st_bg = state.clone();
+                    let tx_text = transcript.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::voice::pipeline::handle_voice_utterance_ex(
+                            st_bg, tx_text, true, true,
+                        )
+                        .await;
+                        done_bg.store(true, Ordering::Relaxed);
+                    });
+
+                    while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                        let _ = recv_chunk(&rx, &stop);
+                    }
+                    let post_rms = flush_mic(&rx, &stop, 0.45);
+                    if post_rms > 0.0 {
+                        *nf = (*nf).max(post_rms.min(0.06));
+                    }
+                    true
+                };
+
+                let audio = record_utterance(&rx, &stop, noise_floor, 4.8, 8.5, 1.05);
+                if !audio.is_empty() && handle_audio(&audio, &mut noise_floor) {
+                    while !stop.load(Ordering::Relaxed) {
+                        set_phase(&state, "followup_window", "继续说，我在听…", None);
+                        let fu = record_utterance(&rx, &stop, noise_floor, followup_sec, 8.5, 1.05);
+                        if fu.is_empty() {
+                            break;
+                        }
+                        if !handle_audio(&fu, &mut noise_floor) {
+                            break;
+                        }
+                    }
+                }
+
+                unsafe { xj_kws_reset(kws_handle) };
+                set_phase(&state, "listening_kws", "", None);
+            }
+
+            state.set_mic_level(0.0);
+            if let Ok(mut guard) = remote_tx_slot().lock() {
+                *guard = None;
+            }
+            unsafe {
+                xj_asr_destroy(asr_handle);
+                xj_kws_destroy(kws_handle);
+            }
+            log_line("Pure-Rust native voice engine stopped cleanly");
+        });
+    }
+}
+
+#[cfg(has_native_sherpa)]
+pub use imp::{push_remote_pcm_le, restart_native_voice, stop_native_voice};
+
+#[cfg(not(has_native_sherpa))]
+pub fn push_remote_pcm_le(_bytes: &[u8]) -> bool {
+    false
+}
+
+#[cfg(not(has_native_sherpa))]
+pub fn stop_native_voice() {}
+
+#[cfg(not(has_native_sherpa))]
+pub fn restart_native_voice(_state: crate::state::AppState) {}

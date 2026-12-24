@@ -220,9 +220,26 @@ pub fn spawn_agent_dispatch(
         state.set_followup_hint(FollowupHint {
             active: true,
             app: busy_app.into(),
-            summary,
+            summary: summary.clone(),
             ts: now_secs(),
         });
+
+        let title = match busy_app {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            _ => "Antigravity",
+        };
+        state.push_task_flash(busy_app, title, ok, &summary);
+        let speak_msg = format!("{} 后台任务{}。{}", title, if ok { "已完成" } else { "执行异常" }, summary);
+        let cfg = crate::config::load_config().voice;
+        let voice = if cfg.tts_voice.trim().is_empty() || !cfg.tts_voice.contains('-') {
+            "zh-CN-XiaoxiaoNeural".to_string()
+        } else {
+            cfg.tts_voice.trim().to_string()
+        };
+        if cfg.tts_engine != "macos_say" {
+            let _ = crate::voice::edge_tts::speak_edge_tts(&speak_msg, &voice).await;
+        }
     });
 
     Ok(serde_json::json!({

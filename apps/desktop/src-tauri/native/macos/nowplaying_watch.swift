@@ -72,6 +72,9 @@ while true {
         let rate = (infoDict?["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? 0.0
         let tsDate = infoDict?["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date
         let ts = tsDate?.timeIntervalSince1970 ?? 0.0
+        let rawMediaType = (infoDict?["kMRMediaRemoteNowPlayingInfoMediaType"] as? String) ?? ""
+        let mediaTypeLower = rawMediaType.lowercased()
+        let mediaType = mediaTypeLower.contains("video") ? "video" : (mediaTypeLower.contains("music") || mediaTypeLower.contains("audio") ? "music" : "")
 
         var artHash = ""
         if let artData = infoDict?["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data, !artData.isEmpty {
@@ -94,6 +97,7 @@ while true {
             "art_hash": artHash,
             "client_bundle": bundleId,
             "client_name": displayName,
+            "media_type": mediaType,
             "updated_at": Date().timeIntervalSince1970,
         ]
 

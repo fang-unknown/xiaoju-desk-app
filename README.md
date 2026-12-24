@@ -1,42 +1,59 @@
-# XiaoJu Desk App
+# XiaoJu Desk
 
-将闲置旧手机（Android / iPhone / iPad）或电脑副屏变成 **AI Agent 桌面实体控制台 + 语音伴侣 + 音乐律动终端**。
+将闲置旧手机（Android / iPhone / iPad）或电脑副屏变成 **AI Agent 桌面实体控制台 + 离线语音伴侣 + 音乐律动终端**。
 
-## 产品定位：三态合一，按需安装
+## 三态合一，按需使用
 
-- **只装手机端 App（单机伴侣版）**：零电脑配置，旧手机下载即变纯黑 OLED AI 桌宠、本地语音助手、原生相机睁眼识物、环境音 FFT 律动台与远程 MCP 终端。
-- **只装电脑端 App（极简桌面控制台）**：Tauri v2（Rust）打造 **8–12 MB** 极简安装包（零 Python 依赖，托盘常驻内存 20–40 MB）；旧手机/平板扫码进零安装 PWA 秒变副屏，没有旧手机也可在电脑桌面弹出纯黑迷你悬浮小窗。
-- **双端都装（完全体合体模式）**：局域网 mDNS 自动发现秒连，手机自动接管电脑的 AI Agent VR 多图标、5H 额度光环、触控震动审批、原会话追问与电脑音乐舞台，并把原生相机、物理亮度、无线拾音开放给桌面端；电脑离线时手机无缝退回单机模式。
+- **只装手机端 App（单机伴侣版）**：零电脑配置，旧手机安装即变纯黑 OLED AI 桌宠、本地语音助手、环境音 FFT 律动台与本机媒体陪伴终端。
+- **只装电脑端 App（极简桌面控制台）**：Tauri v2（Rust）原生客户端，零 Python / 零外部依赖；局域网扫码进 PWA 即可把任意旧手机/平板变成副屏，没有副屏也可弹出桌面纯黑迷你悬浮窗。
+- **双端都装（完全体合体模式）**：局域网 mDNS 自动发现秒连，手机自动接管电脑的 AI Agent VR 多图标、5H/7D 额度光环、触控震动审批、实时日志流与音乐舞台，同时把手机麦克风、相机识物与物理亮度开放给桌面端；电脑离线时手机无缝退回单机模式。
 
-## 核心功能模块
+## 核心功能
 
-1. **纯黑 OLED 桌宠与护屏**：大眼待机、防烧屏漂移、跨设备在座检测、久坐喝水提醒与物理亮度接管。
-2. **AI Agent 实体控制台**：VR 镜片多图标并发（1–6 个）、5H 剩余额度光环与额度面板、Claude Code / Codex / Antigravity 触控审批、后台派活与 6 秒/25 秒一键追问。
-3. **音乐舞台与实时 FFT 律动**：桌面端走 macOS MediaRemote + CoreAudio Process Tap（及 Windows SMTC + WASAPI Loopback）零驱动同步全播放器；手机单机支持本机媒体与麦克风听环境音实时踩点。
-4. **本地语音与双向 MCP**：按需下载 `sherpa-onnx` + SenseVoice 离线语音包，大模型统一走 OpenAI 兼容协议，第三方服务与外部编程 Agent 统一通过双向 MCP 接入。
+1. **纯黑 OLED 桌宠与状态感知**：大眼待机、防烧屏漂移、在座检测、久坐喝水提醒、番茄钟、会议 `ON AIR` 勿扰灯箱与自定义眼睛主题色板。
+2. **AI Agent 实体控制台**：
+   - 支持 **Claude Code / Codex / Antigravity** 及常见桌面 Agent 活跃状态与实时日志流展示；
+   - 5H / 7D 额度监控与悬浮光环；
+   - 权限审批双块触控弹窗 + 语音放行/拒绝，后台派活与原会话追问。
+3. **音乐舞台与复古影院**：
+   - 自动区分听歌（耳机大眼 + 封面 + 歌词 + 实时 FFT 频谱）与看视频（复古 CRT 显像管陪看）；
+   - 原生支持 macOS（MediaRemote + CoreAudio）与 Windows（SMTC + WASAPI），适配 Apple Music / Spotify / 网易云 / QQ 音乐 / Metrolist / YouTube Music 等主流播放器。
+4. **纯 Rust 离线语音 & 双向 MCP**：
+   - 内置 `sherpa-onnx` + SenseVoice 离线唤醒词与语音转写，按需下载模型；
+   - 大模型统一走 OpenAI 兼容协议，支持通过双向 MCP 接入外部工具与编程 Agent。
 
-## 规划目录结构
+## 目录结构
 
 ```text
 xiaoju-desk-app/
 ├── README.md
-├── docs/
-│   ├── ARCHITECTURE.md           # 三态合一总架构、模块拆解与用户上手清单
-│   ├── MOBILE_APP_DESIGN.md      # 手机端单机模式、原生硬件能力与双端自动合体设计
-│   ├── PACKAGING_AND_COMPAT.md   # 8-12MB 极简打包控制与兼容性防坑方案
-│   └── MCP_AGENT_DESIGN.md       # 双向 MCP 与低延迟语音 Agent 设计
+├── docs/                       # 架构与各端设计文档
 ├── crates/
-│   └── xiaoju-core/              # 桌面端与手机端共享的 Rust 内核（协议 / LLM / 远程 MCP / 语音流水线）
-├── apps/
-│   ├── oled-display/             # 共享纯黑 OLED Canvas 前端（同时跑在手机 App / PWA / 桌面小窗）
-│   ├── desktop/                  # Tauri v2 (Rust) 桌面主工程（Mac / Windows）
-│   └── mobile/                   # 手机端原生壳工程（Android Kotlin 优先，后续 iOS Swift）
-└── scripts/                      # 签名、公证与多端构建脚本
+│   └── xiaoju-core/            # 桌面端共享 Rust 核心（配置 / 协议 / 共享模型）
+└── apps/
+    ├── oled-display/           # 共享纯黑 OLED Canvas 前端（手机 App / PWA / 桌面小窗共用）
+    ├── desktop/                # Tauri v2 (Rust) 桌面客户端（macOS / Windows）
+    ├── mobile-android/         # Android Kotlin 极薄原生壳
+    └── mobile-ios/             # iOS Swift 极薄原生壳
 ```
 
-## 四阶段落地路线
+## 本地构建
 
-- **Phase 1（桌面端 MVP，包体 < 10 MB）**：Tauri v2 托盘 + 桌面迷你小窗 + `axum` 托管 OLED PWA + 扫码配对 + AI 忙碌监听、额度读取与触控审批。
-- **Phase 2（桌面端音乐与零驱动 FFT 律动）**：接入 macOS MediaRemote / CoreAudio Process Tap 与 Windows SMTC / WASAPI + `rustfft`。
-- **Phase 3（本地语音 + 双向 MCP + 原会话追问）**：抽离 `crates/xiaoju-core`，按需下载 `sherpa-onnx` 模型、接入双向 MCP 与后台派活续接。
-- **Phase 4（手机端 App 单机版与双端合体）**：发布 3–5 MB Android 极薄原生壳，解锁单机伴侣模式、免证书相机识物、环境音 FFT、物理亮度、震动反馈与 mDNS 自动合体。
+### 桌面端（macOS / Windows）
+
+```bash
+cd apps/desktop/src-tauri
+cargo tauri build
+```
+
+### Android 端（需 JDK 17 与 Android SDK）
+
+```bash
+cd apps/mobile-android
+gradle assembleRelease
+```
+
+## 隐私说明
+
+- 所有离线语音识别、桌面状态感知、Agent 日志监听与本地记忆均在你的设备本地完成，不上传任何代码、录音或屏幕内容。
+- 源码自行构建的版本默认**关闭**自动更新检查；官方发行版若开启更新检查，仅用于查询最新版本，随时可在设置页或通过环境变量 `DO_NOT_TRACK=1` 关闭。

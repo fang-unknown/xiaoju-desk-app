@@ -63,6 +63,7 @@ pub fn merge_claude_settings(raw: &str, exe_path: &str) -> Result<String, String
         ("UserPromptSubmit", "claude-pre"),
         ("PreToolUse", "claude-pre"),
         ("Stop", "claude-stop"),
+        ("Notification", "claude-notify"),
         ("PermissionRequest", "claude-permission"),
     ];
 
@@ -74,13 +75,20 @@ pub fn merge_claude_settings(raw: &str, exe_path: &str) -> Result<String, String
         }
         let arr = arr_val.as_array_mut().unwrap();
         arr.retain(|item| !hook_entry_contains_marker(item));
+        let hook_obj = if ev_name == "PermissionRequest" {
+            json!({
+                "type": "command",
+                "command": cmd,
+                "timeout": 65
+            })
+        } else {
+            json!({
+                "type": "command",
+                "command": cmd
+            })
+        };
         arr.push(json!({
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": cmd
-                }
-            ]
+            "hooks": [hook_obj]
         }));
     }
 
@@ -277,6 +285,7 @@ mod tests {
         let merged = merge_claude_settings(original, "/Applications/XiaoJu Desk.app/Contents/MacOS/xiaoju-desk-app").unwrap();
         assert!(merged.contains("existing-hook"));
         assert!(merged.contains("hook claude-permission"));
+        assert!(merged.contains("hook claude-notify"));
         assert!(merged.contains("hook claude-pre"));
         assert!(merged.contains("hook claude-stop"));
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import UIKit
 import WebKit
@@ -14,6 +15,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
     private let onCaptureCamera: () -> Void
     private let onStartMicStream: () -> Bool
     private let onStopMicStream: () -> Void
+    private let onSetManualDesktopUrl: (String) -> Void
+    private let synthesizer = AVSpeechSynthesizer()
 
     init(
         modeProvider: @escaping () -> String,
@@ -22,7 +25,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         onStopAmbientFft: @escaping () -> Void,
         onCaptureCamera: @escaping () -> Void,
         onStartMicStream: @escaping () -> Bool,
-        onStopMicStream: @escaping () -> Void
+        onStopMicStream: @escaping () -> Void,
+        onSetManualDesktopUrl: @escaping (String) -> Void = { _ in }
     ) {
         self.modeProvider = modeProvider
         self.desktopUrlProvider = desktopUrlProvider
@@ -31,6 +35,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         self.onCaptureCamera = onCaptureCamera
         self.onStartMicStream = onStartMicStream
         self.onStopMicStream = onStopMicStream
+        self.onSetManualDesktopUrl = onSetManualDesktopUrl
         super.init()
         UIDevice.current.isBatteryMonitoringEnabled = true
     }
@@ -60,6 +65,12 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             captureCameraFrame() { post("captureCameraFrame", true); return ""; },
             startMicStream() { post("startMicStream", true); return true; },
             stopMicStream() { post("stopMicStream", true); },
+            setManualDesktopUrl(url) { post("setManualDesktopUrl", String(url || "")); },
+            speakText(text) { post("speakText", String(text || "")); },
+            setTelemetryEnabled(enabled) { post("setTelemetryEnabled", Boolean(enabled)); },
+            isTelemetryEnabled() { return window.__xiaojuNativeState.telemetryEnabled !== false; },
+            checkForUpdates() { post("checkForUpdates", true); },
+            getUpdateStatus() { return window.__xiaojuNativeState.lastUpdate || ""; },
             getDeviceInfo() { return JSON.stringify(window.__xiaojuNativeState); }
           };
         })();
@@ -106,6 +117,22 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
                 _ = self.onStartMicStream()
             case "stopMicStream":
                 self.onStopMicStream()
+            case "setManualDesktopUrl":
+                let url = (body["payload"] as? String) ?? ""
+                self.onSetManualDesktopUrl(url)
+            case "speakText":
+                let text = (body["payload"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !text.isEmpty {
+                    if self.synthesizer.isSpeaking { self.synthesizer.stopSpeaking(at: .immediate) }
+                    let utt = AVSpeechUtterance(string: text)
+                    utt.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+                    self.synthesizer.speak(utt)
+                }
+            case "setTelemetryEnabled":
+                let enabled = (body["payload"] as? Bool) ?? true
+                TelemetryClient.shared.isEnabled = enabled
+            case "checkForUpdates":
+                TelemetryClient.shared.checkForUpdates(manual: true)
             default:
                 break
             }
@@ -116,12 +143,18 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         let battery = UIDevice.current.batteryLevel >= 0
             ? Int(UIDevice.current.batteryLevel * 100)
             : -1
+        let state = UIDevice.current.batteryState
+        let charging = (state == .charging || state == .full)
         let dict: [String: Any] = [
             "mode": modeProvider(),
             "desktopBaseUrl": desktopUrlProvider(),
             "model": UIDevice.current.model,
             "os": "iOS \(UIDevice.current.systemVersion)",
             "battery_pct": battery,
+            "charging": charging,
+            "plugged_in": charging,
+            "telemetryEnabled": TelemetryClient.shared.isEnabled,
+            "lastUpdate": TelemetryClient.shared.cachedUpdateJSON,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let json = String(data: data, encoding: .utf8) else {

@@ -6,6 +6,8 @@ target/
 *.bak
 .env
 .env.local
+.wrangler/
+apps/desktop/src-tauri/libs/
 apps/desktop/src-tauri/target/
 apps/desktop/dist/
 apps/mobile-android/.gradle/

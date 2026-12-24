@@ -9,6 +9,9 @@ struct XiaoJuDeskApp: App {
                 .background(Color.black)
                 .statusBarHidden(true)
                 .persistentSystemOverlays(.hidden)
+                .onAppear {
+                    TelemetryClient.shared.checkForUpdates(manual: false)
+                }
         }
     }
 }

@@ -99,6 +99,16 @@ fn global_audio_buf() -> &'static Mutex<AudioStreamBuffer> {
 }
 
 pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
+    // Prefer routing directly into the native Sherpa-ONNX KWS + SenseVoice engine
+    // so the Android app works seamlessly as a wireless wake-word microphone.
+    if crate::voice::native_engine::push_remote_pcm_le(bytes) {
+        return serde_json::json!({
+            "ok": true,
+            "routed": "native_kws",
+            "utterance_dispatched": false
+        });
+    }
+
     let wav_opt = global_audio_buf()
         .lock()
         .ok()
@@ -109,9 +119,9 @@ pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
         tokio::spawn(async move {
             crate::voice::asr::transcribe_and_dispatch(state, wav).await;
         });
-        serde_json::json!({ "ok": true, "utterance_dispatched": true, "wav_bytes": wav_len })
+        serde_json::json!({ "ok": true, "routed": "fallback_vad", "utterance_dispatched": true, "wav_bytes": wav_len })
     } else {
-        serde_json::json!({ "ok": true, "utterance_dispatched": false })
+        serde_json::json!({ "ok": true, "routed": "fallback_vad", "utterance_dispatched": false })
     }
 }
 

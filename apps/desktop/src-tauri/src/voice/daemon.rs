@@ -49,6 +49,10 @@ fn find_sherpa_python() -> Option<PathBuf> {
 }
 
 pub fn stop_voice_daemon() {
+    #[cfg(has_native_sherpa)]
+    {
+        crate::voice::native_engine::stop_native_voice();
+    }
     if let Ok(mut guard) = child_slot().lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -58,7 +62,16 @@ pub fn stop_voice_daemon() {
 }
 
 pub fn restart_voice_daemon(state: AppState) {
-    stop_voice_daemon();
+    #[cfg(has_native_sherpa)]
+    {
+        stop_voice_daemon();
+        crate::voice::native_engine::restart_native_voice(state);
+        return;
+    }
+
+    #[cfg(not(has_native_sherpa))]
+    {
+        stop_voice_daemon();
 
     if !are_core_models_ready() {
         let mut vs = state.get_voice_state();
@@ -76,6 +89,11 @@ pub fn restart_voice_daemon(state: AppState) {
         cfg.wake_word.trim().to_string()
     };
     let followup_sec = cfg.followup_window_sec.clamp(3, 15);
+    let host = if state.lan_ip.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        state.lan_ip.trim().to_string()
+    };
     let port = state.port;
     let models_dir = models_root_dir();
 
@@ -104,10 +122,28 @@ pub fn restart_voice_daemon(state: AppState) {
             return;
         }
 
+        let log_path = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".xiaoju-desk")
+            .join("runtime")
+            .join("voice_daemon.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let stderr_cfg = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
         let spawn_res = Command::new(&python_bin)
             .args([
                 "-u",
                 &script_path.display().to_string(),
+                "--host",
+                &host,
                 "--port",
                 &port.to_string(),
                 "--wake-word",
@@ -118,7 +154,7 @@ pub fn restart_voice_daemon(state: AppState) {
                 &followup_sec.to_string(),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr_cfg)
             .spawn();
 
         match spawn_res {
@@ -145,4 +181,5 @@ pub fn restart_voice_daemon(state: AppState) {
             }
         }
     });
+    }
 }

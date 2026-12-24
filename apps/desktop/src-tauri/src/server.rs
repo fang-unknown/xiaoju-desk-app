@@ -43,6 +43,9 @@ async fn index_html() -> Response {
 async fn bridge_js() -> Response {
     static_resp("bridge.js", "application/javascript; charset=utf-8")
 }
+async fn standalone_js() -> Response {
+    static_resp("standalone.js", "application/javascript; charset=utf-8")
+}
 async fn manifest_json() -> Response {
     static_resp("manifest.json", "application/manifest+json; charset=utf-8")
 }
@@ -62,23 +65,37 @@ async fn app_icon(Path(name): Path<String>) -> Response {
     static_resp(&asset_path, "image/png")
 }
 
-async fn get_data() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "netOk": true,
-        "svcOk": true,
-        "pve": { "ok": true, "cpu": 12, "mem": 34, "memUsed": 11, "memTot": 32 },
-        "hwPve": { "cpu_temp": 42, "nvme_temp": 38, "board_temp": 36, "cpu_ghz": 3.2, "load1": 0.45 },
-        "hwAi": { "cpu": 10, "cpu_temp": 44, "gpu_temp": 40, "mem_pct": 28, "mem_used": 9, "mem_tot": 32, "disk_pct": 35, "free_gb": 512, "net_rx_bps": 0, "net_tx_bps": 0 },
-        "nets": [{ "name": "LAN", "ok": true, "ms": 1 }],
-        "services": [],
-        "alerts": []
-    }))
+async fn get_data(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let mut snap = st.get_sys_snapshot();
+    snap["pomodoro"] = st.get_pomodoro();
+    snap["theme_color"] = serde_json::Value::String(st.get_theme_color());
+    snap["sensing"] = serde_json::to_value(st.get_sensing()).unwrap_or_default();
+    Json(snap)
+}
+
+#[derive(Deserialize)]
+struct ThemePayload {
+    color: String,
+    persist: Option<bool>,
+}
+
+async fn post_theme_color(
+    State(st): State<AppState>,
+    Json(body): Json<ThemePayload>,
+) -> Json<serde_json::Value> {
+    let color = st.set_theme_color(&body.color);
+    if body.persist.unwrap_or(true) {
+        let mut cfg = crate::config::load_config();
+        cfg.theme_color = color.clone();
+        let _ = crate::config::save_config(&cfg);
+    }
+    Json(serde_json::json!({ "ok": true, "color": color }))
 }
 
 async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
     let busy = st.active_busy_state();
     let now = now_secs();
-    let (present, idle_sec, sit_sec, quotas, approval, fh) =
+    let (present, idle_sec, sit_sec, seated_min, deep_sleep, screen_locked, hydrate_ts, return_ts, quotas, approval, fh) =
         if let Ok(mut guard) = st.inner.write() {
             if let Some(ref ap) = guard.pending_approval {
                 if (now - ap.ts) > 90.0 {
@@ -93,6 +110,11 @@ async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
                 guard.present,
                 guard.idle_sec.round() as u64,
                 guard.sit_sec.round() as u64,
+                guard.seated_min,
+                guard.deep_sleep,
+                guard.screen_locked,
+                guard.hydrate_ts,
+                guard.return_ts,
                 guard.ai_quotas.clone(),
                 guard.pending_approval.clone(),
                 f,
@@ -102,21 +124,34 @@ async fn get_presence(State(st): State<AppState>) -> Json<serde_json::Value> {
                 true,
                 0,
                 0,
+                0,
+                false,
+                false,
+                0.0,
+                0.0,
                 serde_json::json!({}),
                 None,
                 FollowupHint::default(),
             )
         };
 
+    let logs = st.recent_agent_logs();
+    let task_flash = st.get_task_flash();
     Json(serde_json::json!({
         "present": present,
         "idle_sec": idle_sec,
         "sit_sec": sit_sec,
+        "seated_min": seated_min,
+        "deep_sleep": deep_sleep,
+        "screen_locked": screen_locked,
+        "hydrate_ts": hydrate_ts,
+        "return_ts": return_ts,
         "agent_busy": busy,
+        "agent_logs": logs,
         "ai_quotas": quotas,
         "approval": approval,
         "followup_hint": fh,
-        "task_flash": null
+        "task_flash": task_flash
     }))
 }
 
@@ -145,6 +180,138 @@ struct MusicCmdPayload {
 async fn post_music_cmd(Json(body): Json<MusicCmdPayload>) -> Json<serde_json::Value> {
     let ok = crate::media::send_media_command(&body.action);
     Json(serde_json::json!({ "ok": ok, "action": body.action }))
+}
+
+#[derive(Deserialize)]
+struct SystemVolumePayload {
+    volume: Option<u8>,
+    delta: Option<i16>,
+    muted: Option<bool>,
+    #[serde(default)]
+    toggle_mute: bool,
+}
+
+async fn get_system_volume(State(st): State<AppState>) -> Json<xiaoju_core::SystemVolumeState> {
+    Json(st.get_system_volume())
+}
+
+async fn get_mic_activity(State(st): State<AppState>) -> Json<xiaoju_core::MicActivityState> {
+    Json(st.get_mic_activity())
+}
+
+async fn get_foreground_app(State(st): State<AppState>) -> Json<xiaoju_core::ForegroundAppState> {
+    Json(st.get_foreground_app())
+}
+
+#[derive(Debug, Deserialize)]
+struct PomodoroPayload {
+    #[serde(default = "default_pomo_action")]
+    action: String,
+    #[serde(default)]
+    minutes: Option<u64>,
+    #[serde(default)]
+    duration_sec: Option<u64>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn default_pomo_action() -> String {
+    "start".into()
+}
+
+async fn get_pomodoro(State(st): State<AppState>) -> Json<serde_json::Value> {
+    let cur = st.get_pomodoro();
+    if cur.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let ends = cur.get("ends_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if ends > 0.0 && ends <= now_secs() {
+            st.set_pomodoro(false, "", 0);
+            return Json(serde_json::json!({ "active": false }));
+        }
+    }
+    Json(cur)
+}
+
+async fn post_pomodoro(
+    State(st): State<AppState>,
+    Json(body): Json<PomodoroPayload>,
+) -> Json<serde_json::Value> {
+    let act = body.action.trim().to_lowercase();
+    if act == "stop" || act == "cancel" || act == "off" {
+        st.set_pomodoro(false, "", 0);
+        return Json(st.get_pomodoro());
+    }
+    let duration_sec = body
+        .duration_sec
+        .unwrap_or_else(|| body.minutes.unwrap_or(25).clamp(1, 180) * 60)
+        .clamp(10, 10800);
+    let label = body
+        .label
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("专注")
+        .to_string();
+    st.set_pomodoro(true, &label, duration_sec);
+    let started_at = st
+        .get_pomodoro()
+        .get("started_at")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    let st_bg = st.clone();
+    let lbl_bg = label.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(duration_sec)).await;
+        let cur = st_bg.get_pomodoro();
+        let still_same = cur.get("active").and_then(|v| v.as_bool()).unwrap_or(false)
+            && (cur.get("started_at").and_then(|v| v.as_f64()).unwrap_or(-1.0) - started_at).abs()
+                < 0.5;
+        if still_same {
+            st_bg.set_pomodoro(false, "", 0);
+            st_bg.push_task_flash(
+                "pomodoro",
+                "番茄钟完成",
+                true,
+                &format!("{} · 休息一下吧", lbl_bg),
+            );
+        }
+    });
+
+    Json(st.get_pomodoro())
+}
+
+async fn get_focus_mode(State(st): State<AppState>) -> Json<xiaoju_core::FocusModeState> {
+    Json(st.get_focus_mode())
+}
+
+async fn get_power_net(State(st): State<AppState>) -> Json<xiaoju_core::PowerNetState> {
+    Json(st.get_power_net())
+}
+
+async fn get_peripherals(State(st): State<AppState>) -> Json<Vec<xiaoju_core::PeripheralEvent>> {
+    Json(st.get_peripherals())
+}
+
+async fn post_system_volume(
+    State(st): State<AppState>,
+    Json(body): Json<SystemVolumePayload>,
+) -> Json<xiaoju_core::SystemVolumeState> {
+    let updated = tokio::task::spawn_blocking(move || {
+        crate::media::set_system_volume_os(body.volume, body.delta, body.muted, body.toggle_mute)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some((volume, muted)) = updated {
+        let sv = xiaoju_core::SystemVolumeState {
+            volume,
+            muted,
+            ts: now_secs(),
+        };
+        st.set_system_volume(sv.clone(), true);
+        return Json(sv);
+    }
+    Json(st.get_system_volume())
 }
 
 async fn get_live_beat(State(st): State<AppState>) -> Json<LiveBeat> {
@@ -332,14 +499,17 @@ async fn post_pet_event(
     State(st): State<AppState>,
     Json(body): Json<PetEventPayload>,
 ) -> &'static str {
+    let ev_name = body.event.clone();
+    let count = body.count.unwrap_or(1);
     if let Ok(mut guard) = st.inner.write() {
         guard.latest_pet_event = Some(PetEvent {
             event: body.event,
-            count: body.count.unwrap_or(1),
+            count,
             ts: now_secs(),
         });
     }
     st.pet_notify.notify_waiters();
+    crate::voice::pet_voice::trigger_pet_voice(ev_name, count);
     "ok"
 }
 
@@ -612,17 +782,27 @@ pub async fn run_server(state: AppState) {
     let app = Router::new()
         .route("/", get(index_html))
         .route("/bridge.js", get(bridge_js))
+        .route("/standalone.js", get(standalone_js))
         .route("/manifest.json", get(manifest_json))
         .route("/sw.js", get(sw_js))
         .route("/icon-192.png", get(icon_192))
         .route("/icon-512.png", get(icon_512))
         .route("/api/app_icon/:name", get(app_icon))
         .route("/api/data", get(get_data))
+        .route("/api/status", get(get_data))
+        .route("/api/theme", post(post_theme_color))
         .route("/api/presence", get(get_presence))
         .route("/api/stream", get(get_event_stream))
         .route("/api/music_state", get(get_music_state))
         .route("/api/music_cover", get(get_music_cover))
         .route("/api/music_cmd", post(post_music_cmd))
+        .route("/api/system_volume", get(get_system_volume).post(post_system_volume))
+        .route("/api/mic_activity", get(get_mic_activity))
+        .route("/api/foreground_app", get(get_foreground_app))
+        .route("/api/focus_mode", get(get_focus_mode))
+        .route("/api/power_net", get(get_power_net))
+        .route("/api/peripherals", get(get_peripherals))
+        .route("/api/pomodoro", get(get_pomodoro).post(post_pomodoro))
         .route("/api/live_beat", get(get_live_beat).post(post_live_beat))
         .route("/api/agent_busy", post(post_agent_busy))
         .route("/api/ai_quotas", post(post_ai_quotas))

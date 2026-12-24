@@ -19,6 +19,14 @@
     "targets": "all",
     "icon": [
       "icons/icon.png"
-    ]
+    ],
+    "macOS": {
+      "signingIdentity": "XiaoJu Desk Dev",
+      "entitlements": "Entitlements.plist",
+      "frameworks": [
+        "libs/libsherpa-onnx-c-api.dylib",
+        "libs/libonnxruntime.dylib"
+      ]
+    }
   }
 }

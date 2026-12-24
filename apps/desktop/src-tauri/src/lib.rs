@@ -3,13 +3,18 @@ mod config;
 mod discovery;
 mod dispatch;
 mod hooks;
+mod lifecycle;
 mod llm;
 mod mcp;
 mod mcp_client;
 mod media;
+mod memory;
+mod music_adapter;
 mod presence;
 mod server;
 mod state;
+mod sysmon;
+mod telemetry;
 mod voice;
 
 use qrcode::render::svg;
@@ -20,8 +25,8 @@ use tauri::{
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
 use xiaoju_core::{
-    AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry, VoiceConfig,
-    VoiceModelInfo, VoicePipelineState,
+    AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry, SensingConfig,
+    UpdateCheckResult, VoiceConfig, VoiceModelInfo, VoicePipelineState,
 };
 
 use crate::hooks::HookStatus;
@@ -45,11 +50,16 @@ fn open_or_focus_settings(app: &AppHandle) {
         let _ = win.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
-        .title("XiaoJu Desk 控制台")
-        .inner_size(920.0, 760.0)
-        .resizable(true)
-        .build();
+    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html".into()))
+        .title("XiaoJu Desk")
+        .inner_size(880.0, 680.0)
+        .min_inner_size(760.0, 560.0)
+        .resizable(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    let _ = builder.build();
 }
 
 #[tauri::command]
@@ -79,6 +89,7 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
             )
         });
     voice_state.models_ready = voice::model_manager::are_core_models_ready();
+    voice_state.mic_level = state.get_mic_level();
     DesktopSummary {
         qr_svg: make_qr_svg(&lan_url),
         lan_url,
@@ -96,6 +107,78 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
 #[tauri::command]
 fn get_app_config() -> AppConfig {
     config::load_config()
+}
+
+#[tauri::command]
+fn save_telemetry_enabled(enabled: bool) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.telemetry.enabled = enabled;
+    config::save_config(&cfg)?;
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn check_for_updates() -> UpdateCheckResult {
+    telemetry::check_for_updates(true).await
+}
+
+#[tauri::command]
+fn get_update_status() -> Option<UpdateCheckResult> {
+    telemetry::get_cached_update()
+}
+
+#[tauri::command]
+fn save_theme_color(state: State<AppState>, color: String, persist: Option<bool>) -> Result<String, String> {
+    let norm = state.set_theme_color(&color);
+    if persist.unwrap_or(true) {
+        let mut cfg = config::load_config();
+        cfg.theme_color = norm.clone();
+        config::save_config(&cfg)?;
+    }
+    Ok(norm)
+}
+
+#[tauri::command]
+fn save_sensing_config(state: State<AppState>, sensing: SensingConfig) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.sensing = sensing.clone();
+    config::save_config(&cfg)?;
+    state.set_sensing(sensing);
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn get_mic_level(state: State<AppState>) -> f32 {
+    state.get_mic_level()
+}
+
+#[tauri::command]
+async fn preview_tts_voice(
+    engine: String,
+    voice: String,
+    text: Option<String>,
+) -> Result<(), String> {
+    let mut cfg = config::load_config().voice;
+    cfg.tts_engine = engine;
+    cfg.tts_voice = voice;
+    let sample = text
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("你好呀，我是小橘，随时为你待命。");
+    voice::pipeline::speak_with_system_tts(sample, &cfg).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn save_server_port(port: u16) -> Result<AppConfig, String> {
+    if port < 1024 {
+        return Err("端口范围需在 1024 ~ 65535 之间".into());
+    }
+    let mut cfg = config::load_config();
+    cfg.server_port = port;
+    config::save_config(&cfg)?;
+    Ok(cfg)
 }
 
 #[tauri::command]
@@ -277,6 +360,19 @@ fn test_vr_icons(state: State<AppState>) {
     state.set_app_busy("antigravity", true, 60.0);
     state.set_app_busy("codex", true, 60.0);
     state.set_app_busy("gemini", true, 60.0);
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let samples = [
+            ("antigravity", "tool", "› read apps/oled-display/index.html"),
+            ("antigravity", "tool", "› edit drawEyesLockscreen HUD"),
+            ("codex", "tool", "› run cargo tauri build --bundles app"),
+            ("antigravity", "reply", "✓ 编译通过，正在同步到 OLED 副屏…"),
+        ];
+        for (app, kind, msg) in samples {
+            st.push_agent_log(app, kind, msg);
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        }
+    });
 }
 
 #[tauri::command]
@@ -302,15 +398,23 @@ pub fn run() {
     let lan_ip = local_ip_address::local_ip()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let app_state = AppState::new(8088, lan_ip);
+    let cfg_port = config::load_config().server_port;
+    let port = if cfg_port >= 1024 {
+        cfg_port
+    } else {
+        xiaoju_core::default_server_port()
+    };
+    let app_state = AppState::new(port, lan_ip);
     let srv_state = app_state.clone();
     let busy_state = app_state.clone();
     let quota_state = app_state.clone();
+    let notify_state = app_state.clone();
     let presence_state = app_state.clone();
     let media_state = app_state.clone();
+    let sysmon_state = app_state.clone();
     let voice_state = app_state.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(app_state)
         .setup(move |app| {
             tauri::async_runtime::spawn(async move {
@@ -319,9 +423,12 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 agents::spawn_busy_watcher(busy_state);
                 agents::spawn_quota_watcher(quota_state);
+                agents::spawn_mac_notify_watcher(notify_state);
                 presence::spawn_presence_watcher(presence_state);
                 media::spawn_media_watchers(media_state);
-                discovery::spawn_mdns_advertiser(8088);
+                sysmon::spawn_sysmon_watcher(sysmon_state);
+                discovery::spawn_mdns_advertiser(port);
+                telemetry::spawn_startup_check();
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 voice::daemon::restart_voice_daemon(voice_state);
             });
@@ -346,6 +453,7 @@ pub fn run() {
                 }
                 "quit" => {
                     voice::daemon::stop_voice_daemon();
+                    lifecycle::kill_all_managed_children();
                     app_handle.exit(0);
                 }
                 _ => {}
@@ -358,6 +466,17 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_desktop_summary,
             get_app_config,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            save_preferred_music_player,
+            save_telemetry_enabled,
+            check_for_updates,
+            get_update_status,
+            save_theme_color,
+            save_sensing_config,
+            get_mic_level,
+            preview_tts_voice,
+            save_server_port,
             save_llm_config,
             apply_llm_preset_cmd,
             import_mcp_servers,
@@ -380,6 +499,37 @@ pub fn run() {
             test_approval_popup,
             clear_test_state
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running XiaoJu Desk");
+        .build(tauri::generate_context!())
+        .expect("error while building XiaoJu Desk");
+
+    app.run(|_app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+            voice::daemon::stop_voice_daemon();
+            lifecycle::kill_all_managed_children();
+        }
+    });
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> bool {
+    lifecycle::is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    lifecycle::set_autostart_enabled(enabled)
+}
+
+#[tauri::command]
+fn save_preferred_music_player(player: String) -> Result<String, String> {
+    let norm = match player.trim().to_lowercase().as_str() {
+        "apple_music" | "spotify" | "netease" | "qqmusic" | "metrolist" | "youtube_music" => {
+            player.trim().to_lowercase()
+        }
+        _ => "auto".to_string(),
+    };
+    let mut cfg = config::load_config();
+    cfg.preferred_music_player = norm.clone();
+    config::save_config(&cfg)?;
+    Ok(norm)
 }

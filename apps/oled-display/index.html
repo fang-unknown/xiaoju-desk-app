@@ -112,6 +112,11 @@ let D = {
   weather: { kind: 'cloudy', label: '阴', temp_c: '10' },
   alerts: []
 };
+window.D = D;
+window.updateStandaloneCampData = function (patch) {
+  if (!patch || typeof patch !== 'object') return;
+  Object.assign(D, patch);
+};
 
 function fmtSpd(bps) {
   if (!bps || bps < 1024) return '0K';
@@ -123,11 +128,115 @@ let localAppVer = null;
 let eyeTheme = 'cyan';
 const EYE_THEMES = {
   cyan: ['#29e3ff', '#0077cc'],
+  blue: ['#3b82f6', '#1d4ed8'],
   pink: ['#ff6b9d', '#b81d5b'],
-  amber: ['#ffb340', '#b35c00'],
-  green: ['#4dffb5', '#008f5a'],
+  amber: ['#ff9f0a', '#b35c00'],
+  orange: ['#ff9f0a', '#b35c00'],
+  green: ['#34d399', '#008f5a'],
   purple: ['#c084fc', '#6b21a8'],
 };
+
+function hexToRgb(hex) {
+  const m = String(hex || '').trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return [41, 227, 255];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function rgbToHsl(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b);
+  let h = 0, s = 0, l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      case b: h = (r - g) / d + 4; break;
+    }
+    h *= 60;
+  }
+  return [h, s, l];
+}
+
+function hslToRgb(h, s, l) {
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
+}
+
+function rgbHex(r, g, b) {
+  return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+
+function deriveThemePalette(colorInput) {
+  let primaryHex = '#29e3ff';
+  const raw = String(colorInput || '').trim().toLowerCase();
+  if (EYE_THEMES[raw]) primaryHex = EYE_THEMES[raw][0];
+  else if (/^#[0-9a-f]{6}$/.test(raw)) primaryHex = raw;
+  else if (/^[0-9a-f]{6}$/.test(raw)) primaryHex = '#' + raw;
+
+  const [r, g, b] = hexToRgb(primaryHex);
+  const [h, s, l] = rgbToHsl(r, g, b);
+  const [dr, dg, db] = hslToRgb(h, Math.min(1, s * 1.05), Math.max(0.18, l * 0.56));
+  const [sr, sg, sb] = hslToRgb(h, Math.min(1, s * 0.85), Math.min(0.88, Math.max(0.74, l + 0.24)));
+  const [a2r, a2g, a2b] = hslToRgb(h + 38, Math.min(1, Math.max(0.65, s)), Math.min(0.68, Math.max(0.48, l)));
+  return {
+    hex: primaryHex,
+    primary: primaryHex,
+    deep: rgbHex(dr, dg, db),
+    soft: rgbHex(sr, sg, sb),
+    rgb: [r, g, b],
+    a2Rgb: [a2r, a2g, a2b],
+  };
+}
+
+let activeTheme = deriveThemePalette('#29e3ff');
+function applyThemeColor(color) {
+  if (!color) return;
+  activeTheme = deriveThemePalette(color);
+}
+window.applyThemeColor = applyThemeColor;
+window.getActiveThemeColor = () => activeTheme.primary;
+
+const sensingCfg = {
+  media_stage: true,
+  foreground_props: true,
+  power_net: true,
+  peripherals: true,
+  oled_pixel_shift: true,
+  oled_night_dim: true,
+};
+window.onSensingUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  for (const k of Object.keys(sensingCfg)) {
+    if (typeof d[k] === 'boolean') sensingCfg[k] = d[k];
+  }
+};
+const BURN_IN_OFFSETS = [
+  [0, 0], [2, 0], [2, 2], [0, 2], [-2, 2], [-2, 0], [-2, -2], [0, -2], [2, -2],
+];
+function getBurnInShift() {
+  if (!sensingCfg.oled_pixel_shift) return [0, 0];
+  const step = Math.floor(Date.now() / 120000) % BURN_IN_OFFSETS.length;
+  return BURN_IN_OFFSETS[step];
+}
+function isNightDimHour() {
+  if (!sensingCfg.oled_night_dim) return false;
+  const hr = new Date().getHours();
+  return hr >= 23 || hr < 7;
+}
+
 async function fetchStatus() {
   try {
     const j = await (await fetch('/api/status', { cache: 'no-store' })).json();
@@ -135,7 +244,9 @@ async function fetchStatus() {
       if (!localAppVer) localAppVer = j.app_ver;
       else if (localAppVer !== j.app_ver) { location.reload(); return; }
     }
-    if (j.eye_theme && EYE_THEMES[j.eye_theme]) eyeTheme = j.eye_theme;
+    if (j.sensing) window.onSensingUpdate(j.sensing);
+    if (j.theme_color) applyThemeColor(j.theme_color);
+    else if (j.eye_theme && EYE_THEMES[j.eye_theme]) { eyeTheme = j.eye_theme; applyThemeColor(j.eye_theme); }
     const p = j.pve || {}, nets = j.net || [], svcs = j.services || [];
     D.pve.ok = !!(p.configured && p.ok);
     D.netOk = nets.length > 0 && nets.every(x => x.ok);
@@ -160,6 +271,9 @@ async function fetchStatus() {
     if (j.weather && j.weather.kind) D.weather = j.weather;
     if (j.pomodoro) D.pomodoro = j.pomodoro;
     if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
+    if (Array.isArray(j.agent_logs)) {
+      for (const item of j.agent_logs) pushAgentHudLog(item);
+    }
 
     const al = [];
     if (!D.pve.ok) al.push('PVE离线');
@@ -175,7 +289,25 @@ fetchStatus();
 setInterval(fetchStatus, 5000);
 
 // ===== 实时存在感（Mac 键鼠 + 麦克风声音 + 按需25秒前置摄像头追脸 + 久坐喝水提醒 + 10分钟全黑休息）=====
-let P = { idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 };
+let P = { idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, screen_locked: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 };
+let lockSleepStartAt = 0;
+
+window.onScreenLockUpdate = function (d) {
+  if (!d) return;
+  const locked = !!d.locked;
+  const wasLocked = !!P.screen_locked;
+  P.screen_locked = locked;
+  P.present = !locked;
+  P.deep_sleep = locked;
+  if (locked && !wasLocked) {
+    lockSleepStartAt = performance.now();
+  } else if (!locked && wasLocked) {
+    lockSleepStartAt = 0;
+    scene = 'eyes';
+    eyeWelcomeUntil = performance.now() + 1800;
+    if (d.return_ts) seenReturnTs = d.return_ts;
+  }
+};
 let seenReturnTs = 0;
 let seenHydrateTs = 0;
 let seenTaskFlashTs = -1;
@@ -200,6 +332,13 @@ function handleIncomingTaskFlash(tf) {
   }
 }
 let hydrateActive = false;
+window.triggerStandaloneHydrate = function (active) {
+  hydrateActive = !!active;
+  if (hydrateActive) {
+    scene = 'eyes';
+    window.XiaoJuBridge?.haptic?.('medium');
+  }
+};
 let eyeWelcomeUntil = 0;
 let lastNoteAt = 0;
 const zzzList = [];
@@ -335,6 +474,9 @@ async function fetchPresence() {
       seenHydrateTs = j.hydrate_ts;
     }
     if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
+    if (Array.isArray(j.agent_logs)) {
+      for (const item of j.agent_logs) pushAgentHudLog(item);
+    }
     if (j.deep_sleep) {
       hydrateActive = false;
       stopFrontCamera();
@@ -457,6 +599,17 @@ async function fetchVoiceState() {
   } catch (e) {}
 }
 setInterval(fetchVoiceState, 350);
+
+window.setStandaloneVoiceState = function (phase, text) {
+  V.phase = phase || 'idle';
+  V.text = text || '';
+  V.ts = Date.now() / 1000;
+  if (phase && phase !== 'idle') {
+    voiceSubHideAt = performance.now() + 9000;
+  } else {
+    voiceSubHideAt = 0;
+  }
+};
 
 function isVoiceStageActive(t) {
   return V.phase === 'listening' || V.phase === 'looking' || V.phase === 'thinking' || V.phase === 'speaking' || (t < voiceSubHideAt && !!V.text);
@@ -728,7 +881,7 @@ function drawVoiceStage(t) {
 }
 
 // ===== 小橘子音乐播放纯黑 OLED 舞台（左侧/上方戴耳机猫眼 + 右侧/下方曲目/频谱/触控） =====
-let M = { state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0 };
+let M = { state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0, media_kind: '', video_platform: '' };
 let musicBtns = [];
 let musicPausedAt = 0;
 const MUSIC_PAUSE_HIDE_MS = 3000;
@@ -763,6 +916,30 @@ async function fetchMusicState() {
     }
   } catch (e) {}
 }
+window.M = M;
+window.onStandaloneMusicUpdate = function (j) {
+  if (!j || !j.state) return;
+  const wasActive = isMusicStageActive();
+  Object.assign(M, j);
+  if (j.state === 'paused') {
+    if (!musicPausedAt) musicPausedAt = performance.now();
+  } else {
+    musicPausedAt = 0;
+  }
+  if (wasActive && !isMusicStageActive()) {
+    scene = 'eyes';
+  }
+  if (j.has_cover && j.cover_data_url) {
+    if (j.cover_id !== loadedCoverId || !coverReady) {
+      loadedCoverId = j.cover_id || Date.now();
+      coverReady = false;
+      coverImg.src = j.cover_data_url;
+    }
+  } else if (!j.has_cover) {
+    loadedCoverId = 0;
+    coverReady = false;
+  }
+};
 setInterval(fetchMusicState, 900);
 fetchMusicState();
 
@@ -785,7 +962,22 @@ async function pollLiveBeat() {
 }
 pollLiveBeat();
 
+function isVideoStageActive() {
+  if (forceCrt) return true;
+  if (!sensingCfg.media_stage) return false;
+  if (M.media_kind !== 'video') return false;
+  if (M.state === 'playing') return true;
+  if (M.state === 'paused') {
+    if (P.agent_busy && P.agent_busy.active) return false;
+    if (!musicPausedAt) musicPausedAt = performance.now();
+    return (performance.now() - musicPausedAt) < MUSIC_PAUSE_HIDE_MS;
+  }
+  return false;
+}
+
 function isMusicStageActive() {
+  if (!sensingCfg.media_stage) return false;
+  if (forceCrt || forceFgRaw || forceFocus || forcePomo || forcePowerNet || forcePeripheral || M.media_kind === 'video') return false;
   if (M.state === 'playing' || M.state === 'voice_paused') return true;
   if (M.state === 'paused') {
     if (P.agent_busy && P.agent_busy.active) {
@@ -804,6 +996,10 @@ function sendMusicCmd(action) {
   if (action === 'pause') { M.state = 'paused'; musicPausedAt = performance.now(); }
   else if (action === 'resume') { M.state = 'playing'; M.ts = Date.now() / 1000; musicPausedAt = 0; }
   else if (action === 'stop') { M.state = 'stopped'; musicPausedAt = 0; }
+  if (window.XiaoJuBridge?.getMode?.() === 'standalone' && window.XiaoJuBridge?.isNative?.()) {
+    window.XiaoJuBridge.sendMediaControl(action);
+    return;
+  }
   fetch('/api/music_cmd', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1411,7 +1607,1659 @@ const forceLate = params.get('late') === '1';
 const forceFirework = params.get('firework') === '1';
 const forcePomo = params.get('pomo') === '1';
 const forcePeek = params.get('peek') === '1';
+const forceCrtRaw = (params.get('crt') || '').trim().toLowerCase();
+const forceCrt = forceCrtRaw.length > 0 && forceCrtRaw !== '0' && forceCrtRaw !== 'false';
+const forceCrtSnow = params.get('snow') === '1';
+const forceVolRaw = (params.get('vol') || '').trim().toLowerCase();
+const forceOnAirRaw = (params.get('onair') || '').trim();
+const forceOnAir = forceOnAirRaw.length > 0 && forceOnAirRaw !== '0' && forceOnAirRaw.toLowerCase() !== 'false';
+const forceDictRaw = (params.get('dictation') || '').trim();
+const forceDictation = forceDictRaw.length > 0 && forceDictRaw !== '0' && forceDictRaw.toLowerCase() !== 'false';
+const forceFgRaw = (params.get('fg') || '').trim().toLowerCase();
+const forceFs = params.get('fs') === '1';
+const forceFocusRaw = (params.get('focus') || '').trim().toLowerCase();
+const forceFocus = forceFocusRaw.length > 0 && forceFocusRaw !== '0' && forceFocusRaw !== 'false';
+const forceNetMb = parseFloat(params.get('net') || '0') || 0;
+const forceBattRaw = (params.get('batt') || '').trim();
+const forceChargeRaw = (params.get('charge') || '').trim();
+const forcePowerNet = forceNetMb > 0 || forceBattRaw.length > 0 || forceChargeRaw.length > 0;
+const forceBtRaw = (params.get('bt') || '').trim();
+const forcePadRaw = (params.get('pad') || '').trim();
+const forceBtBattRaw = (params.get('btbatt') || '').trim();
+const forcePeripheral = forceBtRaw.length > 0 || forcePadRaw.length > 0;
 let demoPomoStartedAt = forcePomo ? (Date.now() / 1000) : 0;
+
+// ===== 外设连接 4 秒仪式感彩蛋（蓝牙耳机 / 游戏手柄） =====
+let peripheralToast = {
+  kind: forcePadRaw ? 'gamepad' : (forceBtRaw ? 'headphones' : ''),
+  name: forcePadRaw
+    ? (forcePadRaw === '1' ? 'DualSense' : forcePadRaw)
+    : (forceBtRaw ? (forceBtRaw === '1' ? 'AirPods Pro' : forceBtRaw) : ''),
+  battery: /^\d+$/.test(forceBtBattRaw) ? Math.min(100, Math.max(0, parseInt(forceBtBattRaw, 10))) : null,
+  showUntil: forcePeripheral ? (performance.now() + 999999) : 0,
+};
+
+window.onPeripheralEvent = function (d) {
+  if (!d || !d.kind || !d.connected) return;
+  if (forcePeripheral) return;
+  peripheralToast.kind = d.kind;
+  peripheralToast.name = d.name || (d.kind === 'gamepad' ? '游戏手柄' : '蓝牙耳机');
+  peripheralToast.battery = typeof d.battery === 'number' ? d.battery : null;
+  peripheralToast.showUntil = performance.now() + (d.kind === 'gamepad' ? 4600 : 4000);
+  try { window.XiaoJuNative?.haptic?.('medium'); } catch (_) {}
+};
+
+function drawPeripheralToast(t) {
+  if (!sensingCfg.peripherals && !forcePeripheral) return;
+  if (isOnAirStageActive() || t >= peripheralToast.showUntil || !peripheralToast.kind) return;
+  const rem = peripheralToast.showUntil - t;
+  const fade = rem < 450 ? Math.max(0, rem / 450) : 1;
+  const isPad = peripheralToast.kind === 'gamepad';
+  const battPart = (typeof peripheralToast.battery === 'number') ? ` · ${peripheralToast.battery}%` : '';
+  const label = `${peripheralToast.name} 已连接${battPart}`;
+
+  ctx.save();
+  ctx.globalAlpha = 0.96 * fade;
+  ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  const tw = ctx.measureText(label).width;
+  const pw = Math.min(W - 84, Math.max(150, tw + 50));
+  const ph = 32;
+  const px = (W - pw) * 0.5;
+  const volVisible = t < sysVol.showUntil;
+  const py = volVisible ? 56 : 14;
+
+  const accent = isPad ? '#38bdf8' : '#e2e8f0';
+  const borderCol = isPad ? 'rgba(56, 189, 248, 0.56)' : 'rgba(226, 232, 240, 0.36)';
+
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+  ctx.shadowBlur = 14;
+  ctx.fillStyle = '#090c14';
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.strokeStyle = borderCol;
+  ctx.lineWidth = 1.2;
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.stroke();
+
+  const ix = px + 19, iy = py + ph * 0.5;
+  ctx.strokeStyle = accent;
+  ctx.fillStyle = accent;
+  if (isPad) {
+    // 精致迷你手柄图标
+    ctx.lineWidth = 1.4;
+    roundRect(ix - 8, iy - 4.5, 16, 9, 4.2);
+    ctx.stroke();
+    ctx.fillRect(ix - 5.2, iy - 0.8, 3.6, 1.5);
+    ctx.fillRect(ix - 4.1, iy - 1.9, 1.5, 3.6);
+    ctx.beginPath(); ctx.arc(ix + 3.2, iy - 1.1, 1.1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(ix + 5.1, iy + 1.0, 1.1, 0, Math.PI * 2); ctx.fill();
+  } else {
+    // 精致矢量头戴/蓝牙耳机图标
+    ctx.lineWidth = 1.7;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(ix, iy + 1, 6.2, Math.PI, 0);
+    ctx.stroke();
+    roundRect(ix - 7.8, iy - 0.5, 3.2, 6.2, 1.5); ctx.fill();
+    roundRect(ix + 4.6, iy - 0.5, 3.2, 6.2, 1.5); ctx.fill();
+  }
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, px + 34, iy + 0.5);
+  ctx.restore();
+}
+
+// ===== 实时高速网速 & 笔记本电量/充电状态（平时零干扰，高速下载/插电/低电才优雅浮现） =====
+let powerNet = {
+  rx_bps: forceNetMb > 0 ? Math.round(forceNetMb * 1048576) : 0,
+  tx_bps: 0,
+  has_battery: forceBattRaw.length > 0 || forceChargeRaw.length > 0,
+  battery_pct: forceBattRaw ? Math.max(0, Math.min(100, parseInt(forceBattRaw, 10) || 14))
+    : (forceChargeRaw ? Math.max(0, Math.min(100, parseInt(forceChargeRaw, 10) || 68)) : 100),
+  charging: forceChargeRaw.length > 0,
+  plugged_in: forceChargeRaw.length > 0,
+  chargeFlashUntil: forceChargeRaw.length > 0 ? (performance.now() + 999999) : 0,
+  ts: 0,
+};
+
+window.onPowerNetUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  if (forcePowerNet) return;
+  const wasPlugged = powerNet.has_battery ? powerNet.plugged_in : true;
+  powerNet.rx_bps = Number(d.rx_bps) || 0;
+  powerNet.tx_bps = Number(d.tx_bps) || 0;
+  powerNet.has_battery = !!d.has_battery;
+  if (typeof d.battery_pct === 'number') powerNet.battery_pct = d.battery_pct;
+  powerNet.charging = !!d.charging;
+  powerNet.plugged_in = !!d.plugged_in;
+  powerNet.ts = d.ts || 0;
+  if (powerNet.has_battery && !wasPlugged && powerNet.plugged_in) {
+    powerNet.chargeFlashUntil = performance.now() + 3400;
+    try { window.XiaoJuNative?.haptic?.('medium'); } catch (_) {}
+  }
+};
+
+fetch('/api/power_net', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(d => {
+    if (d && typeof d === 'object' && !forcePowerNet) {
+      powerNet.rx_bps = Number(d.rx_bps) || 0;
+      powerNet.tx_bps = Number(d.tx_bps) || 0;
+      powerNet.has_battery = !!d.has_battery;
+      if (typeof d.battery_pct === 'number') powerNet.battery_pct = d.battery_pct;
+      powerNet.charging = !!d.charging;
+      powerNet.plugged_in = !!d.plugged_in;
+      powerNet.ts = d.ts || 0;
+    }
+  })
+  .catch(() => {});
+
+function isLowBatteryNow() {
+  return powerNet.has_battery && !powerNet.plugged_in && powerNet.battery_pct <= 20;
+}
+
+function drawPowerNetOverlays(t) {
+  if (!sensingCfg.power_net && !forcePowerNet) return;
+  if (isOnAirStageActive()) return;
+  const volVisible = t < sysVol.showUntil;
+  const dictVisible = forceDictation || micAct.mode === 'dictation';
+  const focusVisible = focusMode.active;
+  let topY = 14 + (volVisible ? 42 : 0) + (dictVisible ? 36 : 0) + (focusVisible ? 34 : 0);
+
+  // 1. 插上电源瞬间：3.4 秒 MagSafe 风格翡翠绿闪电充电胶囊
+  if (powerNet.has_battery && t < powerNet.chargeFlashUntil) {
+    const rem = powerNet.chargeFlashUntil - t;
+    const fade = rem < 450 ? Math.max(0, rem / 450) : 1;
+    const label = `正在充电 · ${powerNet.battery_pct}%`;
+    ctx.save();
+    ctx.globalAlpha = 0.96 * fade;
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const tw = ctx.measureText(label).width;
+    const pw = Math.min(W - 88, Math.max(136, tw + 44));
+    const ph = 30;
+    const px = (W - pw) * 0.5;
+    const py = topY;
+    topY += 36;
+
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = '#07120e';
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.62)';
+    ctx.lineWidth = 1.2;
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.stroke();
+
+    // 翡翠绿发光闪电图标
+    const bx = px + 18, by = py + ph * 0.5;
+    ctx.save();
+    ctx.shadowColor = '#34d399';
+    ctx.shadowBlur = 10;
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.moveTo(bx + 1.5, by - 7);
+    ctx.lineTo(bx - 4.5, by + 0.5);
+    ctx.lineTo(bx - 0.5, by + 0.5);
+    ctx.lineTo(bx - 2, by + 7);
+    ctx.lineTo(bx + 4.5, by - 0.8);
+    ctx.lineTo(bx + 0.5, by - 0.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    ctx.fillStyle = '#d1fae5';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, px + 30, by + 0.5);
+    ctx.restore();
+  }
+
+  // 2. 高速下载 / 上传胶囊（≥ 2 MB/s 自动浮现，平时零打扰）
+  const rx = powerNet.rx_bps || 0;
+  const tx = powerNet.tx_bps || 0;
+  if (rx >= 2_000_000 || tx >= 2_000_000) {
+    const isDown = rx >= tx;
+    const mbps = ((isDown ? rx : tx) / 1048576).toFixed(1);
+    const accent = isDown ? '#38bdf8' : '#34d399';
+    const label = `${isDown ? '↓' : '↑'} ${mbps} MB/s`;
+    ctx.save();
+    ctx.font = '700 12px "SF Mono", ui-monospace, Menlo, monospace';
+    const tw = ctx.measureText(label).width;
+    const pw = Math.min(W - 88, Math.max(118, tw + 36));
+    const ph = 28;
+    const px = (W - pw) * 0.5;
+    const py = topY;
+
+    ctx.globalAlpha = 0.94;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = '#080c14';
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = isDown ? 'rgba(56, 189, 248, 0.48)' : 'rgba(52, 211, 153, 0.48)';
+    ctx.lineWidth = 1.1;
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.stroke();
+
+    // 呼吸脉冲小光点
+    const pulse = 0.55 + 0.45 * Math.sin(t * 0.009);
+    const dy = py + ph * 0.5;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 8 * pulse;
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.arc(px + 15, dy, 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#e0f2fe';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, px + 24, dy + 0.5);
+    ctx.restore();
+  }
+
+  // 3. 笔记本低电量提醒（≤ 20% 且未插电时，底部居中呼吸提醒）
+  if (isLowBatteryNow()) {
+    const pct = powerNet.battery_pct;
+    const critical = pct <= 10;
+    const accent = critical ? '#fb7185' : '#f59e0b';
+    const label = `低电量 ${pct}% · 请插电`;
+    const pulse = 0.65 + 0.35 * Math.sin(t * 0.0045);
+
+    ctx.save();
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const tw = ctx.measureText(label).width;
+    const pw = Math.min(W - 80, Math.max(152, tw + 48));
+    const ph = 30;
+    const px = (W - pw) * 0.5;
+    const py = H - ph - 14;
+
+    ctx.globalAlpha = 0.95;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = '#14090b';
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = critical ? `rgba(251, 113, 133, ${(0.55 + 0.25 * pulse).toFixed(2)})` : 'rgba(245, 158, 11, 0.56)';
+    ctx.lineWidth = 1.2;
+    roundRect(px, py, pw, ph, ph * 0.5);
+    ctx.stroke();
+
+    // 迷你电池图标（红/琥珀低电格）
+    const bx = px + 14, by = py + ph * 0.5 - 5.5;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.3;
+    roundRect(bx, by, 18, 11, 2.5);
+    ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.fillRect(bx + 19.2, by + 3.2, 2, 4.6);
+    const fillW = Math.max(2.5, Math.round(13.5 * (pct / 100)));
+    ctx.globalAlpha = 0.75 + 0.25 * pulse;
+    roundRect(bx + 2.2, by + 2.2, fillW, 6.6, 1.2);
+    ctx.fill();
+    ctx.globalAlpha = 0.95;
+
+    ctx.fillStyle = critical ? '#ffe4e6' : '#fef3c7';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 27, py + ph * 0.5 + 0.5);
+    ctx.restore();
+  }
+}
+
+// ===== 系统专注模式 / 勿扰模式同步（静谧新月微徽章 + 免打扰柔光） =====
+let focusMode = {
+  active: forceFocus,
+  mode: forceFocus ? (['dnd', 'work', 'sleep', 'personal', 'priority', 'alarms'].includes(forceFocusRaw) ? forceFocusRaw : 'dnd') : 'off',
+  label: forceFocus
+    ? (forceFocusRaw === 'sleep' ? '睡眠模式' : forceFocusRaw === 'work' ? '工作专注' : forceFocusRaw === 'personal' ? '个人专注' : '勿扰模式')
+    : '',
+  ts: 0,
+};
+
+window.onFocusModeUpdate = function (d) {
+  if (!d || typeof d.active !== 'boolean') return;
+  if (forceFocus) return;
+  focusMode.active = !!d.active;
+  focusMode.mode = d.mode || 'off';
+  focusMode.label = d.label || '';
+  focusMode.ts = d.ts || 0;
+};
+
+fetch('/api/focus_mode', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(d => {
+    if (d && typeof d.active === 'boolean' && !forceFocus) {
+      focusMode.active = !!d.active;
+      focusMode.mode = d.mode || 'off';
+      focusMode.label = d.label || '';
+      focusMode.ts = d.ts || 0;
+    }
+  })
+  .catch(() => {});
+
+function drawFocusModePill(t) {
+  if (!focusMode.active || isOnAirStageActive()) return;
+  const isSleep = focusMode.mode === 'sleep';
+  const label = focusMode.label || (isSleep ? '睡眠模式' : '勿扰模式');
+  ctx.save();
+  ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  const textW = ctx.measureText(label).width;
+  const pw = Math.min(W - 88, Math.max(104, textW + 40));
+  const ph = 28;
+  const px = (W - pw) * 0.5;
+  const volVisible = t < sysVol.showUntil;
+  const dictVisible = !isOnAirStageActive() && (forceDictation || micAct.mode === 'dictation');
+  const py = 14 + (volVisible ? 42 : 0) + (dictVisible ? 36 : 0);
+
+  const accent = isSleep ? '#fbbf24' : '#a78bfa';
+  const borderCol = isSleep ? 'rgba(251, 191, 36, 0.44)' : 'rgba(167, 139, 250, 0.46)';
+  const textCol = isSleep ? '#fef3c7' : '#ede9fe';
+  const breathe = 0.78 + 0.22 * Math.sin(t * 0.0022);
+
+  ctx.globalAlpha = 0.94;
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = '#090912';
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.strokeStyle = borderCol;
+  ctx.lineWidth = 1.1;
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.stroke();
+
+  // 左侧精雕微光新月图标
+  const mx = px + 17;
+  const my = py + ph * 0.5;
+  ctx.save();
+  ctx.shadowColor = accent;
+  ctx.shadowBlur = 8 * breathe;
+  ctx.fillStyle = accent;
+  ctx.beginPath();
+  ctx.arc(mx, my, 5.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#090912';
+  ctx.beginPath();
+  ctx.arc(mx + 2.8, my - 1.4, 4.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = textCol;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, px + 29, my + 0.5);
+  ctx.restore();
+}
+
+// ===== 前台 App 与全屏状态感知（阅读金丝眼镜 / 电竞手柄 / 调色台 + 全屏柔光低亮） =====
+let fgApp = {
+  app: forceFgRaw || '',
+  bundle: '',
+  category: ['coding', 'gaming', 'reading', 'creative', 'normal'].includes(forceFgRaw) ? forceFgRaw : 'normal',
+  is_fullscreen: forceFs,
+  ts: 0,
+};
+let fsDimAlpha = forceFs ? 0.56 : 0;
+
+window.onForegroundAppUpdate = function (d) {
+  if (!d || typeof d.category !== 'string') return;
+  if (forceFgRaw) return;
+  fgApp.app = d.app || '';
+  fgApp.bundle = d.bundle || '';
+  fgApp.category = d.category || 'normal';
+  if (!forceFs) fgApp.is_fullscreen = !!d.is_fullscreen;
+  fgApp.ts = d.ts || 0;
+};
+
+fetch('/api/foreground_app', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(d => {
+    if (d && typeof d.category === 'string' && !forceFgRaw) {
+      fgApp.app = d.app || '';
+      fgApp.bundle = d.bundle || '';
+      fgApp.category = d.category || 'normal';
+      if (!forceFs) fgApp.is_fullscreen = !!d.is_fullscreen;
+      fgApp.ts = d.ts || 0;
+    }
+  })
+  .catch(() => {});
+
+function getActiveFgProp() {
+  if (!sensingCfg.foreground_props && !forceFgRaw) return '';
+  const cat = fgApp.category || 'normal';
+  if (cat === 'reading' || cat === 'gaming' || cat === 'creative') return cat;
+  return '';
+}
+
+function drawFullscreenDimOverlay() {
+  const focusDim = focusMode.active ? (focusMode.mode === 'sleep' ? 0.42 : 0.22) : 0;
+  const nightDim = isNightDimHour() ? 0.34 : 0;
+  const fsDim = (forceFs || fgApp.is_fullscreen) ? 0.56 : 0;
+  const target = Math.max(fsDim, focusDim, nightDim);
+  fsDimAlpha += (target - fsDimAlpha) * 0.08;
+  if (fsDimAlpha > 0.008) {
+    ctx.save();
+    ctx.fillStyle = `rgba(0, 0, 0, ${fsDimAlpha.toFixed(3)})`;
+    ctx.fillRect(-6, -6, W + 12, H + 12);
+    ctx.restore();
+  }
+}
+
+// ===== 麦克风 / 摄像头占用感知（会议 ON AIR 勿扰灯箱 + 语音输入顶部胶囊） =====
+let micAct = {
+  mode: forceOnAir ? 'meeting' : (forceDictation ? 'dictation' : 'idle'),
+  app: forceOnAir
+    ? (forceOnAirRaw === '1' || forceOnAirRaw.toLowerCase() === 'true' ? '腾讯会议' : forceOnAirRaw)
+    : (forceDictation ? (forceDictRaw === '1' || forceDictRaw.toLowerCase() === 'true' ? '语音输入' : forceDictRaw) : ''),
+  mic_in_use: forceOnAir || forceDictation,
+  camera_in_use: params.get('cam') === '1',
+  ts: 0,
+};
+
+window.onMicActivityUpdate = function (d) {
+  if (!d || typeof d.mode !== 'string') return;
+  if (forceOnAir || forceDictation) return;
+  micAct.mode = d.mode || 'idle';
+  micAct.app = d.app || '';
+  micAct.mic_in_use = !!d.mic_in_use;
+  micAct.camera_in_use = !!d.camera_in_use;
+  micAct.ts = d.ts || 0;
+};
+
+fetch('/api/mic_activity', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(d => {
+    if (d && typeof d.mode === 'string' && !forceOnAir && !forceDictation) {
+      micAct.mode = d.mode || 'idle';
+      micAct.app = d.app || '';
+      micAct.mic_in_use = !!d.mic_in_use;
+      micAct.camera_in_use = !!d.camera_in_use;
+      micAct.ts = d.ts || 0;
+    }
+  })
+  .catch(() => {});
+
+function isOnAirStageActive() {
+  return forceOnAir || micAct.mode === 'meeting';
+}
+
+function isDictationActive() {
+  return forceDictation || micAct.mode === 'dictation';
+}
+
+function drawOnAirStage(t) {
+  const driftX = Math.sin(t * 0.00018) * 6;
+  const driftY = Math.cos(t * 0.00014) * 4;
+  const cx = W * 0.5 + driftX;
+  const boxW = Math.min(W * 0.56, 368);
+  const boxH = Math.min(H * 0.30, 108);
+  const boxX = cx - boxW * 0.5;
+  const boxY = H * 0.21 + driftY;
+  const boxCy = boxY + boxH * 0.5;
+  const breathe = 0.86 + 0.14 * Math.sin(t * 0.0024);
+
+  ctx.save();
+
+  // 1. 暗室墙面深红背光晕染（柔和自然，不碰四角圆弧）
+  const haloR = Math.max(boxW * 0.68, 230);
+  const halo = ctx.createRadialGradient(cx, boxCy, boxH * 0.22, cx, boxCy, haloR);
+  halo.addColorStop(0, `rgba(225, 29, 72, ${(0.28 * breathe).toFixed(3)})`);
+  halo.addColorStop(0.45, `rgba(159, 18, 57, ${(0.11 * breathe).toFixed(3)})`);
+  halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, W, H);
+
+  // 2. 录音棚级 CNC 拉丝钛灰铝合金灯箱外壳
+  const chassisRad = 20;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+  ctx.shadowBlur = 26;
+  ctx.shadowOffsetY = 10;
+  const chassisG = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+  chassisG.addColorStop(0, '#475060');
+  chassisG.addColorStop(0.14, '#242934');
+  chassisG.addColorStop(0.55, '#12151c');
+  chassisG.addColorStop(0.92, '#1f242e');
+  chassisG.addColorStop(1, '#090b10');
+  ctx.fillStyle = chassisG;
+  roundRect(boxX, boxY, boxW, boxH, chassisRad);
+  ctx.fill();
+  ctx.restore();
+
+  // 金属外倒角高光细线（顶部明亮、底部收暗）
+  const rimG = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+  rimG.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+  rimG.addColorStop(0.35, 'rgba(255, 255, 255, 0.08)');
+  rimG.addColorStop(0.85, 'rgba(255, 255, 255, 0.04)');
+  rimG.addColorStop(1, 'rgba(255, 255, 255, 0.14)');
+  ctx.strokeStyle = rimG;
+  ctx.lineWidth = 1.2;
+  roundRect(boxX + 0.6, boxY + 0.6, boxW - 1.2, boxH - 1.2, chassisRad);
+  ctx.stroke();
+
+  // 四角精密内六角铆钉细节
+  const rivetInset = 11;
+  [
+    [boxX + rivetInset, boxY + rivetInset],
+    [boxX + boxW - rivetInset, boxY + rivetInset],
+    [boxX + rivetInset, boxY + boxH - rivetInset],
+    [boxX + boxW - rivetInset, boxY + boxH - rivetInset],
+  ].forEach(([rx, ry]) => {
+    ctx.fillStyle = '#090b10';
+    ctx.beginPath(); ctx.arc(rx, ry, 2.7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.36)';
+    ctx.beginPath(); ctx.arc(rx - 0.5, ry - 0.5, 1.4, 0, Math.PI * 2); ctx.fill();
+  });
+
+  // 3. 内凹深黑挡框 + 红宝石磨砂亚克力背光面板
+  const padX = 18, padY = 13;
+  const fx = boxX + padX;
+  const fy = boxY + padY;
+  const fw = boxW - padX * 2;
+  const fh = boxH - padY * 2;
+  const faceRad = 12;
+
+  ctx.fillStyle = '#080305';
+  roundRect(fx - 2.5, fy - 2.5, fw + 5, fh + 5, faceRad + 2);
+  ctx.fill();
+
+  const faceG = ctx.createRadialGradient(cx, boxCy - fh * 0.06, fh * 0.08, cx, boxCy, fw * 0.62);
+  faceG.addColorStop(0, `rgba(255, 76, 97, ${(0.98 * breathe).toFixed(3)})`);
+  faceG.addColorStop(0.38, `rgba(225, 29, 72, ${(0.95 * breathe).toFixed(3)})`);
+  faceG.addColorStop(0.76, `rgba(150, 14, 46, ${(0.92 * breathe).toFixed(3)})`);
+  faceG.addColorStop(1, 'rgba(84, 7, 25, 0.96)');
+  ctx.fillStyle = faceG;
+  roundRect(fx, fy, fw, fh, faceRad);
+  ctx.fill();
+
+  // 面板内部微细横向菲涅尔导光纹 + 玻璃弧面高光
+  ctx.save();
+  roundRect(fx, fy, fw, fh, faceRad);
+  ctx.clip();
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.09)';
+  for (let sy = fy + 2; sy < fy + fh; sy += 4) {
+    ctx.fillRect(fx, sy, fw, 1);
+  }
+
+  // 上半部清透玻璃弧面反光（Vision Pro 同款柔光斜切）
+  const glassG = ctx.createLinearGradient(fx, fy, fx, fy + fh * 0.54);
+  glassG.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
+  glassG.addColorStop(0.55, 'rgba(255, 255, 255, 0.05)');
+  glassG.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = glassG;
+  ctx.fillRect(fx, fy, fw, fh * 0.54);
+
+  // 内壁暗影收边
+  ctx.strokeStyle = 'rgba(40, 2, 12, 0.65)';
+  ctx.lineWidth = 3;
+  roundRect(fx + 1, fy + 1, fw - 2, fh - 2, faceRad);
+  ctx.stroke();
+
+  // 4. 脉动指示灯 + ON AIR 发光雕刻字样
+  const fontSize = Math.round(Math.min(fh * 0.56, fw * 0.165, 42));
+  ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const textX = cx + 12;
+  const textY = boxCy + 1.5;
+
+  // 左侧直播 Tally 呼吸小红点
+  const dotPulse = 0.55 + 0.45 * Math.sin(t * 0.0052);
+  const dotX = fx + Math.max(26, fw * 0.125);
+  ctx.save();
+  ctx.shadowColor = '#ffffff';
+  ctx.shadowBlur = 12 * dotPulse;
+  ctx.fillStyle = `rgba(255, 245, 245, ${(0.72 + 0.28 * dotPulse).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.arc(dotX, boxCy, Math.max(5.5, fh * 0.085), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // ON AIR 主文字（白炽内芯 + 红宝石辉光）
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 190, 200, 0.72)';
+  ctx.shadowBlur = 14 * breathe;
+  ctx.fillStyle = '#fff5f6';
+  ctx.fillText('O N  A I R', textX, textY);
+  ctx.restore();
+
+  ctx.restore(); // end face clip
+
+  // 5. 灯箱下方紧凑会议状态条（清晰告知哪款会议软件 + 勿扰状态）
+  const appLabel = micAct.app ? micAct.app : '会议通话中';
+  const subTxt = micAct.camera_in_use
+    ? `${appLabel} · 摄像头已开启 · 勿扰`
+    : `${appLabel} · 勿扰模式`;
+  const subY = boxY + boxH + 24;
+  ctx.fillStyle = 'rgba(253, 164, 175, 0.86)';
+  ctx.font = '600 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(subTxt, cx, subY);
+
+  // 6. 下方安静守候的半眯小猫眼（“嘘，主人开会中，我不打扰”）
+  const eyeCy = Math.min(H - 46, subY + (H - subY) * 0.52);
+  const ew = Math.min(W * 0.064, 48);
+  const eh = Math.min(H * 0.13, 44);
+  const gap = ew * 1.62;
+  const blinkPhase = (t % 5400);
+  const blink = (blinkPhase > 5220) ? Math.max(0.10, Math.abs(1 - (blinkPhase - 5220) / 90)) : 1.0;
+  const quietH = Math.max(4, eh * 0.56 * blink);
+  const lookX = Math.sin(t * 0.0009) * 3.5;
+  const lookY = 1.5;
+
+  [-1, 1].forEach(side => {
+    const ex = cx + side * gap * 0.55;
+    const ey = eyeCy;
+    const rad = Math.min(ew * 0.44, quietH * 0.48);
+
+    ctx.save();
+    ctx.globalAlpha = 0.78;
+    ctx.shadowColor = '#fb7185';
+    ctx.shadowBlur = 16;
+    const eg = ctx.createLinearGradient(ex, ey - quietH / 2, ex, ey + quietH / 2);
+    eg.addColorStop(0, '#ffe4e6');
+    eg.addColorStop(0.28, '#fda4af');
+    eg.addColorStop(1, '#be123c');
+    ctx.fillStyle = eg;
+    roundRect(ex - ew / 2, ey - quietH / 2, ew, quietH, rad);
+    ctx.fill();
+
+    if (quietH > 14) {
+      ctx.save();
+      roundRect(ex - ew / 2, ey - quietH / 2, ew, quietH, rad);
+      ctx.clip();
+      ctx.shadowBlur = 0;
+      // 柔和瞳孔 + 微弱高光
+      const prx = ew * 0.22;
+      const pry = quietH * 0.32;
+      ctx.fillStyle = '#18050b';
+      ctx.beginPath();
+      ctx.ellipse(ex + lookX, ey + lookY, prx, pry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.beginPath();
+      ctx.arc(ex + lookX - prx * 0.34, ey + lookY - pry * 0.28, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      // 上眼睑微垂（安静乖巧的半眯神态）
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+      ctx.fillRect(ex - ew / 2 - 2, ey - quietH / 2 - 2, ew + 4, quietH * 0.24);
+      ctx.restore();
+    }
+    ctx.restore();
+  });
+
+  ctx.restore();
+}
+
+function drawDictationPill(t) {
+  if (isOnAirStageActive()) return;
+  if (!forceDictation && micAct.mode !== 'dictation') return;
+  const label = micAct.app ? micAct.app : '语音输入';
+  const text = `${label} · 聆听中`;
+  ctx.save();
+  ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  const textW = ctx.measureText(text).width;
+  const pw = Math.min(W - 80, Math.max(138, textW + 52));
+  const ph = 30;
+  const px = (W - pw) * 0.5;
+  const volVisible = t < sysVol.showUntil;
+  const py = volVisible ? 56 : 14;
+
+  ctx.globalAlpha = 0.98;
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+  ctx.shadowBlur = 14;
+  ctx.fillStyle = '#0a0a10';
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(251, 146, 60, 0.62)';
+  ctx.lineWidth = 1.2;
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.stroke();
+
+  // 左侧呼吸琥珀色麦克风小圆点 + 3 根迷你律动音柱
+  const pulse = 0.55 + 0.45 * Math.sin(t * 0.008);
+  const dx = px + 16;
+  const dy = py + ph * 0.5;
+  ctx.shadowColor = '#fb923c';
+  ctx.shadowBlur = 8 * pulse;
+  ctx.fillStyle = '#fb923c';
+  ctx.beginPath();
+  ctx.arc(dx, dy, 3.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  for (let i = 0; i < 3; i++) {
+    const bh = 4 + 6 * Math.abs(Math.sin(t * 0.011 + i * 1.25));
+    ctx.fillStyle = 'rgba(253, 186, 116, 0.88)';
+    roundRect(dx + 9 + i * 4.2, dy - bh * 0.5, 2.2, bh, 1.1);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = '#ffedd5';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, dx + 24, dy + 0.5);
+  ctx.restore();
+}
+
+// ===== 系统音量与静音实时同步 HUD（仅变化时弹出 2.6 秒，右侧边缘上下滑动调音量，轻点胶囊切换静音） =====
+let sysVol = {
+  volume: /^\d+$/.test(forceVolRaw) ? Math.min(100, Math.max(0, parseInt(forceVolRaw, 10))) : 50,
+  muted: forceVolRaw === 'mute' || forceVolRaw === 'muted',
+  showUntil: forceVolRaw ? (performance.now() + 999999) : 0,
+  hit: null,
+};
+let lastVolPostAt = 0;
+
+window.onSystemVolumeUpdate = function (d) {
+  if (!d || typeof d.volume !== 'number') return;
+  sysVol.volume = Math.max(0, Math.min(100, Math.round(d.volume)));
+  sysVol.muted = !!d.muted;
+  sysVol.showUntil = performance.now() + 2600;
+};
+
+function sendSystemVolume(payload, optimisticVol, optimisticMuted) {
+  const now = performance.now();
+  if (typeof optimisticVol === 'number') sysVol.volume = Math.max(0, Math.min(100, Math.round(optimisticVol)));
+  if (typeof optimisticMuted === 'boolean') sysVol.muted = optimisticMuted;
+  sysVol.showUntil = now + 2600;
+  try { window.XiaoJuNative?.haptic?.('light'); } catch (_) {}
+  fetch('/api/system_volume', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+    .then(r => r.json())
+    .then(d => {
+      if (d && typeof d.volume === 'number') {
+        sysVol.volume = Math.max(0, Math.min(100, Math.round(d.volume)));
+        sysVol.muted = !!d.muted;
+      }
+    })
+    .catch(() => {});
+}
+
+// 初始拉取一次当前系统音量（静默同步，不弹 HUD）
+fetch('/api/system_volume', { cache: 'no-store' })
+  .then(r => r.json())
+  .then(d => {
+    if (d && typeof d.volume === 'number' && !forceVolRaw) {
+      sysVol.volume = Math.max(0, Math.min(100, Math.round(d.volume)));
+      sysVol.muted = !!d.muted;
+    }
+  })
+  .catch(() => {});
+
+function drawVolumeHudOverlay(t) {
+  if (t >= sysVol.showUntil) {
+    sysVol.hit = null;
+    return;
+  }
+  const rem = sysVol.showUntil - t;
+  const fade = rem < 450 ? Math.max(0, rem / 450) : 1;
+  const pw = Math.min(W - 80, 236);
+  const ph = 36;
+  const px = (W - pw) * 0.5;
+  const py = 14;
+  sysVol.hit = { x: px - 6, y: py - 6, w: pw + 12, h: ph + 12 };
+
+  const muted = sysVol.muted || sysVol.volume <= 0;
+  const accent = muted ? '#fb7185' : ((activeTheme && activeTheme.primary) || '#29e3ff');
+
+  ctx.save();
+  ctx.globalAlpha = 0.94 * fade;
+
+  // 极简毛玻璃暗黑胶囊
+  ctx.fillStyle = 'rgba(8, 12, 20, 0.88)';
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.fill();
+  ctx.strokeStyle = muted ? 'rgba(251, 113, 133, 0.52)' : 'rgba(148, 163, 184, 0.28)';
+  ctx.lineWidth = 1.2;
+  roundRect(px, py, pw, ph, ph * 0.5);
+  ctx.stroke();
+
+  // 左侧喇叭图标
+  const ix = px + 18;
+  const iy = py + ph * 0.5;
+  ctx.fillStyle = accent;
+  ctx.beginPath();
+  ctx.moveTo(ix - 5, iy - 3);
+  ctx.lineTo(ix - 1, iy - 3);
+  ctx.lineTo(ix + 3.5, iy - 6.5);
+  ctx.lineTo(ix + 3.5, iy + 6.5);
+  ctx.lineTo(ix - 1, iy + 3);
+  ctx.lineTo(ix - 5, iy + 3);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = 'round';
+  if (muted) {
+    ctx.beginPath();
+    ctx.moveTo(ix + 7, iy - 3.5); ctx.lineTo(ix + 13, iy + 3.5);
+    ctx.moveTo(ix + 13, iy - 3.5); ctx.lineTo(ix + 7, iy + 3.5);
+    ctx.stroke();
+  } else {
+    if (sysVol.volume > 10) {
+      ctx.beginPath(); ctx.arc(ix + 5.5, iy, 4.2, -0.7, 0.7); ctx.stroke();
+    }
+    if (sysVol.volume > 50) {
+      ctx.beginPath(); ctx.arc(ix + 5.5, iy, 7.6, -0.75, 0.75); ctx.stroke();
+    }
+  }
+
+  // 中间发光音量进度条
+  const barX = px + 40;
+  const barW = pw - 96;
+  const barH = 5;
+  const barY = iy - barH * 0.5;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+  roundRect(barX, barY, barW, barH, 2.5);
+  ctx.fill();
+
+  const fillW = muted ? 0 : Math.max(4, barW * (sysVol.volume / 100));
+  if (fillW > 0) {
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = accent;
+    roundRect(barX, barY, fillW, barH, 2.5);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // 右侧音量百分比 / 静音字样
+  ctx.fillStyle = muted ? '#fda4af' : '#f1f5f9';
+  ctx.font = '700 12px "SF Mono", ui-monospace, Menlo, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(muted ? '静音' : `${sysVol.volume}%`, px + pw - 14, iy + 0.5);
+
+  ctx.restore();
+}
+
+// ===== 复古显像管（CRT）看视频陪伴舞台（弧面玻璃 + 扫描线 + 角落复古台标 + 沉浸陪看猫眼） =====
+const CRT_PLATFORMS = {
+  bilibili:    { ch: 'CH-01', label: 'BILI TV',  col: '#fb7299', col2: '#29e3ff' },
+  youtube:     { ch: 'CH-02', label: 'YT TV',    col: '#ff3b30', col2: '#ff8a80' },
+  douyin:      { ch: 'CH-03', label: 'DOUYIN',   col: '#fe2c55', col2: '#25f4ee' },
+  iqiyi:       { ch: 'CH-04', label: 'iQIYI',    col: '#00be06', col2: '#4ade80' },
+  tencent:     { ch: 'CH-05', label: 'TENCENT',  col: '#38bdf8', col2: '#fbbf24' },
+  youku:       { ch: 'CH-06', label: 'YOUKU',    col: '#38bdf8', col2: '#fb7185' },
+  netflix:     { ch: 'CH-07', label: 'NETFLIX',  col: '#e50914', col2: '#f87171' },
+  twitch:      { ch: 'CH-08', label: 'TWITCH',   col: '#a855f7', col2: '#d8b4fe' },
+  xiaohongshu: { ch: 'CH-09', label: 'RED TV',   col: '#ff2442', col2: '#fda4af' },
+  cinema:      { ch: 'CH-10', label: 'CINEMA',   col: '#fbbf24', col2: '#fde68a' },
+  video:       { ch: 'AV-01', label: 'VIDEO',    col: '#38bdf8', col2: '#7dd3fc' },
+};
+
+let crtLastPlatform = '';
+let crtSwitchAt = 0;
+let crtLookX = 0, crtLookY = 0, crtTgtX = 0, crtTgtY = 0, crtNextLook = 0;
+let crtBlinkAt = 0, crtNextBlink = 2800;
+let crtSlapAt = -9999;
+let crtSignalBad = forceCrtSnow;
+let crtNextGlitchAt = performance.now() + 38000;
+let crtSmackToastUntil = 0;
+
+function slapCrtTv(now) {
+  crtSlapAt = now;
+  crtBlinkAt = now;
+  try { window.XiaoJuNative?.haptic?.('heavy'); } catch (_) {}
+  if (crtSignalBad) {
+    crtSignalBad = false;
+    crtNextGlitchAt = now + 45000 + Math.random() * 35000;
+    crtSmackToastUntil = now + 1800;
+  } else {
+    crtSwitchAt = now;
+  }
+}
+
+function traceCrtTubePath(x, y, w, h, r, bow) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.quadraticCurveTo(x + w * 0.5, y - bow, x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.quadraticCurveTo(x + w + bow * 0.72, y + h * 0.5, x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.quadraticCurveTo(x + w * 0.5, y + h + bow, x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.quadraticCurveTo(x - bow * 0.72, y + h * 0.5, x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawCrtStationLogo(platKey, x, y, t) {
+  const meta = CRT_PLATFORMS[platKey] || CRT_PLATFORMS.video;
+  const flicker = 0.90 + 0.05 * Math.sin(t * 0.017) + 0.03 * Math.sin(t * 0.043);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = 0.78 * flicker;
+  ctx.shadowColor = meta.col;
+  ctx.shadowBlur = 12;
+
+  if (platKey === 'bilibili') {
+    // 纯图标复古小电视水印台标（无框无字）
+    ctx.strokeStyle = meta.col;
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(8, 2); ctx.lineTo(14.5, 8);
+    ctx.moveTo(26, 2); ctx.lineTo(19.5, 8);
+    ctx.stroke();
+    roundRect(3, 8, 28, 20, 5.5);
+    ctx.stroke();
+    // 电视内两只灵动小斜眼
+    ctx.fillStyle = meta.col2;
+    ctx.shadowColor = meta.col2;
+    ctx.shadowBlur = 8;
+    roundRect(9.5, 15, 4.2, 4.8, 1.5); ctx.fill();
+    roundRect(20.3, 15, 4.2, 4.8, 1.5); ctx.fill();
+  } else if (platKey === 'youtube') {
+    ctx.fillStyle = meta.col;
+    roundRect(2, 6, 30, 21, 6);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.beginPath();
+    ctx.moveTo(14, 12); ctx.lineTo(23, 16.5); ctx.lineTo(14, 21);
+    ctx.closePath(); ctx.fill();
+  } else if (platKey === 'tencent') {
+    // 经典三色叠层播放三角台标
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath(); ctx.moveTo(6, 5); ctx.lineTo(28, 16.5); ctx.lineTo(6, 28); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.globalAlpha = 0.72 * flicker;
+    ctx.beginPath(); ctx.moveTo(10, 9); ctx.lineTo(26, 16.5); ctx.lineTo(10, 24); ctx.closePath(); ctx.fill();
+  } else if (platKey === 'douyin') {
+    // 抖音错位双色音符水印
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 2.8;
+    ctx.strokeStyle = meta.col2;
+    ctx.shadowColor = meta.col2;
+    ctx.beginPath();
+    ctx.arc(13, 22, 5.8, 0.2, Math.PI * 1.85);
+    ctx.moveTo(18.8, 22); ctx.lineTo(18.8, 5); ctx.quadraticCurveTo(21.5, 10, 27, 10.5);
+    ctx.stroke();
+    ctx.strokeStyle = meta.col;
+    ctx.shadowColor = meta.col;
+    ctx.beginPath();
+    ctx.arc(14.8, 23, 5.8, 0.2, Math.PI * 1.85);
+    ctx.moveTo(20.6, 23); ctx.lineTo(20.6, 6); ctx.quadraticCurveTo(23.2, 11, 28.5, 11.5);
+    ctx.stroke();
+  } else if (platKey === 'iqiyi') {
+    // 爱奇艺绿圆播台标
+    ctx.fillStyle = meta.col;
+    ctx.beginPath(); ctx.arc(17, 16.5, 12, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(3, 10, 6, 0.85)';
+    ctx.beginPath(); ctx.moveTo(14, 11.5); ctx.lineTo(22.5, 16.5); ctx.lineTo(14, 21.5); ctx.closePath(); ctx.fill();
+  } else if (platKey === 'youku') {
+    // 优酷双弧环台标
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = meta.col;
+    ctx.beginPath(); ctx.arc(17, 16.5, 10.5, Math.PI * 0.15, Math.PI * 1.25); ctx.stroke();
+    ctx.strokeStyle = meta.col2;
+    ctx.shadowColor = meta.col2;
+    ctx.beginPath(); ctx.arc(17, 16.5, 10.5, Math.PI * 1.35, Math.PI * 2.05); ctx.stroke();
+  } else if (platKey === 'netflix') {
+    ctx.fillStyle = meta.col;
+    ctx.font = '900 26px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('N', 16, 26);
+  } else if (platKey === 'twitch') {
+    ctx.strokeStyle = meta.col;
+    ctx.lineWidth = 2.2;
+    roundRect(5, 5, 22, 18, 3); ctx.stroke();
+    ctx.fillStyle = meta.col;
+    ctx.fillRect(12, 10, 2.5, 6); ctx.fillRect(19, 10, 2.5, 6);
+  } else if (platKey === 'cinema') {
+    // 胶片影院水印台标
+    ctx.strokeStyle = meta.col;
+    ctx.lineWidth = 2;
+    roundRect(3, 6, 28, 20, 3.5); ctx.stroke();
+    ctx.fillStyle = meta.col;
+    for (let fy = 9; fy <= 21; fy += 6) {
+      ctx.fillRect(6, fy, 3, 3);
+      ctx.fillRect(25, fy, 3, 3);
+    }
+    ctx.beginPath(); ctx.moveTo(14, 12); ctx.lineTo(21, 16); ctx.lineTo(14, 20); ctx.closePath(); ctx.fill();
+  } else {
+    // 通用复古广播信号塔/圆环台标
+    ctx.strokeStyle = meta.col;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(17, 16.5, 10, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = meta.col;
+    ctx.beginPath(); ctx.arc(17, 16.5, 4, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawCrtVideoStage(t) {
+  const platKey = (forceCrt && CRT_PLATFORMS[forceCrtRaw])
+    ? forceCrtRaw
+    : (CRT_PLATFORMS[M.video_platform] ? M.video_platform : 'video');
+  if (platKey !== crtLastPlatform) {
+    crtLastPlatform = platKey;
+    crtSwitchAt = t;
+  }
+  const meta = CRT_PLATFORMS[platKey] || CRT_PLATFORMS.video;
+  const sinceSwitch = t - crtSwitchAt;
+  const sinceSlap = t - crtSlapAt;
+
+  // 定时偶发老电视信号接触不良（起雪花，拍一下电视机顶瞬间修好！）
+  if (!crtSignalBad && !forceCrtSnow && t > crtNextGlitchAt) {
+    crtSignalBad = true;
+  }
+
+  // 拍电视机顶后的弹簧阻尼震动位移
+  let slapDy = 0, slapTilt = 0;
+  if (sinceSlap >= 0 && sinceSlap < 520) {
+    const p = sinceSlap / 520;
+    const damp = Math.exp(-p * 5.2);
+    slapDy = Math.sin(p * Math.PI * 3.5) * 7.5 * damp;
+    slapTilt = Math.sin(p * Math.PI * 4.5) * 0.018 * damp;
+  }
+
+  // OLED 防烧屏极慢漂移
+  const driftX = Math.sin(t * 0.00018) * 7;
+  const driftY = Math.cos(t * 0.00023) * 4;
+
+  // 经典 80 年代胡桃木 + 香槟金饰条复古 CRT 电视机比例（顶部留出天线+蕾丝布+小仙人掌空间）
+  const cabH = Math.min(H * 0.74, 296);
+  const cabW = Math.min(W * 0.76, cabH * 1.66);
+  const cabX = (W - cabW) * 0.5 + driftX * 0.35;
+  const cabY = (H - cabH) * 0.58 + driftY * 0.35 + slapDy;
+  const cabR = Math.max(16, cabH * 0.078);
+
+  const woodThick = Math.max(8, cabH * 0.036);
+  const faceX = cabX + woodThick;
+  const faceY = cabY + woodThick;
+  const faceW = cabW - woodThick * 2;
+  const faceH = cabH - woodThick * 2;
+  const faceR = Math.max(10, cabR - woodThick * 0.65);
+
+  const panelW = Math.max(66, faceW * 0.175);
+  const bezelPad = Math.max(11, faceH * 0.048);
+
+  // 左侧内嵌弧面显像管玻璃区域
+  const tx = faceX + bezelPad + 5;
+  const ty = faceY + bezelPad + 3;
+  const tw = faceW - panelW - bezelPad * 2 - 8;
+  const th = faceH - bezelPad * 2 - 6;
+  const tr = Math.min(tw, th) * 0.14;
+  const bow = Math.min(tw, th) * 0.044;
+  const crtCx = tx + tw * 0.5;
+  const crtCy = ty + th * 0.5;
+
+  ctx.save();
+  if (Math.abs(slapTilt) > 0.0002) {
+    ctx.translate(cabX + cabW * 0.5, cabY + cabH * 0.5);
+    ctx.rotate(slapTilt);
+    ctx.translate(-(cabX + cabW * 0.5), -(cabY + cabH * 0.5));
+  }
+
+  // 0. 底部极柔和的环境弥散光（胡桃木暖光 + 显像管微蓝反光）
+  const ambG = ctx.createRadialGradient(crtCx, crtCy, th * 0.25, cabX + cabW * 0.5, cabY + cabH * 0.5, cabW * 0.64);
+  ambG.addColorStop(0, 'rgba(41, 227, 255, 0.12)');
+  ambG.addColorStop(0.55, 'rgba(120, 72, 36, 0.08)');
+  ambG.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = ambG;
+  ctx.fillRect(0, 0, W, H);
+
+  // 0.5 顶部极简复古双拉杆金属天线（V 字兔耳天线 + 顶端金属圆珠）
+  const antX = cabX + cabW * 0.36;
+  const antY = cabY + 2;
+  const antH = Math.max(18, cabY * 0.58);
+  ctx.save();
+  ctx.lineCap = 'round';
+  // 天线底座小拱帽
+  const baseG = ctx.createLinearGradient(antX - 14, antY - 6, antX + 14, antY);
+  baseG.addColorStop(0, '#44403c'); baseG.addColorStop(0.5, '#a8a29e'); baseG.addColorStop(1, '#292524');
+  ctx.fillStyle = baseG;
+  ctx.beginPath(); ctx.ellipse(antX, antY, 13, 5, 0, Math.PI, Math.PI * 2); ctx.fill();
+  // 左右两根拉杆天线
+  [[-1, antH * 0.92, antH * 0.86], [1, antH * 1.05, antH * 0.94]].forEach(([dir, dx, dy]) => {
+    const x2 = antX + dir * dx;
+    const y2 = Math.max(8, antY - dy);
+    const ag = ctx.createLinearGradient(antX, antY, x2, y2);
+    ag.addColorStop(0, '#78716c'); ag.addColorStop(0.5, '#e7e5e4'); ag.addColorStop(1, '#a8a29e');
+    ctx.strokeStyle = ag;
+    ctx.lineWidth = 1.9;
+    ctx.beginPath(); ctx.moveTo(antX + dir * 4, antY - 3); ctx.lineTo(x2, y2); ctx.stroke();
+    // 顶端小金属圆珠
+    ctx.fillStyle = '#e7e5e4';
+    ctx.beginPath(); ctx.arc(x2, y2, 2.6, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.restore();
+
+  // 0.6 底部左右两只复古梯形橡胶电视支脚
+  const footY = cabY + cabH - 2;
+  [cabX + cabW * 0.14, cabX + cabW * 0.86].forEach(fx => {
+    ctx.fillStyle = '#1c1917';
+    roundRect(fx - 14, footY, 28, 7, 3); ctx.fill();
+    ctx.fillStyle = 'rgba(214, 184, 132, 0.22)';
+    ctx.fillRect(fx - 11, footY + 1, 22, 1);
+  });
+
+  // 1. 经典胡桃木纹复古电视机外箱体（温润深棕木纹 + 顶部棚拍受光）
+  ctx.save();
+  roundRect(cabX, cabY, cabW, cabH, cabR);
+  ctx.clip();
+  const woodG = ctx.createLinearGradient(cabX, cabY, cabX, cabY + cabH);
+  woodG.addColorStop(0.0, '#5a3922');
+  woodG.addColorStop(0.10, '#442917');
+  woodG.addColorStop(0.50, '#2f1c10');
+  woodG.addColorStop(0.88, '#1e1109');
+  woodG.addColorStop(1.0, '#2a180d');
+  ctx.fillStyle = woodG;
+  ctx.fillRect(cabX, cabY, cabW, cabH);
+  // 极细腻的水平胡桃木纹纤维
+  ctx.fillStyle = 'rgba(15, 7, 3, 0.22)';
+  for (let wy = cabY; wy < cabY + cabH; wy += 4.5) {
+    ctx.fillRect(cabX, wy + Math.sin(wy * 0.18) * 1.2, cabW, 1.1);
+  }
+  ctx.fillStyle = 'rgba(255, 214, 170, 0.04)';
+  for (let wy = cabY + 2; wy < cabY + cabH; wy += 9) {
+    ctx.fillRect(cabX, wy, cabW, 0.9);
+  }
+  ctx.restore();
+
+  // 外木箱顶边温润高光倒角
+  const woodRimG = ctx.createLinearGradient(cabX, cabY, cabX + cabW, cabY + cabH);
+  woodRimG.addColorStop(0.0, 'rgba(253, 224, 184, 0.42)');
+  woodRimG.addColorStop(0.30, 'rgba(180, 130, 88, 0.16)');
+  woodRimG.addColorStop(0.75, 'rgba(120, 78, 46, 0.24)');
+  woodRimG.addColorStop(1.0, 'rgba(60, 36, 20, 0.28)');
+  roundRect(cabX + 0.8, cabY + 0.8, cabW - 1.6, cabH - 1.6, cabR - 0.5);
+  ctx.strokeStyle = woodRimG;
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+
+  // 2. 哑光炭黑前脸面板 + 经典香槟古铜金细饰框（Trinitron 灵魂配色！）
+  const faceG = ctx.createLinearGradient(faceX, faceY, faceX + faceW * 0.2, faceY + faceH);
+  faceG.addColorStop(0.0, '#232226');
+  faceG.addColorStop(0.22, '#17171a');
+  faceG.addColorStop(0.78, '#0f0f12');
+  faceG.addColorStop(1.0, '#18181c');
+  roundRect(faceX, faceY, faceW, faceH, faceR);
+  ctx.fillStyle = faceG;
+  ctx.fill();
+
+  // 香槟金拉丝细饰框
+  const goldRim = ctx.createLinearGradient(faceX, faceY, faceX + faceW, faceY + faceH);
+  goldRim.addColorStop(0.0, 'rgba(235, 205, 152, 0.55)');
+  goldRim.addColorStop(0.35, 'rgba(168, 135, 86, 0.25)');
+  goldRim.addColorStop(0.68, 'rgba(214, 182, 128, 0.42)');
+  goldRim.addColorStop(1.0, 'rgba(110, 86, 52, 0.28)');
+  roundRect(faceX + 0.5, faceY + 0.5, faceW - 1, faceH - 1, faceR);
+  ctx.strokeStyle = goldRim;
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // 3. 显像管深陷阶梯式立体内罩（上暗下亮反斜面，一眼看出厚重内凹深度）
+  const recessPad = 8;
+  const recG = ctx.createLinearGradient(tx - recessPad, ty - recessPad, tx + tw + recessPad, ty + th + recessPad);
+  recG.addColorStop(0.0, '#050507');
+  recG.addColorStop(0.45, '#0c0c10');
+  recG.addColorStop(0.85, '#1f1f25');
+  recG.addColorStop(1.0, '#2d2c33');
+  traceCrtTubePath(tx - recessPad, ty - recessPad, tw + recessPad * 2, th + recessPad * 2, tr + 4.5, bow * 0.72);
+  ctx.fillStyle = recG;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // 显像管深黑橡胶密封内圈
+  traceCrtTubePath(tx - 2.5, ty - 2.5, tw + 5, th + 5, tr + 1, bow * 0.92);
+  ctx.fillStyle = '#020305';
+  ctx.fill();
+
+  // 4. 右侧复古精密金属控制区（拉丝银黑面板 + 刻度双旋钮 + 复古三连按键 + 蜂窝/细孔扬声器 + 暖琥珀电源灯）
+  const px0 = faceX + faceW - panelW;
+  const pcx = px0 + panelW * 0.48;
+  const pInsetX = px0 + 4;
+  const pInsetW = panelW - 12;
+  const pInsetY = faceY + bezelPad;
+  const pInsetH = faceH - bezelPad * 2;
+
+  // 控制区微凹拉丝金属面板
+  const ctrlBg = ctx.createLinearGradient(pInsetX, pInsetY, pInsetX + pInsetW, pInsetY + pInsetH);
+  ctrlBg.addColorStop(0, '#1d1c20');
+  ctrlBg.addColorStop(0.5, '#131316');
+  ctrlBg.addColorStop(1, '#1a191e');
+  roundRect(pInsetX, pInsetY, pInsetW, pInsetH, 8);
+  ctx.fillStyle = ctrlBg;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(214, 184, 132, 0.18)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // 两颗带 12 点刻度圈的精钢旋钮（VHF 调台 + VOL 音量）
+  const knobR = Math.min(pInsetW * 0.30, pInsetH * 0.088);
+  const knobYs = [pInsetY + pInsetH * 0.19, pInsetY + pInsetH * 0.41];
+  knobYs.forEach((ky, idx) => {
+    // 旋钮外围 12 颗微刻度点（经典机械调台刻度）
+    for (let d = 0; d < 12; d++) {
+      const a = (d / 12) * Math.PI * 2 - Math.PI / 2;
+      const dr = knobR + 4.8;
+      ctx.fillStyle = (d % 3 === 0) ? 'rgba(235, 205, 152, 0.55)' : 'rgba(161, 161, 170, 0.25)';
+      ctx.beginPath();
+      ctx.arc(pcx + Math.cos(a) * dr, ky + Math.sin(a) * dr, d % 3 === 0 ? 1.15 : 0.75, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // 阴影底托
+    ctx.fillStyle = '#050507';
+    ctx.beginPath(); ctx.arc(pcx, ky + 1.8, knobR + 1.8, 0, Math.PI * 2); ctx.fill();
+    // 金属旋钮外圈（香槟银拉丝）
+    const kg = ctx.createLinearGradient(pcx - knobR, ky - knobR, pcx + knobR, ky + knobR);
+    kg.addColorStop(0, '#d6d3d1');
+    kg.addColorStop(0.35, '#57534e');
+    kg.addColorStop(0.75, '#1c1917');
+    kg.addColorStop(1, '#78716c');
+    ctx.fillStyle = kg;
+    ctx.beginPath(); ctx.arc(pcx, ky, knobR, 0, Math.PI * 2); ctx.fill();
+    // 旋钮内凹黑芯
+    ctx.fillStyle = '#141417';
+    ctx.beginPath(); ctx.arc(pcx, ky, knobR * 0.72, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(235, 205, 152, 0.35)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+    // 拨片指针
+    const ang = idx === 0
+      ? (-0.8 + (Object.keys(CRT_PLATFORMS).indexOf(platKey) * 0.52))
+      : 0.62;
+    ctx.strokeStyle = '#f5e6cc';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(pcx + Math.cos(ang) * (knobR * 0.15), ky + Math.sin(ang) * (knobR * 0.15));
+    ctx.lineTo(pcx + Math.cos(ang) * (knobR * 0.76), ky + Math.sin(ang) * (knobR * 0.76));
+    ctx.stroke();
+  });
+
+  // 经典复古 3 颗微凸按键（色度 / 对比 / 静音质感）
+  const btnY = pInsetY + pInsetH * 0.55;
+  const btnGap = pInsetW * 0.26;
+  [-1, 0, 1].forEach(bi => {
+    const bx = pcx + bi * btnGap - 4;
+    ctx.fillStyle = '#09090b';
+    roundRect(bx - 0.8, btnY - 0.8, 9.6, 5.6, 1.8); ctx.fill();
+    const bg = ctx.createLinearGradient(bx, btnY, bx, btnY + 4);
+    bg.addColorStop(0, '#a8a29e'); bg.addColorStop(1, '#44403c');
+    ctx.fillStyle = bg;
+    roundRect(bx, btnY, 8, 4, 1.4); ctx.fill();
+  });
+
+  // 复古细密点阵扬声器网罩
+  const grillTop = pInsetY + pInsetH * 0.63;
+  const grillBot = pInsetY + pInsetH * 0.83;
+  const grillW = pInsetW * 0.66;
+  for (let gy = grillTop; gy <= grillBot; gy += 4.6) {
+    ctx.fillStyle = '#050507';
+    roundRect(pcx - grillW * 0.5, gy, grillW, 1.9, 0.9); ctx.fill();
+    ctx.fillStyle = 'rgba(235, 205, 152, 0.08)';
+    ctx.fillRect(pcx - grillW * 0.5, gy + 1.9, grillW, 0.5);
+  }
+
+  // 右下角复古暖橙红宝石电源灯 + 微铭牌
+  const ledY = pInsetY + pInsetH * 0.90;
+  ctx.save();
+  ctx.shadowColor = '#f97316';
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = '#fb923c';
+  ctx.beginPath(); ctx.arc(pcx - 10, ledY, 2.8, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(235, 205, 152, 0.52)';
+  ctx.font = '700 6.5px "SF Mono", ui-monospace, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('PWR', pcx - 4, ledY + 2.2);
+  ctx.restore();
+
+  // 显像管正下方细小复古金属品牌铭牌（XIAOJU）
+  ctx.save();
+  ctx.fillStyle = 'rgba(235, 205, 152, 0.42)';
+  ctx.font = '700 7.5px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('X I A O J U', crtCx, faceY + faceH - 4.2);
+  ctx.restore();
+
+  // 5. 裁剪进弧面显像管玻璃内部
+  ctx.save();
+  traceCrtTubePath(tx, ty, tw, th, tr, bow);
+  ctx.clip();
+
+  // 荧光屏深邃底色（带轻微显像管屏幕呼吸）
+  const flick = 0.5 + 0.5 * Math.sin(t * 0.0055) * Math.cos(t * 0.0031);
+  const bgG = ctx.createRadialGradient(crtCx, crtCy, 12, crtCx, crtCy, Math.max(tw, th) * 0.64);
+  bgG.addColorStop(0, `rgba(14, 30, 48, ${0.46 + flick * 0.14})`);
+  bgG.addColorStop(0.58, 'rgba(5, 11, 20, 0.88)');
+  bgG.addColorStop(1, '#010308');
+  ctx.fillStyle = bgG;
+  ctx.fillRect(tx - 20, ty - 20, tw + 40, th + 40);
+
+  // 6. 显像管屏幕正中央：小橘沉浸陪看猫眼
+  if (t > crtNextLook) {
+    crtTgtX = (Math.random() * 2 - 1) * Math.min(32, tw * 0.075);
+    crtTgtY = (Math.random() * 2 - 1) * Math.min(13, th * 0.065);
+    crtNextLook = t + 1600 + Math.random() * 2600;
+  }
+  crtLookX += (crtTgtX - crtLookX) * 0.07;
+  crtLookY += (crtTgtY - crtLookY) * 0.07;
+
+  if (t > crtNextBlink) {
+    crtBlinkAt = t;
+    crtNextBlink = t + 2800 + Math.random() * 3800;
+  }
+  let crtBlink = 1;
+  const cbt = t - crtBlinkAt;
+  if (cbt >= 0 && cbt < 170) crtBlink = Math.max(0.06, Math.abs(1 - cbt / 85));
+
+  const eyeCol = (activeTheme && activeTheme.primary) || '#29e3ff';
+  const eyeEnd = (activeTheme && activeTheme.deep) || '#0077cc';
+  const ew = Math.min(tw * 0.215, 108);
+  const eh = Math.min(th * 0.46, 118);
+  const gap = ew * 1.42;
+  const jitterX = (sinceSwitch < 360 || crtSignalBad)
+    ? ((Math.random() - 0.5) * (crtSignalBad ? 7.5 : 14))
+    : 0;
+
+  [-1, 1].forEach(side => {
+    const normX = Math.max(-1, Math.min(1, crtLookX / 32));
+    const normY = Math.max(-1, Math.min(1, crtLookY / 13));
+    const ex = crtCx + side * gap * 0.54 + crtLookX + jitterX;
+    const ey = crtCy + th * 0.06 + crtLookY + Math.sin(t * 0.0024) * 2.2;
+    const w = ew * (1 - side * normX * 0.08);
+    const h = eh * crtBlink * 0.92;
+    const rad = Math.min(w * 0.40, h * 0.48);
+
+    // 显像管 RGB 荧光色散残影
+    ctx.save();
+    ctx.globalAlpha = 0.26;
+    ctx.fillStyle = '#ff3b5c';
+    roundRect(ex - w / 2 - 2.4, ey - h / 2, w, h, rad); ctx.fill();
+    ctx.fillStyle = '#29e3ff';
+    roundRect(ex - w / 2 + 2.4, ey - h / 2, w, h, rad); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.shadowColor = eyeCol;
+    ctx.shadowBlur = 24;
+    const eg = ctx.createLinearGradient(ex, ey - h / 2, ex, ey + h / 2);
+    eg.addColorStop(0, '#ffffff');
+    eg.addColorStop(0.20, eyeCol);
+    eg.addColorStop(1, eyeEnd);
+    ctx.fillStyle = eg;
+    roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+    ctx.fill();
+
+    if (h > 26) {
+      roundRect(ex - w / 2, ey - h / 2, w, h, rad);
+      ctx.clip();
+      ctx.shadowBlur = 0;
+
+      const pRadX = w * 0.25;
+      const pRadY = h * 0.27;
+      const pupX = ex + normX * (w * 0.28);
+      const pupY = ey + normY * (h * 0.24);
+      const pg = ctx.createRadialGradient(pupX, pupY, 2, pupX, pupY, Math.max(pRadX, pRadY));
+      pg.addColorStop(0, '#02060c');
+      pg.addColorStop(0.80, '#041224');
+      pg.addColorStop(1, 'rgba(4, 18, 36, 0.25)');
+      ctx.fillStyle = pg;
+      ctx.beginPath(); ctx.ellipse(pupX, pupY, pRadX, pRadY, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.fillStyle = `rgba(255,255,255,${0.88 + flick * 0.10})`;
+      ctx.beginPath();
+      ctx.arc(pupX - pRadX * 0.34, pupY - pRadY * 0.32, Math.max(3.5, pRadX * 0.27), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = meta.col;
+      ctx.globalAlpha = 0.55 + flick * 0.35;
+      ctx.beginPath();
+      ctx.arc(pupX + pRadX * 0.28, pupY + pRadY * 0.26, Math.max(2.2, pRadX * 0.16), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  });
+
+  // 7. 隔着一层厚重曲面黑玻璃的纵深层（对标 Vision Pro 烟熏玻璃 + 流动荧光弥散）
+  const glassTint = ctx.createRadialGradient(crtCx, crtCy - th * 0.08, th * 0.14, crtCx, crtCy, tw * 0.62);
+  glassTint.addColorStop(0.0, 'rgba(0, 6, 14, 0.12)');
+  glassTint.addColorStop(0.62, 'rgba(0, 4, 12, 0.32)');
+  glassTint.addColorStop(0.88, 'rgba(0, 2, 8, 0.64)');
+  glassTint.addColorStop(1.0, 'rgba(0, 0, 4, 0.88)');
+  ctx.fillStyle = glassTint;
+  ctx.fillRect(tx - 16, ty - 16, tw + 32, th + 32);
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+  const [tr1, tg1, tb1] = activeTheme.rgb;
+  const glx = crtCx + Math.sin(t * 0.0013) * (tw * 0.24);
+  const gly = crtCy + Math.cos(t * 0.0011) * (th * 0.18);
+  const auraG = ctx.createRadialGradient(glx, gly, 10, glx, gly, tw * 0.44);
+  auraG.addColorStop(0, `rgba(${tr1}, ${tg1}, ${tb1}, 0.22)`);
+  auraG.addColorStop(0.5, `rgba(${tr1}, ${tg1}, ${tb1}, 0.08)`);
+  auraG.addColorStop(1, `rgba(${tr1}, ${tg1}, ${tb1}, 0)`);
+  ctx.fillStyle = auraG;
+  ctx.fillRect(tx - 16, ty - 16, tw + 32, th + 32);
+  ctx.restore();
+
+  // 8. 经典显像管全屏水平扫描线 + 滚动刷新亮带
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.26)';
+  for (let sy = ty - 6; sy < ty + th + 6; sy += 3.2) {
+    ctx.fillRect(tx - 10, sy, tw + 20, 1.3);
+  }
+  const rollY = ty + ((t * 0.055) % (th + 60)) - 30;
+  const rollG = ctx.createLinearGradient(0, rollY - 18, 0, rollY + 18);
+  rollG.addColorStop(0, 'rgba(255,255,255,0)');
+  rollG.addColorStop(0.5, 'rgba(180,235,255,0.06)');
+  rollG.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = rollG;
+  ctx.fillRect(tx - 10, rollY - 18, tw + 20, 36);
+
+  // 9. 切台瞬间（前 360ms）或信号抽风时的老电视雪花噪点
+  if (sinceSwitch < 360 || crtSignalBad) {
+    const snowA = crtSignalBad ? 0.34 : (1 - sinceSwitch / 360) * 0.48;
+    const snowCnt = crtSignalBad ? 34 : 42;
+    ctx.save();
+    for (let i = 0; i < snowCnt; i++) {
+      const sx = tx + Math.random() * tw;
+      const sy = ty + Math.random() * th;
+      const sw = 8 + Math.random() * 72;
+      ctx.fillStyle = `rgba(220, 240, 255, ${(Math.random() * snowA).toFixed(3)})`;
+      ctx.fillRect(sx, sy, sw, 1.8);
+    }
+    if (crtSignalBad) {
+      // 经典老电视横向同步撕裂条 + 底部微提示“拍一拍电视顶”
+      const tearY = ty + ((t * 0.14) % th);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.fillRect(tx, tearY, tw, 4);
+      ctx.fillStyle = 'rgba(253, 224, 184, 0.72)';
+      ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('信号雪花 · 拍一下电视机顶试试', crtCx, ty + th - 14);
+    }
+    ctx.restore();
+  }
+  if (t < crtSmackToastUntil) {
+    const tf = Math.min(1, (crtSmackToastUntil - t) / 450);
+    ctx.save();
+    ctx.globalAlpha = 0.88 * tf;
+    ctx.fillStyle = '#4ade80';
+    ctx.shadowColor = '#22c55e';
+    ctx.shadowBlur = 8;
+    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('啪！信号好啦 ✓', crtCx, ty + th - 14);
+    ctx.restore();
+  }
+
+  // 10. Vision Pro 级曲面玻璃棚拍天光柔反光 + 顶弧锐利高光丝带
+  const domeRefl = ctx.createLinearGradient(crtCx, ty - bow, crtCx, crtCy + th * 0.08);
+  domeRefl.addColorStop(0.0, 'rgba(255, 255, 255, 0.22)');
+  domeRefl.addColorStop(0.28, 'rgba(226, 232, 240, 0.08)');
+  domeRefl.addColorStop(0.62, 'rgba(255, 255, 255, 0.01)');
+  domeRefl.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = domeRefl;
+  ctx.beginPath();
+  ctx.ellipse(crtCx, ty + th * 0.08, tw * 0.48, th * 0.36, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const topSpec = ctx.createLinearGradient(tx + tr * 0.8, ty, tx + tw - tr * 0.8, ty);
+  topSpec.addColorStop(0.0, 'rgba(255, 255, 255, 0)');
+  topSpec.addColorStop(0.20, 'rgba(255, 255, 255, 0.18)');
+  topSpec.addColorStop(0.50, 'rgba(255, 255, 255, 0.38)');
+  topSpec.addColorStop(0.80, 'rgba(255, 255, 255, 0.18)');
+  topSpec.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+  ctx.strokeStyle = topSpec;
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(tx + tr * 1.0, ty + 6);
+  ctx.quadraticCurveTo(crtCx, ty - bow + 6.5, tx + tw - tr * 1.0, ty + 6);
+  ctx.stroke();
+
+  // 11. 显像管玻璃内部安全区：左上角复古电视台台标 + 右上角荧光绿频道号
+  drawCrtStationLogo(platKey, tx + 18, ty + 16, t);
+
+  ctx.save();
+  const osdAlpha = sinceSwitch < 4000 ? 0.92 : 0.42;
+  ctx.globalAlpha = osdAlpha;
+  ctx.shadowColor = '#22c55e';
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = '#4ade80';
+  ctx.font = '700 15px "SF Mono", ui-monospace, Menlo, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText(meta.ch, tx + tw - 18, ty + 37);
+  ctx.restore();
+
+  ctx.restore(); // end clip
+
+  // 显像管玻璃内边缘精密香槟银微光描边
+  const tubeRim = ctx.createLinearGradient(tx, ty - bow, tx + tw, ty + th + bow);
+  tubeRim.addColorStop(0.0, 'rgba(235, 214, 180, 0.42)');
+  tubeRim.addColorStop(0.35, 'rgba(120, 113, 108, 0.22)');
+  tubeRim.addColorStop(0.70, 'rgba(214, 184, 132, 0.28)');
+  tubeRim.addColorStop(1.0, 'rgba(68, 64, 60, 0.24)');
+  traceCrtTubePath(tx, ty, tw, th, tr, bow);
+  ctx.strokeStyle = tubeRim;
+  ctx.lineWidth = 1.9;
+  ctx.stroke();
+
+  // 12. 中国家庭老电视灵魂：掀起来叠搭在电视机顶的复古米白钩花蕾丝防尘布 + 右顶迷你防辐射小仙人掌！
+  ctx.save();
+  const laceL = cabX + cabR * 0.72;
+  const laceR = cabX + cabW - cabR * 0.72;
+  const laceW = laceR - laceL;
+  const laceTopY = cabY - 4.5;
+  const laceHang = Math.max(9, woodThick * 1.15);
+
+  // 蕾丝防尘布投在木箱顶部的柔和暗影
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
+  roundRect(laceL + 2, cabY + 2, laceW - 4, laceHang + 3, 4);
+  ctx.fill();
+
+  // 叠搭在电视顶上的米白复古棉麻防尘布主体
+  const clothG = ctx.createLinearGradient(0, laceTopY, 0, cabY + laceHang);
+  clothG.addColorStop(0.0, '#f5efe4');
+  clothG.addColorStop(0.45, '#e8decb');
+  clothG.addColorStop(1.0, '#cbbba0');
+  ctx.fillStyle = clothG;
+  roundRect(laceL, laceTopY, laceW, laceHang + 4, 4);
+  ctx.fill();
+
+  // 细腻布料褶皱纹
+  ctx.strokeStyle = 'rgba(138, 118, 92, 0.22)';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(laceL + 10, cabY + 0.5);
+  ctx.lineTo(laceR - 10, cabY + 0.5);
+  ctx.stroke();
+
+  // 下沿精致半圆钩花蕾丝波浪花边 + 镂空小针眼
+  const scallopR = 5.2;
+  const scallopY = cabY + laceHang - 1;
+  ctx.fillStyle = '#ddd1bc';
+  for (let sx = laceL + scallopR; sx <= laceR - scallopR; sx += scallopR * 2) {
+    ctx.beginPath();
+    ctx.arc(sx, scallopY, scallopR, 0, Math.PI);
+    ctx.fill();
+    // 蕾丝镂空针眼
+    ctx.fillStyle = 'rgba(35, 22, 13, 0.42)';
+    ctx.beginPath();
+    ctx.arc(sx, scallopY + 1.4, 1.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ddd1bc';
+  }
+  // 蕾丝花边底部细白边提亮
+  ctx.strokeStyle = 'rgba(255, 250, 240, 0.45)';
+  ctx.lineWidth = 0.8;
+  for (let sx = laceL + scallopR; sx <= laceR - scallopR; sx += scallopR * 2) {
+    ctx.beginPath();
+    ctx.arc(sx, scallopY, scallopR, 0.15, Math.PI - 0.15);
+    ctx.stroke();
+  }
+
+  // 右侧电视机顶：迷你防辐射小仙人掌（拍电视时会跟着晃动！）
+  const cacX = cabX + cabW - panelW * 0.62;
+  const cacBaseY = laceTopY + 1;
+  const cacWobble = (sinceSlap >= 0 && sinceSlap < 700)
+    ? Math.sin((sinceSlap / 700) * Math.PI * 5) * 0.18 * Math.exp(-(sinceSlap / 700) * 3.5)
+    : Math.sin(t * 0.0016) * 0.015;
+  ctx.save();
+  ctx.translate(cacX, cacBaseY);
+  ctx.rotate(cacWobble);
+  // 陶土小花盆
+  const potG = ctx.createLinearGradient(-10, -14, 10, 0);
+  potG.addColorStop(0, '#d97706'); potG.addColorStop(0.55, '#b45309'); potG.addColorStop(1, '#78350f');
+  ctx.fillStyle = potG;
+  ctx.beginPath();
+  ctx.moveTo(-8, 0); ctx.lineTo(-10, -12); ctx.lineTo(10, -12); ctx.lineTo(8, 0); ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#c2410c';
+  roundRect(-11.5, -14.5, 23, 3.6, 1.5); ctx.fill();
+  // 胖乎乎仙人掌主茎 + 左右小手臂
+  const cG = ctx.createLinearGradient(-6, -34, 6, -14);
+  cG.addColorStop(0, '#4ade80'); cG.addColorStop(0.55, '#16a34a'); cG.addColorStop(1, '#14532d');
+  ctx.fillStyle = cG;
+  roundRect(-5.2, -33, 10.4, 20, 5.2); ctx.fill();
+  // 左小臂
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 4.2;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(-4, -21); ctx.lineTo(-9.5, -21); ctx.lineTo(-9.5, -26.5); ctx.stroke();
+  // 右小臂
+  ctx.beginPath(); ctx.moveTo(4, -24); ctx.lineTo(9.2, -24); ctx.lineTo(9.2, -29); ctx.stroke();
+  // 顶部一朵超小粉红仙人掌花
+  ctx.fillStyle = '#fb7185';
+  ctx.beginPath(); ctx.arc(0, -34.2, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath(); ctx.arc(0, -34.2, 1.0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+
+  ctx.restore();
+}
 
 function getActivePomo() {
   const p = D.pomodoro;
@@ -1538,6 +3386,33 @@ let seqDur = 3200; // 自动演出 3.4 秒悠闲电影感；手动单点 1.8 秒
 let autoBrief = false;
 let panelPage = urlPage !== null ? (+urlPage % 3) : 0;
 let approvalBtns = [];
+let lastArBounds = null;
+const arHudLogs = [];
+const arHudSeenIds = new Set();
+let arHudScrollOffset = 0;
+let arHudLastAt = 0;
+
+function pushAgentHudLog(item) {
+  if (!item || !item.text) return;
+  const id = item.id != null ? String(item.id) : `${item.app || ''}:${item.text}:${Math.floor(item.ts || 0)}`;
+  if (arHudSeenIds.has(id)) return;
+  arHudSeenIds.add(id);
+  if (arHudSeenIds.size > 120) {
+    const first = arHudSeenIds.values().next().value;
+    if (first !== undefined) arHudSeenIds.delete(first);
+  }
+  const now = performance.now();
+  arHudLogs.push({
+    app: String(item.app || '').toLowerCase(),
+    kind: String(item.kind || 'tool'),
+    text: String(item.text || '').trim(),
+    bornAt: now,
+  });
+  while (arHudLogs.length > 7) arHudLogs.shift();
+  arHudScrollOffset = Math.min(54, arHudScrollOffset + 18);
+  arHudLastAt = now;
+}
+window.pushAgentHudLog = pushAgentHudLog;
 let followupBtn = null;
 let lastPageFlip = performance.now();
 let lastInteract = performance.now();
@@ -1564,6 +3439,35 @@ function triggerCloseSequence() {
 }
 
 function wakeToCamp(isAuto = false) { triggerOpenSequence(isAuto); }
+window.openCampView = function () { triggerOpenSequence(false); };
+
+let motionTiltX = 0, motionTiltY = 0, motionShakeUntil = 0, motionFaceDown = false;
+let motionEnabled = true, faceDownSleepEnabled = true;
+window.setMotionConfig = function (cfg) {
+  if (!cfg) return;
+  if (typeof cfg.motionOn === 'boolean') motionEnabled = cfg.motionOn;
+  if (typeof cfg.faceDownSleep === 'boolean') faceDownSleepEnabled = cfg.faceDownSleep;
+  if (!motionEnabled) { motionTiltX = 0; motionTiltY = 0; motionShakeUntil = 0; }
+  if (!faceDownSleepEnabled) { motionFaceDown = false; }
+};
+window.onMotionTilt = function (tx, ty) {
+  if (!motionEnabled) return;
+  motionTiltX = Math.max(-1, Math.min(1, Number(tx) || 0));
+  motionTiltY = Math.max(-1, Math.min(1, Number(ty) || 0));
+};
+window.onMotionShake = function () {
+  if (!motionEnabled) return;
+  motionShakeUntil = performance.now() + 2400;
+  window.XiaoJuBridge?.haptic?.('medium');
+};
+window.onFaceDownChange = function (down) {
+  if (!faceDownSleepEnabled) { motionFaceDown = false; return; }
+  const next = !!down;
+  if (next !== motionFaceDown) {
+    motionFaceDown = next;
+    if (!next) window.XiaoJuBridge?.haptic?.('light');
+  }
+};
 function sleepToEyes() { triggerCloseSequence(); }
 
 const ptr = { down: false, x: 0, y: 0, startX: 0, startY: 0 };
@@ -1571,11 +3475,19 @@ let eyeDragMode = '';
 let eyePatUntil = 0, eyePatScore = 0, lastPatX = 0, lastPatEventAt = 0;
 const patParticles = [];
 let eyeTappedPomo = false;
+let volDragStartY = 0, volDragStartVal = 50;
 function onDown(x, y) {
   ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
   eyeTappedEye = false;
   eyeTappedPomo = false;
   eyeDragMode = '';
+  // 右侧边缘（x > 82% 宽度）上下滑动直接调节电脑系统音量
+  if (x > W * 0.82 && !hydrateActive) {
+    eyeDragMode = 'volume';
+    volDragStartY = y;
+    volDragStartVal = sysVol.volume;
+    return;
+  }
   if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
     if (isPomoActive()) {
       const g = getPomoClockGeom();
@@ -1597,6 +3509,21 @@ function onDown(x, y) {
 function onMove(x, y) {
   if (!ptr.down) return;
   ptr.x = x; ptr.y = y;
+  if (eyeDragMode === 'volume') {
+    const dy = volDragStartY - y;
+    if (Math.abs(dy) > 10) {
+      const target = Math.max(0, Math.min(100, Math.round(volDragStartVal + (dy / Math.max(140, H * 0.55)) * 100)));
+      const now = performance.now();
+      sysVol.volume = target;
+      sysVol.muted = target === 0;
+      sysVol.showUntil = now + 2600;
+      if (now - lastVolPostAt > 120) {
+        lastVolPostAt = now;
+        sendSystemVolume({ volume: target }, target, target === 0);
+      }
+    }
+    return;
+  }
   if (scene === 'eyes' && !isMusicStageActive() && !hydrateActive) {
     if (eyeDragMode === 'poke') {
       checkEyePoke(x, y, false);
@@ -1655,9 +3582,20 @@ function onUp(x, y) {
       sendPetEvent('agent_followup', 1);
       return;
     }
+    if (sysVol.hit && performance.now() < sysVol.showUntil &&
+        x >= sysVol.hit.x && x <= sysVol.hit.x + sysVol.hit.w &&
+        y >= sysVol.hit.y && y <= sysVol.hit.y + sysVol.hit.h) {
+      sendSystemVolume({ toggle_mute: true }, sysVol.volume, !sysVol.muted);
+      return;
+    }
     if (hydrateActive) {
       // 点一下屏幕关闭喝水提醒
       hydrateActive = false;
+      return;
+    }
+    if (isVideoStageActive()) {
+      // 拍一下老电视：物理抖动 + 小仙人掌晃动 + 瞬间修好信号雪花！
+      slapCrtTv(now);
       return;
     }
     if (isMusicStageActive()) {
@@ -1707,6 +3645,11 @@ function onUp(x, y) {
       }
     }
   } else if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    if (isVideoStageActive()) {
+      // 拍一下老电视：物理抖动 + 小仙人掌晃动 + 瞬间修好信号雪花！
+      slapCrtTv(now);
+      return;
+    }
     if (isMusicStageActive()) {
       sendMusicCmd(dx < 0 ? 'next' : 'prev');
     } else if (scene === 'eyes') triggerOpenSequence(false);
@@ -1761,7 +3704,7 @@ let lastPetVoiceAt = 0;
 
 function sendPetEvent(ev, cnt = 1) {
   const now = performance.now();
-  if (now - lastPetVoiceAt < 1100) return;
+  if (now - lastPetVoiceAt < 450) return;
   lastPetVoiceAt = now;
   fetch('/api/pet_event', {
     method: 'POST',
@@ -1916,21 +3859,27 @@ function drawEyesLockscreen(t, alpha) {
       return;
     }
   }
-  const away = !P.present;
+  const away = !P.present && !forceFgRaw && !forceFocus && !forcePomo && !forcePowerNet && !forcePeripheral;
   const welcome = t < eyeWelcomeUntil;
   const talking = !!P.talking;
   const patting = t < eyePatUntil;
   const protesting = eyeBlackoutStart > 0 && t < eyeBlackoutStart;
   const poked = protesting || t < eyePokeUntil;
+  const approvalActive = !!(P.approval && P.approval.id);
   const nowDate = new Date();
   const hrNow = nowDate.getHours();
   const minNow = nowDate.getMinutes();
   const lateNight = forceLate || (((hrNow === 23 && minNow >= 30) || (hrNow >= 0 && hrNow < 5)) && !away);
-  const workingBusy = !away && !poked && !protesting && !welcome && !patting
-    && ((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70);
+  const workingBusy = approvalActive || (!away && !poked && !protesting && !welcome && !patting
+    && ((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70));
+  const padHandshake = peripheralToast.kind === 'gamepad' && t < peripheralToast.showUntil;
+  const fgProp = (!away && !poked && !protesting && !welcome && !patting && !workingBusy)
+    ? (padHandshake ? 'gaming' : getActiveFgProp())
+    : '';
+  const fgFocused = !away && (fgApp.category !== 'normal' || fgApp.is_fullscreen || focusMode.active);
   const tired90 = !away && !welcome && !poked && !patting && !workingBusy && (Number(P.seated_min || 0) >= 90);
   const sleepyState = lateNight || tired90;
-  if (sleepyState && !away && !welcome && !poked && !talking && !workingBusy) {
+  if (sleepyState && !away && !welcome && !poked && !talking && !workingBusy && !fgFocused) {
     if (t > eyeNextYawnAt) {
       eyeYawnUntil = t + 2400;
       eyeNextYawnAt = t + 14000 + Math.random() * 9000;
@@ -1958,8 +3907,8 @@ function drawEyesLockscreen(t, alpha) {
   const pomo = getActivePomo();
   const pomoActive = !!pomo;
   updatePomoPeek(t, pomo);
-  // 待机小老鼠：与猫眼真正的“你追我赶”（专注番茄钟或高负载忙活期间不出来打扰）
-  if (!away && !poked && !protesting && !laserActive && !camStream && !welcome && !pomoActive && !workingBusy) {
+  // 待机小老鼠：与猫眼真正的“你追我赶”（专注番茄钟、高负载忙活或前台专注场景期间不出来打扰）
+  if (!away && !poked && !protesting && !laserActive && !camStream && !welcome && !pomoActive && !workingBusy && !fgFocused) {
     if (!eyeMouse.active && t > eyeMouse.nextAt) {
       const fromLeft = Math.random() < 0.5;
       const topSide = Math.random() < 0.5;
@@ -2095,9 +4044,9 @@ function drawEyesLockscreen(t, alpha) {
     eyeTgtY = Math.max(-maxLookY, Math.min(maxLookY, camTrackY * 1.25));
   } else if (away) {
     eyeTgtX = 0; eyeTgtY = 12;
-  } else if (workingBusy && t > eyeNextLook) {
-    // 戴 VR 专注干活：居中稳重，仅在极小范围内缓慢阅读微扫视
-    eyeTgtX = (Math.random() * 2 - 1) * maxLookX * 0.14;
+  } else if ((workingBusy || fgProp) && t > eyeNextLook) {
+    // 戴 VR 专注干活或佩戴专属场景道具：居中稳重，仅在极小范围内缓慢阅读/操作微扫视
+    eyeTgtX = (Math.random() * 2 - 1) * maxLookX * 0.12;
     eyeTgtY = (Math.random() * 2 - 1) * maxLookY * 0.08;
     eyeNextLook = t + 2200 + Math.random() * 1800;
   } else if (t > eyeNextLook) {
@@ -2105,30 +4054,51 @@ function drawEyesLockscreen(t, alpha) {
     eyeTgtY = (Math.random() * 2 - 1) * maxLookY;
     eyeNextLook = t + 1800 + Math.random() * 3200;
   }
-  const lookSpd = camStream ? 0.22 : (ptr.down ? 0.28 : (workingBusy ? 0.045 : 0.065));
-  eyeLookX += (eyeTgtX - eyeLookX) * lookSpd;
-  eyeLookY += (eyeTgtY - eyeLookY) * lookSpd;
+  if ((workingBusy || fgProp) && !laserActive) {
+    eyeTgtX = Math.max(-maxLookX * 0.14, Math.min(maxLookX * 0.14, eyeTgtX));
+    eyeTgtY = Math.max(-maxLookY * 0.10, Math.min(maxLookY * 0.10, eyeTgtY));
+  }
+  if (approvalActive) {
+    eyeTgtX = 0; eyeTgtY = 0;
+    eyeLookX = 0; eyeLookY = 0;
+    eyeDodgeX = 0; eyeDodgeY = 0;
+    eyeDodgeTgtX = 0; eyeDodgeTgtY = 0;
+  } else {
+    const shakeDizzy = motionEnabled && t < motionShakeUntil;
+    const tiltAddX = (motionEnabled && !laserActive && !mouseActive && !camStream) ? motionTiltX * maxLookX * 0.42 : 0;
+    const tiltAddY = (motionEnabled && !laserActive && !mouseActive && !camStream) ? motionTiltY * maxLookY * 0.36 : 0;
+    const jitterX = shakeDizzy ? Math.sin(t * 0.045) * 14 : 0;
+    const jitterY = shakeDizzy ? Math.cos(t * 0.038) * 9 : 0;
+    const lookSpd = camStream ? 0.22 : (ptr.down ? 0.28 : (workingBusy ? 0.045 : 0.065));
+    eyeLookX += (eyeTgtX + tiltAddX + jitterX - eyeLookX) * lookSpd;
+    eyeLookY += (eyeTgtY + tiltAddY + jitterY - eyeLookY) * lookSpd;
+  }
 
   if (t > eyeNextBlink) { eyeBlinkAt = t; eyeNextBlink = t + 2400 + Math.random() * 3600; }
   let blink = 1;
   const bt = t - eyeBlinkAt;
-  if (bt >= 0 && bt < 180) blink = Math.max(0.05, Math.abs(1 - bt / 90));
+  if (!approvalActive && bt >= 0 && bt < 180) blink = Math.max(0.05, Math.abs(1 - bt / 90));
 
   const severe = !D.netOk || !D.pve.ok || !D.svcOk;
   const warn = D.alerts.length > 0;
-  const annoyed = poked && eyePokeCount >= 3 && !severe && !welcome;
-  const themePair = EYE_THEMES[eyeTheme] || EYE_THEMES.cyan;
-  const nightAmber = lateNight && !severe && !annoyed && !workingBusy && !welcome;
-  const baseCol = severe ? '#ff3b30' : welcome ? '#4dffb5' : annoyed ? '#ff6b4a' : (warn ? '#ff9f0a' : (nightAmber ? '#f59e0b' : themePair[0]));
-  const gradEnd = severe ? '#aa1111' : (warn ? '#b35c00' : (nightAmber ? '#92400e' : themePair[1]));
-  const cx = W * 0.5, cy = H * 0.5;
-  const talkBoost = talking ? Math.min(0.16, Math.max(0.03, (P.sound_db + 45) / 160)) : 0;
-  const ew = Math.min(W * 0.175, 152) * (1 + talkBoost);
-  const eh = Math.min(H * 0.42, 168) * (1 + talkBoost);
+  const shaken = motionEnabled && t < motionShakeUntil;
+  const annoyed = (shaken || (poked && eyePokeCount >= 3)) && !severe && !welcome;
+  const chargingGlow = powerNet.has_battery && t < powerNet.chargeFlashUntil && !severe && !annoyed;
+  const lowBattTired = isLowBatteryNow() && !severe && !annoyed && !workingBusy && !welcome;
+  const nightAmber = (lateNight || fgProp === 'reading' || lowBattTired || (focusMode.active && focusMode.mode === 'sleep')) && !severe && !annoyed && !workingBusy && !welcome;
+  const baseCol = severe ? '#ff3b30' : (welcome || chargingGlow) ? '#4dffb5' : annoyed ? '#ff6b4a' : (warn ? '#ff9f0a' : (nightAmber ? '#f59e0b' : activeTheme.primary));
+  const gradEnd = severe ? '#aa1111' : (warn ? '#b35c00' : (nightAmber ? '#92400e' : activeTheme.deep));
+  const hudLogActive = workingBusy && !approvalActive && arHudLogs.length > 0 && (t - arHudLastAt) < 22000;
+  const cx = W * 0.5;
+  const cy = approvalActive ? H * 0.46 : (fgProp === 'gaming' ? H * 0.36 : (fgProp === 'creative' ? H * 0.38 : H * 0.5));
+  const talkBoost = (!approvalActive && talking) ? Math.min(0.16, Math.max(0.03, (P.sound_db + 45) / 160)) : 0;
+  const propScale = fgProp ? 0.84 : 1.0;
+  const ew = (approvalActive ? Math.min(W * 0.115, 108) : Math.min(W * 0.175, 152)) * (1 + talkBoost) * propScale;
+  const eh = (approvalActive ? Math.min(H * 0.36, 136) : Math.min(H * 0.42, 168)) * (1 + talkBoost) * propScale;
   const gap = ew * 1.48;
-  const driftScale = workingBusy ? 0.35 : 1.0;
-  const driftX = Math.sin(t * 0.00018) * 18 * driftScale + (patting ? Math.sin(t * 0.085) * 1.4 : 0);
-  const driftY = (Math.cos(t * 0.00023) * 10 + Math.sin(t * 0.0022) * 4) * driftScale;
+  const driftScale = approvalActive ? 0 : (workingBusy || fgProp ? 0.32 : 1.0);
+  const driftX = driftScale === 0 ? 0 : (Math.sin(t * 0.00018) * 18 * driftScale + (patting ? Math.sin(t * 0.085) * 1.4 : 0));
+  const driftY = driftScale === 0 ? 0 : ((Math.cos(t * 0.00023) * 10 + Math.sin(t * 0.0022) * 4) * driftScale);
 
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -2149,6 +4119,10 @@ function drawEyesLockscreen(t, alpha) {
     else if (poked) h *= 0.78;
     else if (yawning) h *= 0.16;
     else if (workingBusy) h *= 0.86;
+    else if (fgProp === 'gaming') h *= 0.80;
+    else if (fgProp === 'reading') h *= 0.88;
+    else if (focusMode.active && focusMode.mode === 'sleep') h *= 0.36;
+    else if (lowBattTired) h *= 0.48;
     else if (lateNight) h *= 0.44;
     else if (tired90) h *= 0.56;
     else if (eyeMood === 'curious' && !talking && !welcome && !camStream) h *= (side === -1 ? 1.12 : 0.78);
@@ -2265,11 +4239,12 @@ function drawEyesLockscreen(t, alpha) {
     const vh = eh * 1.24;
     const vx = gx - vw / 2;
     const vy = gy - vh / 2;
+    lastArBounds = { x: vx, y: vy, w: vw, h: vh, gx, gy };
     const endR = vh * 0.48; // 两侧饱满圆润的胶囊弧度（绝非潜水镜直角）
     const archTop = Math.min(18, vh * 0.10);
     const notchW = Math.min(48, gap * 0.34);
     const notchH = Math.min(28, vh * 0.18);
-    const pxShift = (eyeLookX / Math.max(1, maxLookX)) * 22;
+    const pxShift = approvalActive ? 0 : ((eyeLookX / Math.max(1, maxLookX)) * 22);
 
     function traceVisionPro(pad = 0) {
       const x0 = vx - pad, y0 = vy - pad, w = vw + pad * 2, h = vh + pad * 2;
@@ -2304,21 +4279,24 @@ function drawEyesLockscreen(t, alpha) {
     ctx.clip();
 
     ctx.globalCompositeOperation = 'screen';
-    const a1x = gx + Math.sin(t * 0.0014) * (vw * 0.28) + pxShift;
-    const a1y = gy + Math.cos(t * 0.0011) * (vh * 0.22);
+    const animT = approvalActive ? 0 : t;
+    const [tr, tg, tb] = activeTheme.rgb;
+    const [tr2, tg2, tb2] = activeTheme.a2Rgb;
+    const a1x = gx + Math.sin(animT * 0.0014 + 0.8) * (vw * 0.28) + pxShift;
+    const a1y = gy + Math.cos(animT * 0.0011 + 0.4) * (vh * 0.22);
     const aur1 = ctx.createRadialGradient(a1x, a1y, 8, a1x, a1y, vw * 0.38);
-    aur1.addColorStop(0.0, 'rgba(56, 189, 248, 0.38)');
-    aur1.addColorStop(0.45, 'rgba(59, 130, 246, 0.18)');
-    aur1.addColorStop(1.0, 'rgba(59, 130, 246, 0)');
+    aur1.addColorStop(0.0, `rgba(${tr}, ${tg}, ${tb}, 0.38)`);
+    aur1.addColorStop(0.45, `rgba(${tr}, ${tg}, ${tb}, 0.18)`);
+    aur1.addColorStop(1.0, `rgba(${tr}, ${tg}, ${tb}, 0)`);
     ctx.fillStyle = aur1;
     ctx.fillRect(vx - 20, vy - archTop - 10, vw + 40, vh + archTop + 20);
 
-    const a2x = gx - Math.cos(t * 0.0012) * (vw * 0.26) - pxShift * 0.5;
-    const a2y = gy - Math.sin(t * 0.0015) * (vh * 0.20);
+    const a2x = gx - Math.cos(animT * 0.0012 + 0.6) * (vw * 0.26) - pxShift * 0.5;
+    const a2y = gy - Math.sin(animT * 0.0015 + 0.5) * (vh * 0.20);
     const aur2 = ctx.createRadialGradient(a2x, a2y, 8, a2x, a2y, vw * 0.36);
-    aur2.addColorStop(0.0, 'rgba(139, 92, 246, 0.36)');
-    aur2.addColorStop(0.48, 'rgba(99, 102, 241, 0.15)');
-    aur2.addColorStop(1.0, 'rgba(99, 102, 241, 0)');
+    aur2.addColorStop(0.0, `rgba(${tr2}, ${tg2}, ${tb2}, 0.34)`);
+    aur2.addColorStop(0.48, `rgba(${tr2}, ${tg2}, ${tb2}, 0.14)`);
+    aur2.addColorStop(1.0, `rgba(${tr2}, ${tg2}, ${tb2}, 0)`);
     ctx.fillStyle = aur2;
     ctx.fillRect(vx - 20, vy - archTop - 10, vw + 40, vh + archTop + 20);
 
@@ -2348,6 +4326,47 @@ function drawEyesLockscreen(t, alpha) {
     ctx.moveTo(vx + endR * 0.65, vy + 6);
     ctx.quadraticCurveTo(gx + pxShift * 0.4, vy - archTop + 7, vx + vw - endR * 0.65, vy + 6);
     ctx.stroke();
+
+    // B2. 保持原版 Vision Pro 镜片比例不动，仅在顶弧内侧自然留白处映出极细、低饱和微光 HUD 日志（不挡猫眼、不破坏原美感）
+    if (hudLogActive) {
+      const hudAge = t - arHudLastAt;
+      const globalFade = hudAge > 16000 ? Math.max(0, 1 - (hudAge - 16000) / 6000) : 1;
+      const cur = arHudLogs[arHudLogs.length - 1];
+      const prev = arHudLogs.length >= 2 ? arHudLogs[arHudLogs.length - 2] : null;
+      const p = Math.min(1, Math.max(0, (t - cur.bornAt) / 360));
+      const ease = 1 - Math.pow(1 - p, 3);
+      const slideY = (1 - ease) * 8;
+
+      const eyeTopY = gy - (eh * 0.86) * 0.5;
+      const bandTop = vy + 7;
+      const bandH = Math.max(18, eyeTopY - bandTop + 2);
+      const maxTextW = Math.max(120, vw - endR * 1.25);
+      const curFs = Math.max(9.5, Math.min(11, Math.round(vh * 0.052)));
+      const prevFs = Math.max(8.5, Math.round(curFs * 0.86));
+      const prevY = bandTop + bandH * 0.22;
+      const curY = bandTop + bandH * 0.72;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(gx - maxTextW / 2 - 4, bandTop - 2, maxTextW + 8, bandH + 4);
+      ctx.clip();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      if (prev && bandH >= 24) {
+        ctx.globalAlpha = (0.26 - 0.10 * ease) * globalFade;
+        ctx.font = `400 ${prevFs}px ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace`;
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(wrapVoiceLines(prev.text, maxTextW, 1)[0] || prev.text, gx, prevY - (1 - ease) * -5);
+      }
+
+      ctx.globalAlpha = (0.22 + 0.42 * ease) * globalFade;
+      ctx.font = `500 ${curFs}px ui-monospace, SFMono-Regular, Menlo, "PingFang SC", monospace`;
+      ctx.fillStyle = cur.kind === 'reply' ? '#e2f8ef' : activeTheme.soft;
+      ctx.fillText(wrapVoiceLines(cur.text, maxTextW, 1)[0] || cur.text, gx, curY + slideY);
+      ctx.restore();
+    }
     ctx.restore();
 
     // C. 极简精密钛金属微边（纤细克制，保留高级曲面玻璃质感）
@@ -2393,7 +4412,7 @@ function drawEyesLockscreen(t, alpha) {
       busyApps.forEach((appKey, idx) => {
         const im = appIconImgs[appKey];
         const ix = startX + idx * step;
-        const iy = hudY + Math.sin(t * 0.004 + idx * 1.15) * 2.0;
+        const iy = hudY + (approvalActive ? 0 : Math.sin(t * 0.004 + idx * 1.15) * 2.0);
         ctx.save();
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 0.94;
@@ -2441,6 +4460,506 @@ function drawEyesLockscreen(t, alpha) {
         }
       });
     }
+    ctx.restore();
+  } else if (fgProp && !pomoActive) {
+    // 2. 前台专属事项硬件道具（对标 AR 眼镜棚拍质感：阅读金丝圆框眼镜 / 电竞无线手柄 / 剪辑调色台）
+    ctx.save();
+    ctx.shadowBlur = 0;
+    const gx = cx + eyeLookX + eyeDodgeX + driftX;
+    const gy = cy + eyeLookY + eyeDodgeY + driftY;
+
+    if (fgProp === 'reading') {
+      // 棚拍级手工拉丝钛金圆框阅读眼镜（立体金属倒角镜框 + 蔡司镀膜弧面镜片 + 雕花拱桥 + 鼻托金属臂）
+      const rx = ew * 0.67;
+      const ry = eh * 0.61;
+      const lx = gx - gap * 0.59;
+      const rxC = gx + gap * 0.59;
+      const ly = gy;
+
+      // 1. 镜框背后柔和阴影（让眼镜真正“悬浮架在猫眼前方”）
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+      ctx.shadowBlur = 18;
+      ctx.shadowOffsetY = 7;
+      ctx.strokeStyle = 'rgba(20, 14, 6, 0.9)';
+      ctx.lineWidth = 7.5;
+      [lx, rxC].forEach(ex0 => {
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx, ry, 0, 0, Math.PI * 2); ctx.stroke();
+      });
+      ctx.restore();
+
+      // 2. 光学镀膜玻璃镜片（边缘微烟熏暖调 + 弧面棚拍天光反光 + 极淡蔡司绿琥珀镀膜）
+      [lx, rxC].forEach((ex0, idx) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(ex0, ly, rx - 2.2, ry - 2.2, 0, 0, Math.PI * 2);
+        ctx.clip();
+
+        // 镜片厚度微烟熏通透感（中间清透、边缘略深）
+        const lensTint = ctx.createRadialGradient(ex0, ly - ry * 0.08, rx * 0.25, ex0, ly, rx * 1.04);
+        lensTint.addColorStop(0.0, 'rgba(255, 244, 214, 0.03)');
+        lensTint.addColorStop(0.62, 'rgba(18, 12, 6, 0.16)');
+        lensTint.addColorStop(0.88, 'rgba(32, 20, 8, 0.42)');
+        lensTint.addColorStop(1.0, 'rgba(10, 6, 2, 0.72)');
+        ctx.fillStyle = lensTint;
+        ctx.fillRect(ex0 - rx, ly - ry, rx * 2, ry * 2);
+
+        // 蔡司光学 AR 镀膜微光（右下极淡翠暖反光）
+        const arCoat = ctx.createRadialGradient(ex0 + rx * 0.38, ly + ry * 0.42, 4, ex0 + rx * 0.35, ly + ry * 0.35, rx * 0.72);
+        arCoat.addColorStop(0.0, 'rgba(110, 231, 183, 0.11)');
+        arCoat.addColorStop(0.55, 'rgba(251, 191, 36, 0.05)');
+        arCoat.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = arCoat;
+        ctx.fillRect(ex0 - rx, ly - ry, rx * 2, ry * 2);
+
+        // 上半弧面棚拍柔光反射带（自然贴合曲面，不是生硬斜条）
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(ex0 - rx * 0.12, ly - ry * 0.56, rx * 0.92, ry * 0.44, -0.14 + idx * 0.05, 0, Math.PI * 2);
+        const arcG = ctx.createLinearGradient(ex0, ly - ry, ex0, ly - ry * 0.08);
+        arcG.addColorStop(0.0, 'rgba(255, 250, 235, 0.24)');
+        arcG.addColorStop(0.45, 'rgba(255, 245, 215, 0.07)');
+        arcG.addColorStop(1.0, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = arcG;
+        ctx.fill();
+        ctx.restore();
+
+        // 镜片内壁微小倒角折射亮丝
+        ctx.strokeStyle = 'rgba(255, 244, 210, 0.20)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(ex0, ly, rx - 3.6, ry - 3.6, 0, Math.PI * 1.12, Math.PI * 1.88);
+        ctx.stroke();
+
+        ctx.restore();
+      });
+
+      // 3. 两侧纤细复古镜腿（透视渐隐入纯黑背景）
+      [[-1, lx - rx], [1, rxC + rx]].forEach(([dir, hx]) => {
+        const endX = hx + dir * 34;
+        const tG = ctx.createLinearGradient(hx, ly, endX, ly);
+        tG.addColorStop(0.0, '#d8b46a');
+        tG.addColorStop(0.45, '#7c5d26');
+        tG.addColorStop(1.0, 'rgba(40, 28, 10, 0)');
+        ctx.strokeStyle = tG;
+        ctx.lineWidth = 3.4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(hx - dir * 1, ly - ry * 0.12);
+        ctx.quadraticCurveTo(hx + dir * 14, ly - ry * 0.16, endX, ly - ry * 0.10);
+        ctx.stroke();
+
+        // 金属铰链桩头 + 极细高光点
+        ctx.fillStyle = '#c9a252';
+        roundRect(hx + (dir < 0 ? -9 : 0), ly - ry * 0.12 - 3.2, 9, 6.4, 2.2);
+        ctx.fill();
+        ctx.fillStyle = '#fffbeb';
+        ctx.beginPath(); ctx.arc(hx + dir * 4.5, ly - ry * 0.12 - 0.5, 1.1, 0, Math.PI * 2); ctx.fill();
+      });
+
+      // 4. 立体拉丝香槟钛金双层倒角镜圈（暗青铜底 + 香槟金主脊 + 局部锐利高光弧）
+      const metalOuter = ctx.createLinearGradient(gx, ly - ry, gx, ly + ry);
+      metalOuter.addColorStop(0.0, '#6e5322');
+      metalOuter.addColorStop(0.22, '#e6c575');
+      metalOuter.addColorStop(0.50, '#5a4118');
+      metalOuter.addColorStop(0.82, '#bfa054');
+      metalOuter.addColorStop(1.0, '#3a280d');
+
+      const metalCore = ctx.createLinearGradient(gx - rx, ly - ry, gx + rx, ly + ry);
+      metalCore.addColorStop(0.0, '#fff7dc');
+      metalCore.addColorStop(0.24, '#d9b563');
+      metalCore.addColorStop(0.52, '#7d5f26');
+      metalCore.addColorStop(0.78, '#f0d388');
+      metalCore.addColorStop(1.0, '#5c4319');
+
+      [lx, rxC].forEach(ex0 => {
+        // 外暗槽底座（制造真实金属厚度）
+        ctx.strokeStyle = metalOuter;
+        ctx.lineWidth = 5.6;
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx, ry, 0, 0, Math.PI * 2); ctx.stroke();
+
+        // 中央拉丝香槟金主脊
+        ctx.strokeStyle = metalCore;
+        ctx.lineWidth = 2.8;
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx, ry, 0, 0, Math.PI * 2); ctx.stroke();
+
+        // 内圈极细暗影沟槽（与镜片交界处更有立体感）
+        ctx.strokeStyle = 'rgba(18, 12, 4, 0.78)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx - 2.3, ry - 2.3, 0, 0, Math.PI * 2); ctx.stroke();
+
+        // 10点钟 & 4点钟方向锐利金属高光丝
+        ctx.strokeStyle = 'rgba(255, 252, 238, 0.88)';
+        ctx.lineWidth = 1.2;
+        ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx + 0.5, ry + 0.5, 0, Math.PI * 1.18, Math.PI * 1.48); ctx.stroke();
+        ctx.strokeStyle = 'rgba(255, 245, 210, 0.50)';
+        ctx.beginPath(); ctx.ellipse(ex0, ly, rx + 0.5, ry + 0.5, 0, Math.PI * 0.18, Math.PI * 0.36); ctx.stroke();
+      });
+
+      // 5. 精致马鞍形金属鼻梁架 + 双色鼻托金属支臂
+      const bL = lx + rx * 0.99;
+      const bR = rxC - rx * 0.99;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#4b3613';
+      ctx.lineWidth = 5.4;
+      ctx.beginPath();
+      ctx.moveTo(bL, ly - ry * 0.14);
+      ctx.bezierCurveTo(bL + (bR - bL) * 0.22, ly - ry * 0.44, bR - (bR - bL) * 0.22, ly - ry * 0.44, bR, ly - ry * 0.14);
+      ctx.stroke();
+
+      ctx.strokeStyle = metalCore;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(bL, ly - ry * 0.14);
+      ctx.bezierCurveTo(bL + (bR - bL) * 0.22, ly - ry * 0.44, bR - (bR - bL) * 0.22, ly - ry * 0.44, bR, ly - ry * 0.14);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 252, 238, 0.78)';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(gx - (bR - bL) * 0.22, ly - ry * 0.35);
+      ctx.quadraticCurveTo(gx, ly - ry * 0.40, gx + (bR - bL) * 0.22, ly - ry * 0.35);
+      ctx.stroke();
+
+      // 半透明珠光鼻托 + 极细金属托臂
+      [[-1, bL], [1, bR]].forEach(([s, bx]) => {
+        const px0 = bx - s * 5.5;
+        const py0 = ly + ry * 0.06;
+        ctx.strokeStyle = '#b08d42';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(bx, ly - ry * 0.03); ctx.lineTo(px0, py0); ctx.stroke();
+        const padG = ctx.createRadialGradient(px0 - 1, py0 - 2, 0.5, px0, py0, 6);
+        padG.addColorStop(0, 'rgba(255, 250, 235, 0.65)');
+        padG.addColorStop(1, 'rgba(180, 145, 85, 0.22)');
+        ctx.fillStyle = padG;
+        ctx.beginPath(); ctx.ellipse(px0, py0, 3.2, 6.4, -s * 0.28, 0, Math.PI * 2); ctx.fill();
+      });
+
+    } else if (fgProp === 'gaming') {
+      // 棚拍级哑光黑无线电竞手柄（双握把 + 呼吸灯带 + 动态微倾双摇杆 + 发光 ABXY）
+      const cw = Math.min(W * 0.36, 248);
+      const ch = Math.min(H * 0.30, 102);
+      const px = cx + driftX * 0.6;
+      const py = H * 0.77 + driftY * 0.5;
+      const [tr, tg, tb] = activeTheme.rgb;
+
+      function traceGamepad() {
+        const hw = cw * 0.5, hh = ch * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(px - hw * 0.44, py - hh * 0.82);
+        // 顶部平滑微凹肩线
+        ctx.quadraticCurveTo(px, py - hh * 0.72, px + hw * 0.44, py - hh * 0.82);
+        // 右肩弧 → 右握把外缘
+        ctx.bezierCurveTo(px + hw * 0.82, py - hh * 0.82, px + hw * 1.02, py - hh * 0.12, px + hw * 0.90, py + hh * 0.68);
+        // 右握把底端圆弧
+        ctx.bezierCurveTo(px + hw * 0.82, py + hh * 1.06, px + hw * 0.50, py + hh * 1.02, px + hw * 0.40, py + hh * 0.52);
+        // 底部中间拱起
+        ctx.quadraticCurveTo(px, py + hh * 0.30, px - hw * 0.40, py + hh * 0.52);
+        // 左握把底端圆弧
+        ctx.bezierCurveTo(px - hw * 0.50, py + hh * 1.02, px - hw * 0.82, py + hh * 1.06, px - hw * 0.90, py + hh * 0.68);
+        // 左握把外缘 → 左肩弧
+        ctx.bezierCurveTo(px - hw * 1.02, py - hh * 0.12, px - hw * 0.82, py - hh * 0.82, px - hw * 0.44, py - hh * 0.82);
+        ctx.closePath();
+      }
+
+      // 哑光黑曜石机身 + 顶部金属感高光
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
+      ctx.shadowBlur = 20;
+      ctx.shadowOffsetY = 8;
+      const bodyG = ctx.createLinearGradient(px, py - ch * 0.5, px, py + ch * 0.55);
+      bodyG.addColorStop(0, '#3a4150');
+      bodyG.addColorStop(0.22, '#202530');
+      bodyG.addColorStop(0.65, '#12151d');
+      bodyG.addColorStop(1, '#090b10');
+      traceGamepad();
+      ctx.fillStyle = bodyG;
+      ctx.fill();
+      ctx.restore();
+
+      // 外沿轮廓反光细线
+      traceGamepad();
+      const rimG = ctx.createLinearGradient(px, py - ch * 0.5, px, py + ch * 0.5);
+      rimG.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+      rimG.addColorStop(0.45, 'rgba(255, 255, 255, 0.08)');
+      rimG.addColorStop(1, 'rgba(255, 255, 255, 0.03)');
+      ctx.strokeStyle = rimG;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // 中央触控板 + 两侧发光灯带（DualSense 风格）
+      const tpW = cw * 0.25, tpH = ch * 0.34;
+      const tpX = px - tpW * 0.5, tpY = py - ch * 0.36;
+      ctx.fillStyle = '#0c0f15';
+      roundRect(tpX, tpY, tpW, tpH, 6);
+      ctx.fill();
+      const ledPulse = 0.72 + 0.28 * Math.sin(t * 0.0045);
+      ctx.save();
+      ctx.shadowColor = activeTheme.primary;
+      ctx.shadowBlur = 10 * ledPulse;
+      ctx.strokeStyle = `rgba(${tr}, ${tg}, ${tb}, ${(0.88 * ledPulse).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tpX + 2, tpY + 3); ctx.lineTo(tpX + 2, tpY + tpH - 4);
+      ctx.moveTo(tpX + tpW - 2, tpY + 3); ctx.lineTo(tpX + tpW - 2, tpY + tpH - 4);
+      ctx.stroke();
+      ctx.restore();
+
+      // 左侧十字方向键
+      const dpx = px - cw * 0.27, dpy = py - ch * 0.10;
+      const ds = Math.max(5.5, ch * 0.072);
+      ctx.fillStyle = '#2d3340';
+      roundRect(dpx - ds * 1.5, dpy - ds * 0.5, ds * 3.0, ds, 2); ctx.fill();
+      roundRect(dpx - ds * 0.5, dpy - ds * 1.5, ds, ds * 3.0, 2); ctx.fill();
+
+      // 双凹面模拟摇杆（微微动态偏移，模拟操作感）
+      const stL = [px - cw * 0.14, py + ch * 0.14, Math.sin(t * 0.0042) * 2.2, Math.cos(t * 0.0031) * 1.6];
+      const stR = [px + cw * 0.14, py + ch * 0.14, Math.cos(t * 0.0037) * 2.0, Math.sin(t * 0.0048) * 1.5];
+      const sr = Math.max(9, ch * 0.12);
+      [stL, stR].forEach(([sx, sy, ox, oy]) => {
+        ctx.fillStyle = '#07090d';
+        ctx.beginPath(); ctx.arc(sx, sy, sr + 2.2, 0, Math.PI * 2); ctx.fill();
+        const sg = ctx.createRadialGradient(sx + ox - 2, sy + oy - 2, 1, sx + ox, sy + oy, sr);
+        sg.addColorStop(0, '#3e4656');
+        sg.addColorStop(0.65, '#1b202a');
+        sg.addColorStop(1, '#0e1117');
+        ctx.fillStyle = sg;
+        ctx.beginPath(); ctx.arc(sx + ox, sy + oy, sr, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(sx + ox, sy + oy, sr * 0.72, 0, Math.PI * 2); ctx.stroke();
+      });
+
+      // 右侧 4 颗微光 ABXY 按键
+      const abx = px + cw * 0.27, aby = py - ch * 0.10;
+      const ar = Math.max(3.6, ch * 0.044);
+      const asp = ar * 2.45;
+      const abxy = [
+        [0, -asp, '#fbbf24', 0],
+        [asp, 0, '#fb7185', 1.4],
+        [0, asp, '#34d399', 2.8],
+        [-asp, 0, '#38bdf8', 4.2],
+      ];
+      abxy.forEach(([ox, oy, col, ph]) => {
+        const hit = 0.62 + 0.38 * Math.max(0, Math.sin(t * 0.006 + ph));
+        ctx.save();
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 7 * hit;
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.85 * hit + 0.15;
+        ctx.beginPath(); ctx.arc(abx + ox, aby + oy, ar, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      });
+
+    } else if (fgProp === 'creative') {
+      // 棚拍级 DaVinci Resolve Mini Panel 实体硬件调色台（3D 斜面金属楔形机身 + 滚花金属环 + 深凹轨迹球 + 嵌入式多轨 OLED 监视屏）
+      const topW = Math.min(W * 0.50, 356);
+      const botW = topW + 26;
+      const dh = Math.min(H * 0.30, 108);
+      const px = cx + driftX * 0.6;
+      const topY = H * 0.63 + driftY * 0.5;
+      const botY = topY + dh;
+      const lipH = 9;
+
+      function traceDeckTop() {
+        const r = 12;
+        ctx.beginPath();
+        ctx.moveTo(px - topW * 0.5 + r, topY);
+        ctx.lineTo(px + topW * 0.5 - r, topY);
+        ctx.quadraticCurveTo(px + topW * 0.5, topY, px + topW * 0.5 + 3, topY + r);
+        ctx.lineTo(px + botW * 0.5 - 2, botY - lipH - r);
+        ctx.quadraticCurveTo(px + botW * 0.5, botY - lipH, px + botW * 0.5 - r, botY - lipH);
+        ctx.lineTo(px - botW * 0.5 + r, botY - lipH);
+        ctx.quadraticCurveTo(px - botW * 0.5, botY - lipH, px - botW * 0.5 + 2, botY - lipH - r);
+        ctx.lineTo(px - topW * 0.5 - 3, topY + r);
+        ctx.quadraticCurveTo(px - topW * 0.5, topY, px - topW * 0.5 + r, topY);
+        ctx.closePath();
+      }
+
+      // 1. 桌面接触软影 + 底部微光反射
+      const shadowG = ctx.createRadialGradient(px, botY + 4, 20, px, botY + 4, botW * 0.56);
+      shadowG.addColorStop(0, 'rgba(30, 41, 59, 0.34)');
+      shadowG.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = shadowG;
+      ctx.fillRect(px - botW * 0.65, topY - 10, botW * 1.3, dh + 36);
+
+      // 2. 前立面深灰 CNC 金属厚边（3D 楔形实体感）
+      ctx.fillStyle = '#0a0d13';
+      roundRect(px - botW * 0.5, botY - lipH - 6, botW, lipH + 8, 8);
+      ctx.fill();
+      const lipG = ctx.createLinearGradient(px - botW * 0.5, botY - lipH, px + botW * 0.5, botY);
+      lipG.addColorStop(0, '#1e2430');
+      lipG.addColorStop(0.5, '#333b4a');
+      lipG.addColorStop(1, '#161a24');
+      ctx.fillStyle = lipG;
+      roundRect(px - botW * 0.5 + 1, botY - lipH - 1, botW - 2, lipH, 6);
+      ctx.fill();
+
+      // 3. 阳极氧化拉丝深空灰主面板
+      ctx.save();
+      traceDeckTop();
+      const deckG = ctx.createLinearGradient(px, topY, px, botY - lipH);
+      deckG.addColorStop(0, '#373e4c');
+      deckG.addColorStop(0.14, '#222732');
+      deckG.addColorStop(0.68, '#141820');
+      deckG.addColorStop(1, '#1b202a');
+      ctx.fillStyle = deckG;
+      ctx.fill();
+      // 极细拉丝横纹
+      ctx.clip();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.018)';
+      for (let sy = topY + 2; sy < botY - lipH; sy += 3) {
+        ctx.fillRect(px - botW * 0.5, sy, botW, 1);
+      }
+      ctx.restore();
+
+      // 顶部边缘金属高光倒角
+      traceDeckTop();
+      const rimG = ctx.createLinearGradient(px, topY, px, botY - lipH);
+      rimG.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+      rimG.addColorStop(0.35, 'rgba(255, 255, 255, 0.10)');
+      rimG.addColorStop(1, 'rgba(255, 255, 255, 0.18)');
+      ctx.strokeStyle = rimG;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // 4. 顶部内嵌微屏（真实非线性剪辑多轨时间轴 + 红色播放头指针）+ 两侧实体微光背光按键
+      const scrW = topW * 0.56, scrH = 20;
+      const scrX = px - scrW * 0.5, scrY = topY + 9;
+      ctx.fillStyle = '#05070b';
+      roundRect(scrX, scrY, scrW, scrH, 4);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.lineWidth = 0.9;
+      roundRect(scrX, scrY, scrW, scrH, 4);
+      ctx.stroke();
+
+      // 屏幕内多轨视频/音频色块片段
+      ctx.save();
+      roundRect(scrX + 2, scrY + 2, scrW - 4, scrH - 4, 2.5);
+      ctx.clip();
+      const clips = [
+        [0.02, 0.24, 3, '#0ea5e9'], [0.28, 0.30, 3, '#0284c7'], [0.60, 0.36, 3, '#38bdf8'],
+        [0.06, 0.18, 9, '#d97706'], [0.26, 0.42, 9, '#b45309'], [0.72, 0.24, 9, '#f59e0b'],
+        [0.02, 0.46, 15, '#10b981'], [0.50, 0.46, 15, '#059669'],
+      ];
+      clips.forEach(([x0, w0, y0, col]) => {
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.62;
+        roundRect(scrX + 2 + (scrW - 4) * x0, scrY + y0, (scrW - 4) * w0, 3.8, 1.2);
+        ctx.fill();
+      });
+      ctx.globalAlpha = 1;
+      // 红色精细播放头竖针
+      const scrub = 0.5 + 0.40 * Math.sin(t * 0.00075);
+      const headX = scrX + 4 + (scrW - 8) * scrub;
+      ctx.fillStyle = '#fb7185';
+      ctx.fillRect(headX - 0.7, scrY + 1, 1.4, scrH - 2);
+      ctx.beginPath();
+      ctx.moveTo(headX - 3, scrY + 1); ctx.lineTo(headX + 3, scrY + 1); ctx.lineTo(headX, scrY + 4.5);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+
+      // 屏幕左右两侧极细硬件背光键（3颗/侧）
+      [[-1, scrX - 14], [1, scrX + scrW + 14]].forEach(([dir, bx0]) => {
+        for (let k = 0; k < 3; k++) {
+          const bx = bx0 + dir * k * 14;
+          const by = scrY + 6;
+          ctx.fillStyle = '#10141c';
+          roundRect(bx - 4.5, by, 9, 8, 2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+          ctx.lineWidth = 0.8;
+          roundRect(bx - 4.5, by, 9, 8, 2);
+          ctx.stroke();
+          // 顶部极淡背光指示点
+          ctx.fillStyle = (dir > 0 && k === 0) ? 'rgba(251, 113, 133, 0.78)' : 'rgba(226, 232, 240, 0.35)';
+          ctx.fillRect(bx - 2, by + 3.2, 4, 1.5);
+        }
+      });
+
+      // 5. 三组专业滚花金属调色环 + 深凹重型轨迹球（Lift / Gamma / Gain）
+      const wheelSpecs = [
+        { col: 'rgba(56, 189, 248, 0.55)', tint: '#38bdf8', ph: 0.0 },
+        { col: 'rgba(251, 191, 36, 0.52)', tint: '#fbbf24', ph: 2.1 },
+        { col: 'rgba(251, 113, 133, 0.52)', tint: '#fb7185', ph: 4.2 },
+      ];
+      const wr = Math.min(dh * 0.24, 24);
+      const ringR = wr + 8.5;
+      const wy = topY + dh * 0.61;
+      const span = botW * 0.30;
+
+      wheelSpecs.forEach((sp, i) => {
+        const wx = px + (i - 1) * span;
+        const rot = Math.sin(t * 0.0012 + sp.ph) * 0.28;
+
+        // 5a. 外围滚花金属转环（CNC 铝环 + 28 条精密滚花刻齿）
+        ctx.save();
+        ctx.translate(wx, wy);
+        ctx.rotate(rot);
+        const knurlG = ctx.createLinearGradient(-ringR, -ringR, ringR, ringR);
+        knurlG.addColorStop(0, '#64748b');
+        knurlG.addColorStop(0.45, '#1e2530');
+        knurlG.addColorStop(0.75, '#475569');
+        knurlG.addColorStop(1, '#0f131a');
+        ctx.fillStyle = knurlG;
+        ctx.beginPath(); ctx.arc(0, 0, ringR, 0, Math.PI * 2); ctx.fill();
+
+        // 精密滚花刻齿
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.lineWidth = 1;
+        for (let k = 0; k < 28; k++) {
+          const a = (k / 28) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * (ringR - 3.2), Math.sin(a) * (ringR - 3.2));
+          ctx.lineTo(Math.cos(a) * (ringR - 0.5), Math.sin(a) * (ringR - 0.5));
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // 5b. 环槽内侧极细隐蔽背光导光丝（克制高级，不刺眼）
+        ctx.save();
+        ctx.shadowColor = sp.tint;
+        ctx.shadowBlur = 7;
+        ctx.strokeStyle = sp.col;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(wx, wy, wr + 3.2, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+
+        // 5c. 深凹暗井底座
+        ctx.fillStyle = '#06080c';
+        ctx.beginPath(); ctx.arc(wx, wy, wr + 2.2, 0, Math.PI * 2); ctx.fill();
+
+        // 5d. 重型缎面黑曜石轨迹球（三点棚拍光：顶部柔光 + 核心暗部 + 底部微弱导光反射）
+        const ox = Math.sin(t * 0.0018 + sp.ph) * 1.4;
+        const oy = Math.cos(t * 0.0014 + sp.ph) * 1.1;
+        const ballG = ctx.createRadialGradient(wx - wr * 0.34 + ox, wy - wr * 0.38 + oy, 1.5, wx, wy, wr);
+        ballG.addColorStop(0.0, '#788496');
+        ballG.addColorStop(0.28, '#333c4a');
+        ballG.addColorStop(0.70, '#12161f');
+        ballG.addColorStop(1.0, '#07090e');
+        ctx.fillStyle = ballG;
+        ctx.beginPath(); ctx.arc(wx, wy, wr, 0, Math.PI * 2); ctx.fill();
+
+        // 球面下方受导光环映照的极淡环境反光
+        ctx.save();
+        ctx.beginPath(); ctx.arc(wx, wy, wr, 0, Math.PI * 2); ctx.clip();
+        const bounceG = ctx.createRadialGradient(wx, wy + wr * 0.85, 1, wx, wy + wr * 0.85, wr * 0.72);
+        bounceG.addColorStop(0, sp.col);
+        bounceG.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = bounceG;
+        ctx.fillRect(wx - wr, wy - wr, wr * 2, wr * 2);
+        ctx.restore();
+
+        // 球面左上棚拍软箱高光
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+        ctx.beginPath();
+        ctx.ellipse(wx - wr * 0.32 + ox * 0.5, wy - wr * 0.34 + oy * 0.5, wr * 0.24, wr * 0.13, -0.65, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
     ctx.restore();
   }
 
@@ -3719,131 +6238,211 @@ function drawHydrateAlert(t) {
 function drawApprovalStage(t) {
   const ap = P.approval;
   if (!ap || !ap.id) { approvalBtns = []; return false; }
+
+  // 1. 先绘制固定居中不动的猫眼 + AR 眼镜
+  drawEyesLockscreen(t, 1);
+
   const appKey = String(ap.app || 'claude').toLowerCase();
-  const pulse = 0.55 + 0.45 * Math.sin(t * 0.007);
+  const ar = lastArBounds || {
+    x: W * 0.32,
+    y: H * 0.24,
+    w: W * 0.36,
+    h: H * 0.44,
+    gx: W * 0.5,
+    gy: H * 0.46,
+  };
+
   ctx.save();
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, W, H);
-  // 呼吸荧光警示边框
-  ctx.strokeStyle = 'rgba(251, 191, 36, ' + (0.45 + 0.45 * pulse).toFixed(2) + ')';
-  ctx.lineWidth = 4;
-  ctx.shadowColor = '#fbbf24';
-  ctx.shadowBlur = 22;
-  roundRect(12, 12, W - 24, H - 24, 24);
-  ctx.stroke();
-  ctx.shadowBlur = 0;
+  // 2. 在 AR 眼镜左右两边放置两个大方块（左：拒绝，右：放行）
+  const outerPad = Math.max(12, Math.round(W * 0.026));
+  const innerGap = Math.max(12, Math.round(W * 0.024));
+  const availLeft = Math.max(64, ar.x - outerPad - innerGap);
+  const availRight = Math.max(64, W - (ar.x + ar.w) - outerPad - innerGap);
+  const availSide = Math.min(availLeft, availRight);
+  const btnW = Math.round(Math.min(availSide, Math.max(88, H * 0.54)));
+  const btnH = Math.round(Math.min(Math.max(ar.h * 0.98, H * 0.46), H * 0.64));
+  const btnY = Math.round(Math.max(14, Math.min(H - btnH - 42, ar.gy - btnH / 2)));
 
-  // 顶部 App 图标 + 标题
-  const im = appIconImgs[appKey];
-  const padX = Math.max(36, W * 0.07);
-  const topY = Math.max(40, H * 0.13);
-  if (im && im.complete && im.naturalWidth > 0) {
-    ctx.save();
-    roundRect(padX, topY, 44, 44, 11);
-    ctx.clip();
-    ctx.drawImage(im, padX - 2, topY - 2, 48, 48);
-    ctx.restore();
-  }
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#fbbf24';
-  ctx.font = '700 13px monospace';
-  ctx.fillText('AI APPROVAL · ' + appKey.toUpperCase(), padX + 58, topY + 16);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '700 20px -apple-system, sans-serif';
-  ctx.fillText(String(ap.title || ap.tool || '请求权限确认').slice(0, 34), padX + 58, topY + 42);
-
-  // 命令 / 详情卡片
-  const boxY = topY + 62;
-  const boxH = Math.max(66, H * 0.28);
-  const boxW = W - padX * 2;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.06)';
-  roundRect(padX, boxY, boxW, boxH, 14);
-  ctx.fill();
-  ctx.fillStyle = '#e2e8f0';
-  ctx.font = '500 15px monospace';
-  const detail = String(ap.detail || '');
-  const maxChars = Math.max(24, Math.floor((boxW - 28) / 9.2));
-  const line1 = detail.slice(0, maxChars);
-  const line2 = detail.length > maxChars ? detail.slice(maxChars, maxChars * 2 - 1) + (detail.length > maxChars * 2 ? '…' : '') : '';
-  ctx.fillText(line1, padX + 16, boxY + 30);
-  if (line2) ctx.fillText(line2, padX + 16, boxY + 54);
-
-  // 底部双大触控按钮：拒绝 / 放行
-  const btnY = H - Math.max(88, H * 0.25);
-  const btnH = Math.max(56, H * 0.16);
-  const gap = 22;
-  const btnW = (boxW - gap) / 2;
-  const denyBtn = { x: padX, y: btnY, w: btnW, h: btnH, decision: 'deny' };
-  const allowBtn = { x: padX + btnW + gap, y: btnY, w: btnW, h: btnH, decision: 'allow' };
+  const denyBtn = {
+    x: Math.round(ar.x - innerGap - btnW),
+    y: btnY,
+    w: btnW,
+    h: btnH,
+    decision: 'deny',
+  };
+  const allowBtn = {
+    x: Math.round(ar.x + ar.w + innerGap),
+    y: btnY,
+    w: btnW,
+    h: btnH,
+    decision: 'allow',
+  };
   approvalBtns = [denyBtn, allowBtn];
 
-  // 拒绝按钮
-  ctx.fillStyle = 'rgba(255, 59, 92, 0.16)';
-  ctx.strokeStyle = '#ff3b5c';
-  ctx.lineWidth = 2.5;
-  roundRect(denyBtn.x, denyBtn.y, denyBtn.w, denyBtn.h, 16);
-  ctx.fill(); ctx.stroke();
-  ctx.fillStyle = '#ff6b81';
-  ctx.font = '700 20px -apple-system, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('✕  拒绝 DENY', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h / 2 + 7);
+  const cardRad = Math.max(16, Math.min(24, Math.round(Math.min(btnW, btnH) * 0.18)));
+  const iconSz = Math.max(24, Math.min(44, Math.round(Math.min(btnW, btnH) * 0.30)));
+  const labelSz = Math.max(14, Math.min(22, Math.round(Math.min(btnW, btnH) * 0.15)));
+  const subSz = Math.max(10, Math.min(12, Math.round(labelSz * 0.62)));
 
-  // 放行按钮
-  ctx.fillStyle = 'rgba(52, 211, 153, 0.20)';
-  ctx.strokeStyle = '#34d399';
+  // 左侧大方块：拒绝
+  ctx.fillStyle = 'rgba(255, 59, 92, 0.16)';
+  ctx.strokeStyle = 'rgba(255, 59, 92, 0.88)';
   ctx.lineWidth = 2.5;
-  ctx.shadowColor = '#34d399';
-  ctx.shadowBlur = 14;
-  roundRect(allowBtn.x, allowBtn.y, allowBtn.w, allowBtn.h, 16);
-  ctx.fill(); ctx.stroke();
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = '#6ee7b7';
-  ctx.fillText('✓  放行 ALLOW', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h / 2 + 7);
+  roundRect(denyBtn.x, denyBtn.y, denyBtn.w, denyBtn.h, cardRad);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ff6b81';
+  ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
+  ctx.fillText('✕', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.37);
+  ctx.fillStyle = '#ffd6dc';
+  ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
+  ctx.fillText('拒绝', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.66);
+  ctx.fillStyle = 'rgba(255, 130, 148, 0.72)';
+  ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
+  ctx.fillText('DENY', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.82);
+
+  // 右侧大方块：放行
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.18)';
+  ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)';
+  ctx.lineWidth = 2.5;
+  roundRect(allowBtn.x, allowBtn.y, allowBtn.w, allowBtn.h, cardRad);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#34d399';
+  ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
+  ctx.fillText('✓', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.37);
+  ctx.fillStyle = '#d1fae5';
+  ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
+  ctx.fillText('放行', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.66);
+  ctx.fillStyle = 'rgba(110, 231, 183, 0.75)';
+  ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
+  ctx.fillText('ALLOW', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.82);
+
+  // 3. 底部单行紧凑权限详情（不遮挡 AR 眼镜与左右大方块）
+  const titleTxt = String(ap.title || ap.tool || '请求权限确认').trim();
+  const detailTxt = String(ap.detail || ap.summary || '').trim();
+  const combined = detailTxt && detailTxt !== titleTxt
+    ? `${appKey.toUpperCase()} · ${titleTxt} — ${detailTxt}`
+    : `${appKey.toUpperCase()} · ${titleTxt}`;
+  const barY = Math.min(H - 18, Math.max(btnY + btnH + 20, ar.y + ar.h + 20));
+  const maxW = W - outerPad * 2;
+  ctx.font = '500 13px -apple-system, "PingFang SC", ui-monospace, sans-serif';
+  let shown = combined;
+  while (shown.length > 8 && ctx.measureText(shown).width > maxW) {
+    shown = shown.slice(0, -2) + '…';
+  }
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(shown, W * 0.5, barY);
+
   ctx.restore();
   return true;
 }
 
-// ===== 主循环（电影级一镜到底调度 + 10分钟全黑休息 + 1小时喝水提醒）=====
+// ===== 主循环（硬优先级舞台调度 + OLED 防烧屏微像素漂移 + 夜间自动压暗）=====
+// 优先级：1.锁屏休眠 > 2.审批弹窗 > 3.深睡/喝水 > 4.语音对话 > 5.任务完成双闪 > 6.ON AIR 会议 > 7.番茄钟 > 8.影音舞台 > 9.前台道具/待机
 function loop(t) {
   ctx.clearRect(0, 0, W, H);
+  const [shiftX, shiftY] = getBurnInShift();
+  ctx.save();
+  if (shiftX || shiftY) ctx.translate(shiftX, shiftY);
 
-  // AI Agent 权限审批独占弹层（最高优先级，点按或语音放行/拒绝）
+  const finishFrame = (withNightDim) => {
+    if (withNightDim) drawFullscreenDimOverlay();
+    ctx.restore();
+    requestAnimationFrame(loop);
+  };
+
+  // 1. 系统锁屏即时联动（最高优先级）：0.45 秒优雅闭眼渐黑 → 100% 纯黑 OLED 全灭休眠
+  const hasPreviewLockBypass = forceCrt || forceOnAir || forceFgRaw || forcePomo || forceDictation || forceVolRaw || forceFocus || forcePowerNet || forcePeripheral;
+  if ((P.screen_locked || motionFaceDown) && !hasPreviewLockBypass) {
+    const el = motionFaceDown ? 9999 : (lockSleepStartAt > 0 ? (t - lockSleepStartAt) : 9999);
+    if (el < 450) {
+      const k = Math.max(0, Math.min(1, el / 450));
+      const fade = 1 - k;
+      drawEyesLockscreen(t, fade);
+      ctx.save();
+      ctx.fillStyle = `rgba(0, 0, 0, ${(k * 0.92).toFixed(3)})`;
+      ctx.fillRect(-6, -6, W + 12, H + 12);
+      ctx.restore();
+    } else {
+      scene = 'eyes';
+    }
+    finishFrame(false);
+    return;
+  }
+
+  // 2. AI Agent 权限审批独占弹层（点按或语音放行/拒绝）
   if (drawApprovalStage(t)) {
-    requestAnimationFrame(loop);
+    finishFrame(false);
     return;
   }
 
-  // 离开超过 10 分钟：100% 纯黑 OLED 像素全灭休息，人回来瞬间免解锁亮屏！（番茄钟专注期间不息屏）
-  if (P.deep_sleep && !isPomoActive()) {
+  // 3a. 离开超过 10 分钟：100% 纯黑 OLED 像素全灭休息，人回来瞬间免解锁亮屏
+  if (P.deep_sleep && !isPomoActive() && !isVideoStageActive() && !isOnAirStageActive() && !isDictationActive() && !forceFgRaw && !forceFocus && !forcePowerNet && !forcePeripheral) {
     scene = 'eyes';
-    requestAnimationFrame(loop);
+    finishFrame(false);
     return;
   }
 
-  // 连续久坐满 1 小时：像素小猫端水杯提醒喝水休息
+  // 3b. 连续久坐满 1 小时：像素小猫端水杯提醒喝水休息
   if (hydrateActive) {
     drawHydrateAlert(t);
-    requestAnimationFrame(loop);
+    finishFrame(true);
     return;
   }
 
-  // 小橘子语音对话专属纯黑舞台（与猫眼/营地彻底分离，绝不重叠）
+  // 4. 小橘子语音对话专属纯黑舞台
   if (isVoiceStageActive(t)) {
     drawVoiceStage(t);
-    requestAnimationFrame(loop);
+    finishFrame(true);
     return;
   }
 
-  // AI Agent 任务完成全局全屏独占双闪（无论当前在猫眼、营地监控还是音乐页都能看到）
+  // 5. AI Agent 任务完成全局全屏独占双闪
   if (drawTaskFlashStage(t)) {
-    requestAnimationFrame(loop);
+    finishFrame(false);
     return;
   }
 
-  // 小橘子音乐播放专属纯黑 OLED 舞台（戴耳机大眼 + 频谱 + 进度 + 触控）
-  if (isMusicStageActive()) {
+  // 6. 会议 / 通话中录音棚 ON AIR 勿扰舞台
+  if (isOnAirStageActive()) {
+    drawOnAirStage(t);
+    drawVolumeHudOverlay(t);
+    finishFrame(true);
+    return;
+  }
+
+  // 7. 番茄钟专注优先于影音舞台（专注期间不被后台音乐/视频抢占）
+  const pomoActiveNow = isPomoActive();
+
+  // 8a. 复古显像管（CRT）看视频陪伴舞台
+  if (!pomoActiveNow && isVideoStageActive()) {
+    drawCrtVideoStage(t);
+    drawDictationPill(t);
+    drawVolumeHudOverlay(t);
+    finishFrame(true);
+    return;
+  }
+
+  // 8b. 小橘子音乐播放专属纯黑 OLED 舞台
+  if (!pomoActiveNow && isMusicStageActive()) {
     drawMusicStage(t);
-    requestAnimationFrame(loop);
+    drawDictationPill(t);
+    drawVolumeHudOverlay(t);
+    finishFrame(true);
+    return;
+  }
+
+  // 8c. 独立模式专属舞台（环境音律动灯 / 深夜护眼床头 StandBy 时钟）
+  if (!pomoActiveNow && typeof window.drawStandaloneStage === 'function' && window.drawStandaloneStage(ctx, W, H, t)) {
+    drawPowerNetOverlays(t);
+    finishFrame(true);
     return;
   }
 
@@ -3856,9 +6455,9 @@ function loop(t) {
     followupBtn = { x: px, y: py, w: pw, h: ph };
     ctx.save();
     ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+    ctx.strokeStyle = activeTheme.primary;
     ctx.lineWidth = 1.6;
-    ctx.shadowColor = '#38bdf8';
+    ctx.shadowColor = activeTheme.primary;
     ctx.shadowBlur = 10;
     roundRect(px, py, pw, ph, 17);
     ctx.fill(); ctx.stroke();
@@ -3869,7 +6468,7 @@ function loop(t) {
     const txt = String(fh.summary || '后台任务已完成').slice(0, 22);
     ctx.fillText('💬 ' + txt, px + 14, py + 21);
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = activeTheme.soft;
     ctx.fillText('点此追问 ▸', px + pw - 14, py + 21);
     ctx.restore();
   }
@@ -3877,8 +6476,9 @@ function loop(t) {
     drawEyesLockscreen(t, 1);
     drawFollowupPill();
     const busyNow = !!((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70);
-    // 人在桌前时，定时自动上演完整“眼睛显形猫 → 缩小 → 跑去右边 → 拉出监控”一镜到底！（番茄钟专注与戴 VR 干活期间不打扰）
-    if (P.present && !camStream && !isPomoActive() && !busyNow && t > nextAutoShowAt) {
+    const fgQuiet = fgApp.is_fullscreen || (fgApp.category && fgApp.category !== 'normal') || focusMode.active;
+    // 人在桌前时，定时自动上演完整“眼睛显形猫 → 缩小 → 跑去右边 → 拉出监控”一镜到底！（番茄钟、戴 VR 干活、全屏或前台专注期间不打扰）
+    if (P.present && !camStream && !isPomoActive() && !busyNow && !fgQuiet && t > nextAutoShowAt) {
       triggerOpenSequence(true);
     }
   } else if (scene === 'camp') {
@@ -3948,10 +6548,18 @@ function loop(t) {
     }
   }
 
+  drawFullscreenDimOverlay();
+  drawFocusModePill(t);
+  drawPowerNetOverlays(t);
+  drawPeripheralToast(t);
+  drawDictationPill(t);
+  drawVolumeHudOverlay(t);
+  ctx.restore();
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
 </script>
 <script src="/bridge.js"></script>
+<script src="/standalone.js"></script>
 </body>
 </html>

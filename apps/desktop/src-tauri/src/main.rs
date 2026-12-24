@@ -5,22 +5,39 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+fn configured_port() -> u16 {
+    let port = dirs::home_dir()
+        .and_then(|h| std::fs::read_to_string(h.join(".xiaoju-desk").join("config.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("server_port").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(xiaoju_core::default_server_port());
+    if port >= 1024 {
+        port
+    } else {
+        xiaoju_core::default_server_port()
+    }
+}
+
 fn http_request(method: &str, path: &str, body: Option<&str>, timeout_sec: u64) -> Option<String> {
-    let mut stream = TcpStream::connect("127.0.0.1:8088").ok()?;
+    let port = configured_port();
+    let addr = format!("127.0.0.1:{}", port);
+    let mut stream = TcpStream::connect(&addr).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_sec)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let req = match body {
         Some(b) => format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             method,
             path,
+            addr,
             b.len(),
             b
         ),
         None => format!(
-            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nConnection: close\r\n\r\n",
-            method, path
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            method, path, addr
         ),
     };
     stream.write_all(req.as_bytes()).ok()?;
@@ -110,6 +127,7 @@ fn main() {
             match args.get(2).map(|s| s.as_str()) {
                 Some("claude-pre") => post_busy("claude", true),
                 Some("claude-stop") => post_busy("claude", false),
+                Some("claude-notify") => post_busy("claude", false),
                 Some("claude-permission") => handle_claude_permission(),
                 Some("agy-pre") => post_busy("antigravity", true),
                 Some("agy-stop") => post_busy("antigravity", false),

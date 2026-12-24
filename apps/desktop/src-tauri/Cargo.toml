@@ -10,6 +10,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = "1"
 
 [dependencies]
 xiaoju-core = { path = "../../../crates/xiaoju-core" }
@@ -23,3 +24,7 @@ futures-util = "0.3"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 local-ip-address = "0.6"
 dirs = "5"
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+cpal = "0.15"
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3"] }
+pinyin = "0.10"

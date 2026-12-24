@@ -51,6 +51,7 @@ struct OledWebView: UIViewRepresentable {
 
         private var currentMode: String = "standalone"
         private var desktopBaseUrl: String = ""
+        private var manualDesktopUrl: String = ""
 
         func makeBridge() -> XiaoJuNativeBridge {
             let meter = AmbientAudioMeter { [weak self] energy, beat, bands in
@@ -88,7 +89,23 @@ struct OledWebView: UIViewRepresentable {
                     }
                 },
                 onStartMicStream: { [weak self] in self?.micStreamer?.start() ?? false },
-                onStopMicStream: { [weak self] in self?.micStreamer?.stop() }
+                onStopMicStream: { [weak self] in self?.micStreamer?.stop() },
+                onSetManualDesktopUrl: { [weak self] raw in
+                    guard let self else { return }
+                    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    self.manualDesktopUrl = clean
+                    UserDefaults.standard.set(clean, forKey: "xiaoju_manual_desktop_url")
+                    if !clean.isEmpty {
+                        self.currentMode = "paired"
+                        self.desktopBaseUrl = clean
+                        self.ambientMeter?.stop()
+                    } else {
+                        self.currentMode = "standalone"
+                        self.desktopBaseUrl = ""
+                        self.micStreamer?.stop()
+                    }
+                    self.notifyModeToWebView()
+                }
             )
             self.bridge = b
             return b
@@ -97,17 +114,23 @@ struct OledWebView: UIViewRepresentable {
         func attach(webView: WKWebView) {
             self.webView = webView
             UIApplication.shared.isIdleTimerDisabled = true
+            let saved = (UserDefaults.standard.string(forKey: "xiaoju_manual_desktop_url") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !saved.isEmpty {
+                self.manualDesktopUrl = saved
+                self.currentMode = "paired"
+                self.desktopBaseUrl = saved
+            }
 
             let disc = DesktopDiscovery(
                 onDesktopFound: { [weak self] baseUrl in
-                    guard let self else { return }
+                    guard let self, self.manualDesktopUrl.isEmpty else { return }
                     self.currentMode = "paired"
                     self.desktopBaseUrl = baseUrl
                     self.ambientMeter?.stop()
                     self.notifyModeToWebView()
                 },
                 onDesktopLost: { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.manualDesktopUrl.isEmpty else { return }
                     self.currentMode = "standalone"
                     self.desktopBaseUrl = ""
                     self.micStreamer?.stop()

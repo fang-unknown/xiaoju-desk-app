@@ -245,7 +245,8 @@ pub fn spawn_download_model(
         let mut downloaded = false;
         for (idx, url) in urls.iter().enumerate() {
             set_progress(&id_str, true, if idx == 0 { 15 } else { 35 }, None);
-            let status = Command::new("/usr/bin/curl")
+            let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
+            let status = Command::new(curl_bin)
                 .args([
                     "-fL",
                     "--connect-timeout",
@@ -292,7 +293,8 @@ pub fn spawn_download_model(
 
         if archive_ext == "tar.bz2" {
             set_progress(&id_str, true, 80, None);
-            let untar = Command::new("/usr/bin/tar")
+            let tar_bin = if cfg!(target_os = "windows") { "tar.exe" } else { "/usr/bin/tar" };
+            let untar = Command::new(tar_bin)
                 .args([
                     "-xjf",
                     &download_target.display().to_string(),

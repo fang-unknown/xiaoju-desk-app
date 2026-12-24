@@ -79,7 +79,8 @@ async fn post_jsonrpc_http(url: &str, rpc: &Value) -> Result<Value, String> {
     let target = normalize_http_url(url);
     let body = rpc.to_string();
 
-    let mut cmd = Command::new("/usr/bin/curl");
+    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
+    let mut cmd = Command::new(curl_bin);
     cmd.args([
         "-sS",
         "--max-time",

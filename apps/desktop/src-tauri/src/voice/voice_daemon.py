@@ -138,17 +138,22 @@ def build_keywords_lines(wake_word_raw: str, tokens_path: str) -> list[str]:
     return lines
 
 
-def post_local_json(port: int, path: str, payload: dict, timeout: float = 30.0) -> dict:
+def post_local_json(host: str, port: int, path: str, payload: dict, timeout: float = 30.0) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     conn = None
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="ignore")
-        return json.loads(raw) if raw else {}
+        raw = resp.read().decode("utf-8", errors="ignore").strip()
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"raw": raw, "status": resp.status}
     except Exception as e:
-        log(f"POST {path} failed: {e}")
+        log(f"POST http://{host}:{port}{path} failed: {e}")
         return {}
     finally:
         if conn is not None:
@@ -158,11 +163,11 @@ def post_local_json(port: int, path: str, payload: dict, timeout: float = 30.0) 
                 pass
 
 
-def set_phase(port: int, status: str, text: str = "", last_reply: str | None = None):
+def set_phase(host: str, port: int, status: str, text: str = "", last_reply: str | None = None):
     payload: dict = {"status": status, "text": text}
     if last_reply is not None:
         payload["last_reply"] = last_reply
-    post_local_json(port, "/api/voice/phase", payload, timeout=3.0)
+    post_local_json(host, port, "/api/voice/phase", payload, timeout=3.0)
 
 
 def play_chime(sound_name: str = "Tink"):
@@ -209,11 +214,18 @@ def read_chunk(proc: subprocess.Popen) -> list[float] | None:
     return [v / 32768.0 for v in ints]
 
 
-def flush_mic(proc: subprocess.Popen, duration_sec: float):
+def flush_mic(proc: subprocess.Popen, duration_sec: float) -> float:
     chunks = max(1, int(duration_sec / 0.1))
+    rms_vals: list[float] = []
     for _ in range(chunks):
-        if read_chunk(proc) is None:
+        samples = read_chunk(proc)
+        if samples is None:
             break
+        rms_vals.append(chunk_rms(samples))
+    if not rms_vals:
+        return 0.0
+    rms_vals.sort()
+    return rms_vals[len(rms_vals) // 2]
 
 
 def record_utterance(
@@ -267,8 +279,16 @@ def clean_transcript(text: str, wake_words: list[str]) -> str:
     t = text.strip()
     for w in wake_words:
         if t.startswith(w):
-            t = t[len(w):].lstrip(" ，,。！!？?、")
-    return t.strip()
+            t = t[len(w):].lstrip(" ，,。！!？?、….")
+    t = t.strip(" \t\r\n，,。！!？?、….~～-—")
+    # Reject punctuation-only or noise-only ASR hallucinations (e.g. "。")
+    has_content = any(
+        ch.isalnum() or ("\u4e00" <= ch <= "\u9fff")
+        for ch in t
+    )
+    if not has_content:
+        return ""
+    return t
 
 
 def run_daemon(args):
@@ -286,10 +306,12 @@ def run_daemon(args):
     asr_tokens = find_file(asr_dir, ["tokens.txt"])
     asr_model = find_file(asr_dir, ["model.int8.onnx", "model.onnx"])
 
+    host = args.host
+    port = args.port
     if not all([kws_tokens, kws_encoder, kws_decoder, kws_joiner]):
         log(f"KWS model files incomplete in {kws_dir}")
         if not args.check_wake:
-            set_phase(args.port, "error", "唤醒词模型文件不完整")
+            set_phase(host, port, "error", "唤醒词模型文件不完整")
         sys.exit(2)
 
     kw_lines = build_keywords_lines(args.wake_word, kws_tokens)
@@ -307,8 +329,8 @@ def run_daemon(args):
         joiner=kws_joiner,
         num_threads=2,
         keywords_file=kw_file,
-        keywords_score=1.5,
-        keywords_threshold=0.25,
+        keywords_score=1.8,
+        keywords_threshold=0.18,
     )
 
     if args.check_wake:
@@ -319,7 +341,7 @@ def run_daemon(args):
 
     if not all([asr_tokens, asr_model]):
         log(f"ASR model files incomplete in {asr_dir}")
-        set_phase(args.port, "error", "SenseVoice 转写模型不完整")
+        set_phase(host, port, "error", "SenseVoice 转写模型不完整")
         sys.exit(3)
 
     asr = sherpa_onnx.OfflineRecognizer.from_sense_voice(
@@ -333,12 +355,11 @@ def run_daemon(args):
     ffmpeg_bin = find_ffmpeg()
     if not ffmpeg_bin:
         log("ffmpeg not found")
-        set_phase(args.port, "error", "未找到 ffmpeg，无法采集麦克风")
+        set_phase(host, port, "error", "未找到 ffmpeg，无法采集麦克风")
         sys.exit(4)
 
-    port = args.port
     wake_words = [w.strip() for w in args.wake_word.replace("，", ",").split(",") if w.strip()]
-    log(f"Loaded KWS ({kw_lines}) + SenseVoice ASR, starting mic via {ffmpeg_bin}")
+    log(f"Loaded KWS ({kw_lines}) + SenseVoice ASR, starting mic via {ffmpeg_bin} -> http://{host}:{port}")
 
     cmd = [
         ffmpeg_bin,
@@ -354,12 +375,14 @@ def run_daemon(args):
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     kws_stream = kws.create_stream()
     noise_floor = 0.008
-    set_phase(port, "listening_kws", "")
+    set_phase(host, port, "listening_kws", "")
+    diag_chunks = 0
+    diag_peak = 0.0
 
     def handle_captured_audio(audio: list[float]) -> bool:
         if len(audio) < int(SAMPLE_RATE * 0.35):
             return False
-        set_phase(port, "thinking", "正在识别…")
+        set_phase(host, port, "thinking", "正在识别…")
         s = asr.create_stream()
         s.accept_waveform(SAMPLE_RATE, audio)
         asr.decode_stream(s)
@@ -368,11 +391,12 @@ def run_daemon(args):
         log(f"ASR raw={raw_text!r} cleaned={transcript!r}")
         if not transcript:
             return False
-        set_phase(port, "thinking", transcript)
+        set_phase(host, port, "thinking", transcript)
         done_flag = {"done": False}
 
         def _call():
             post_local_json(
+                host,
                 port,
                 "/api/voice/utterance",
                 {"text": transcript, "speak": True, "sync_speak": True},
@@ -385,7 +409,10 @@ def run_daemon(args):
         while not done_flag["done"] and not STOP_REQUESTED:
             if read_chunk(proc) is None:
                 break
-        flush_mic(proc, 0.25)
+        post_rms = flush_mic(proc, 0.45)
+        if post_rms > 0.0:
+            nonlocal noise_floor
+            noise_floor = max(noise_floor, min(0.06, post_rms))
         return True
 
     try:
@@ -397,6 +424,7 @@ def run_daemon(args):
                     err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip()
                 log(f"ffmpeg mic stream ended: {err_txt}")
                 set_phase(
+                    host,
                     port,
                     "error",
                     "",
@@ -405,6 +433,12 @@ def run_daemon(args):
                 break
 
             rms = chunk_rms(samples)
+            if diag_chunks < 20:
+                diag_chunks += 1
+                if rms > diag_peak:
+                    diag_peak = rms
+                if diag_chunks == 20:
+                    log(f"Mic 2s check: peak_rms={diag_peak:.6f} (noise_floor={noise_floor:.6f})")
             if rms < 0.04:
                 noise_floor = noise_floor * 0.96 + rms * 0.04
 
@@ -418,14 +452,14 @@ def run_daemon(args):
             log(f"Wake word triggered: {keyword}")
             kws.reset_stream(kws_stream)
             play_chime("Tink")
-            set_phase(port, "listening", "我在听，请说…")
+            set_phase(host, port, "listening", "我在听，请说…")
             flush_mic(proc, 0.25)
 
             audio = record_utterance(proc, noise_floor, max_wait_sec=4.8, max_record_sec=8.5)
             if audio and handle_captured_audio(audio):
                 followup_sec = max(3, min(15, args.followup_sec))
                 while not STOP_REQUESTED:
-                    set_phase(port, "followup_window", "继续说，我在听…")
+                    set_phase(host, port, "followup_window", "继续说，我在听…")
                     fu_audio = record_utterance(
                         proc,
                         noise_floor,
@@ -438,7 +472,7 @@ def run_daemon(args):
                         break
 
             kws.reset_stream(kws_stream)
-            set_phase(port, "listening_kws", "")
+            set_phase(host, port, "listening_kws", "")
     finally:
         try:
             proc.terminate()
@@ -452,7 +486,8 @@ def run_daemon(args):
 
 def main():
     parser = argparse.ArgumentParser(description="XiaoJu Desk offline voice daemon")
-    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8089)
     parser.add_argument("--wake-word", type=str, default="小橘")
     parser.add_argument("--models-dir", type=str, default="~/.xiaoju-desk/models")
     parser.add_argument("--followup-sec", type=int, default=6)
