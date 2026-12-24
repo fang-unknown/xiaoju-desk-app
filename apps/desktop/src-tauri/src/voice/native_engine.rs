@@ -2,7 +2,7 @@
 mod imp {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use pinyin::ToPinyin;
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::ffi::{c_char, c_float, c_int, c_void, CStr, CString};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -81,11 +81,164 @@ mod imp {
         last > 0 && now_epoch_ms().saturating_sub(last) < 2000
     }
 
+    struct VirtualMicState {
+        ring: VecDeque<f32>,
+        max_samples: usize,
+        last_sample: f32,
+        in_rate: u32,
+        out_rate: u32,
+    }
+
+    struct VirtualMicBridge {
+        _stream: cpal::Stream,
+        state: Arc<Mutex<VirtualMicState>>,
+    }
+
+    // SAFETY: cpal::Stream on macOS/Windows is kept alive inside a static OnceLock
+    // for the lifetime of the app; we never mutate it from multiple threads.
+    unsafe impl Send for VirtualMicBridge {}
+    unsafe impl Sync for VirtualMicBridge {}
+
+    impl VirtualMicBridge {
+        fn try_open() -> Option<Self> {
+            let host = cpal::default_host();
+            let devices = host.output_devices().ok()?;
+            let device = devices.into_iter().find(|d| {
+                let name = d.name().unwrap_or_default().to_lowercase();
+                name.contains("blackhole 2ch") || name.contains("cable input")
+            })?;
+            let dev_name = device.name().unwrap_or_else(|_| "VirtualMic".into());
+            let supported = device.default_output_config().ok()?;
+            let out_rate = supported.sample_rate().0;
+            let channels = supported.channels() as usize;
+            let sample_fmt = supported.sample_format();
+            let config: cpal::StreamConfig = supported.into();
+
+            let state = Arc::new(Mutex::new(VirtualMicState {
+                ring: VecDeque::with_capacity((out_rate as usize) / 2),
+                max_samples: (out_rate as usize) / 3, // cap ~330ms for low latency
+                last_sample: 0.0,
+                in_rate: SAMPLE_RATE as u32,
+                out_rate,
+            }));
+            let st_cb = state.clone();
+            let err_fn = |err| {
+                log_line(&format!("virtual mic output error: {}", err));
+            };
+
+            let fill_f32 = move |out: &mut [f32]| {
+                if let Ok(mut g) = st_cb.lock() {
+                    for frame in out.chunks_mut(channels.max(1)) {
+                        let s = g.ring.pop_front().unwrap_or(0.0);
+                        for ch in frame {
+                            *ch = s;
+                        }
+                    }
+                } else {
+                    out.fill(0.0);
+                }
+            };
+
+            let st_cb_i16 = state.clone();
+            let fill_i16 = move |out: &mut [i16]| {
+                if let Ok(mut g) = st_cb_i16.lock() {
+                    for frame in out.chunks_mut(channels.max(1)) {
+                        let s = (g.ring.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                        for ch in frame {
+                            *ch = s;
+                        }
+                    }
+                } else {
+                    out.fill(0);
+                }
+            };
+
+            let st_cb_u16 = state.clone();
+            let fill_u16 = move |out: &mut [u16]| {
+                if let Ok(mut g) = st_cb_u16.lock() {
+                    for frame in out.chunks_mut(channels.max(1)) {
+                        let f = g.ring.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                        let s = ((f + 1.0) * 32768.0).clamp(0.0, 65535.0) as u16;
+                        for ch in frame {
+                            *ch = s;
+                        }
+                    }
+                } else {
+                    out.fill(32768);
+                }
+            };
+
+            let stream = match sample_fmt {
+                cpal::SampleFormat::F32 => {
+                    device.build_output_stream(&config, move |d: &mut [f32], _| fill_f32(d), err_fn, None)
+                }
+                cpal::SampleFormat::I16 => {
+                    device.build_output_stream(&config, move |d: &mut [i16], _| fill_i16(d), err_fn, None)
+                }
+                cpal::SampleFormat::U16 => {
+                    device.build_output_stream(&config, move |d: &mut [u16], _| fill_u16(d), err_fn, None)
+                }
+                _ => return None,
+            }
+            .ok()?;
+
+            stream.play().ok()?;
+            log_line(&format!(
+                "Virtual mic bridge locked onto '{}' ({}Hz {}ch)",
+                dev_name, out_rate, channels
+            ));
+            Some(Self {
+                _stream: stream,
+                state,
+            })
+        }
+
+        fn push_16k_mono(&self, samples: &[f32]) {
+            if samples.is_empty() {
+                return;
+            }
+            if let Ok(mut g) = self.state.lock() {
+                let ratio = (g.out_rate as f64) / (g.in_rate as f64);
+                let out_len = ((samples.len() as f64) * ratio).round() as usize;
+                let prev = g.last_sample;
+                for i in 0..out_len {
+                    let src_pos = (i as f64) / ratio;
+                    let idx = src_pos.floor() as usize;
+                    let frac = (src_pos - (idx as f64)) as f32;
+                    let s0 = if idx == 0 {
+                        prev
+                    } else {
+                        samples[(idx - 1).min(samples.len() - 1)]
+                    };
+                    let s1 = samples[idx.min(samples.len() - 1)];
+                    g.ring.push_back(s0 + (s1 - s0) * frac);
+                }
+                g.last_sample = *samples.last().unwrap();
+                while g.ring.len() > g.max_samples {
+                    g.ring.pop_front();
+                }
+            }
+        }
+    }
+
+    fn virtual_mic_bridge() -> Option<&'static VirtualMicBridge> {
+        static BRIDGE: OnceLock<Option<VirtualMicBridge>> = OnceLock::new();
+        BRIDGE.get_or_init(VirtualMicBridge::try_open).as_ref()
+    }
+
     /// Feed 16kHz / 16-bit signed LE mono PCM from a paired mobile app directly into
-    /// the native Sherpa-ONNX KWS + SenseVoice pipeline.
+    /// the native Sherpa-ONNX KWS + SenseVoice pipeline AND virtual mic (BlackHole/VB-CABLE).
     pub fn push_remote_pcm_le(bytes: &[u8]) -> bool {
         if bytes.len() < 2 {
             return false;
+        }
+        let mut samples = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]);
+            samples.push(s as f32 / 32768.0);
+        }
+        if let Some(vm) = virtual_mic_bridge() {
+            vm.push_16k_mono(&samples);
         }
         let tx = match remote_tx_slot().lock() {
             Ok(guard) => guard.clone(),
@@ -94,11 +247,6 @@ mod imp {
         let Some(tx) = tx else {
             return false;
         };
-        let mut samples = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
-            let s = i16::from_le_bytes([pair[0], pair[1]]);
-            samples.push(s as f32 / 32768.0);
-        }
         LAST_REMOTE_PCM_MS.store(now_epoch_ms(), Ordering::Relaxed);
         for slice in samples.chunks(CHUNK_SAMPLES) {
             if !slice.is_empty() {
