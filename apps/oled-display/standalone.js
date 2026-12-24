@@ -730,6 +730,7 @@
 
   // ===== 3. Minimal Frosted Control Sheet UI =====
   let sheetEl = null;
+  let triggerEl = null;
 
   function openSheet(focusSection) {
     if (!sheetEl) return;
@@ -826,9 +827,23 @@
   }
 
   function mountUi() {
-    if (document.getElementById('xj-standalone-sheet')) return;
+    if (document.getElementById('xj-standalone-trigger')) return;
     const style = document.createElement('style');
     style.textContent = `
+      #xj-standalone-trigger{
+        position:fixed;
+        top:max(14px, env(safe-area-inset-top, 14px));
+        right:max(20px, env(safe-area-inset-right, 20px));
+        z-index:50;
+        width:36px;height:36px;border-radius:999px;
+        border:1px solid rgba(255,255,255,0.22);
+        background:rgba(15,23,42,0.72);color:rgba(255,255,255,0.9);
+        font-size:16px;display:flex;align-items:center;justify-content:center;
+        opacity:0;transition:opacity .35s ease,transform .18s ease;
+        cursor:pointer;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+      }
+      #xj-standalone-trigger.visible{opacity:0.92;}
+      #xj-standalone-trigger:active{opacity:1;transform:scale(1.06);}
       #xj-standalone-sheet{
         position:fixed;inset:0;z-index:90;display:none;align-items:flex-end;justify-content:center;
         background:rgba(0,0,0,0.58);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
@@ -865,43 +880,32 @@
     `;
     document.head.appendChild(style);
 
-    // Pure-black OLED friendly & conflict-free across Flyme/MIUI/ColorOS/iOS:
-    // Open the control sheet via a quick two-finger tap anywhere on screen
-    // (never collides with single-finger long-press AI screen-recognition or edge swipes).
-    let twoFingerStart = 0;
-    let twoFingerMoved = false;
+    // Top-right safe-area trigger: visible for 5s on startup and whenever in 'camp' scene,
+    // completely invisible (opacity: 0) on pure-black OLED eyes idle while remaining tappable.
+    triggerEl = document.createElement('button');
+    triggerEl.id = 'xj-standalone-trigger';
+    triggerEl.type = 'button';
+    triggerEl.title = '独立模式与快捷控制';
+    triggerEl.textContent = '⚙';
+    triggerEl.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      window.XiaoJuBridge?.haptic?.('light');
+      openSheet();
+    });
+    document.body.appendChild(triggerEl);
 
-    document.addEventListener('touchstart', (ev) => {
-      if (sheetEl?.classList.contains('open')) return;
-      if (ev.touches.length === 2) {
-        twoFingerStart = Date.now();
-        twoFingerMoved = false;
-      } else if (ev.touches.length > 2) {
-        twoFingerStart = 0;
-      }
-    }, { passive: true });
-
-    document.addEventListener('touchmove', (ev) => {
-      if (twoFingerStart && ev.touches.length === 2) {
-        twoFingerMoved = true;
-      }
-    }, { passive: true });
-
-    document.addEventListener('touchend', (ev) => {
-      if (!twoFingerStart) return;
-      const dt = Date.now() - twoFingerStart;
-      if (!twoFingerMoved && dt < 450 && ev.touches.length === 0) {
-        twoFingerStart = 0;
-        window.XiaoJuBridge?.haptic?.('light');
-        openSheet();
-      } else if (ev.touches.length === 0) {
-        twoFingerStart = 0;
-      }
-    }, { passive: true });
-
-    document.addEventListener('touchcancel', () => {
-      twoFingerStart = 0;
-    }, { passive: true });
+    let startupGrace = true;
+    const syncTriggerVisibility = () => {
+      if (!triggerEl) return;
+      const inCamp = typeof scene !== 'undefined' && scene === 'camp';
+      triggerEl.classList.toggle('visible', startupGrace || inCamp);
+    };
+    syncTriggerVisibility();
+    setTimeout(() => {
+      startupGrace = false;
+      syncTriggerVisibility();
+    }, 5000);
+    setInterval(syncTriggerVisibility, 400);
 
     sheetEl = document.createElement('div');
     sheetEl.id = 'xj-standalone-sheet';
