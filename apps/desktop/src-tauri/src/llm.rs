@@ -971,12 +971,12 @@ pub async fn chat_react_loop(
                 }
             }
         }
-        all_tools.extend(select_top_tools(user_prompt, &mcp_schemas, 8));
+        all_tools.extend(select_top_tools(user_prompt, &mcp_schemas, 24));
     }
 
     let mem_ctx = crate::memory::prompt_context();
     let sys = format!(
-        "你是小橘桌面助手。需要控制音乐/点歌、开启番茄钟或倒计时、调节系统音量/打开应用/剪贴板、联网搜索实时信息、查询状态、记住/回忆用户偏好、派发编程任务或调用外部 MCP 工具时直接使用工具。最终回复必须是 1 到 2 句自然口语中文（禁止 Markdown、代码块和表格）。{}",
+        "你是小橘桌面助手。需要控制音乐/点歌、开启番茄钟或倒计时、调节系统音量/打开应用/剪贴板、联网搜索实时信息、查询状态、记住/回忆用户偏好、派发编程任务或调用外部 MCP 工具时直接使用工具。控制智能家居/外部 MCP 设备前若不确定完整设备名，先调用 GetLiveContext 或列表工具获取精确名称再操作。最终回复必须是 1 到 2 句自然口语中文（禁止 Markdown、代码块和表格）。{}",
         mem_ctx
     );
     let mut messages = vec![
@@ -984,7 +984,7 @@ pub async fn chat_react_loop(
         json!({ "role": "user", "content": user_prompt }),
     ];
 
-    let rounds = max_rounds.clamp(1, 4);
+    let rounds = max_rounds.clamp(1, 5);
     for _ in 0..rounds {
         let payload = json!({
             "model": cfg.model,
