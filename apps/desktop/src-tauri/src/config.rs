@@ -79,12 +79,22 @@ pub fn parse_mcp_json(raw: &str) -> Result<Vec<McpServerEntry>, String> {
             continue;
         };
         if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+            let headers = obj
+                .get("headers")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
             out.push(McpServerEntry {
                 name: name.clone(),
                 transport: "http".into(),
                 command: None,
                 args: Vec::new(),
                 url: Some(url.to_string()),
+                headers,
                 enabled: true,
             });
         } else if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
@@ -103,6 +113,7 @@ pub fn parse_mcp_json(raw: &str) -> Result<Vec<McpServerEntry>, String> {
                 command: Some(cmd.to_string()),
                 args,
                 url: None,
+                headers: Default::default(),
                 enabled: true,
             });
         }

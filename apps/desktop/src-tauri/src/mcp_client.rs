@@ -75,7 +75,11 @@ pub fn normalize_http_url(raw: &str) -> String {
     }
 }
 
-async fn post_jsonrpc_http(url: &str, rpc: &Value) -> Result<Value, String> {
+async fn post_jsonrpc_http(
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    rpc: &Value,
+) -> Result<Value, String> {
     let target = normalize_http_url(url);
     let body = rpc.to_string();
 
@@ -90,12 +94,19 @@ async fn post_jsonrpc_http(url: &str, rpc: &Value) -> Result<Value, String> {
         &target,
         "-H",
         "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+        "-H",
+        "Accept: application/json, text/event-stream",
+    ]);
+    for (k, v) in headers {
+        let key = k.trim();
+        if !key.is_empty() && !key.contains('\n') && !v.contains('\n') {
+            cmd.args(["-H", &format!("{}: {}", key, v)]);
+        }
+    }
+    cmd.args(["--data-binary", "@-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {}", e))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -115,7 +126,25 @@ async fn post_jsonrpc_http(url: &str, rpc: &Value) -> Result<Value, String> {
         return Err(format!("MCP HTTP 失败: {}", err));
     }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    serde_json::from_str(&text).map_err(|e| format!("MCP 响应 JSON 解析失败: {}", e))
+    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+        return Ok(val);
+    }
+    // Fallback for Streamable HTTP servers that respond with SSE `data: {...}`
+    if let Some(last_data) = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data:"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "[DONE]")
+        .last()
+    {
+        if let Ok(val) = serde_json::from_str::<Value>(last_data) {
+            return Ok(val);
+        }
+    }
+    Err(format!(
+        "MCP 响应 JSON 解析失败: {}",
+        text.chars().take(180).collect::<String>()
+    ))
 }
 
 async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<Value, String> {
@@ -186,7 +215,7 @@ pub async fn list_server_tools(entry: &McpServerEntry) -> Result<Value, String> 
     let rpc = build_tools_list_rpc();
     let resp = if entry.transport == "http" {
         let url = entry.url.as_deref().ok_or("http MCP Server 缺少 url")?;
-        post_jsonrpc_http(url, &rpc).await?
+        post_jsonrpc_http(url, &entry.headers, &rpc).await?
     } else {
         send_jsonrpc_stdio(entry, &rpc).await?
     };
@@ -204,7 +233,7 @@ pub async fn call_server_tool(
     let rpc = build_tools_call_rpc(tool_name, arguments);
     let resp = if entry.transport == "http" {
         let url = entry.url.as_deref().ok_or("http MCP Server 缺少 url")?;
-        post_jsonrpc_http(url, &rpc).await?
+        post_jsonrpc_http(url, &entry.headers, &rpc).await?
     } else {
         send_jsonrpc_stdio(entry, &rpc).await?
     };

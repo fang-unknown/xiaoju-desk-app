@@ -193,6 +193,8 @@ pub struct McpServerEntry {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
     pub enabled: bool,
 }
 
