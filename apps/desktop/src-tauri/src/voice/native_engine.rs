@@ -433,11 +433,21 @@ mod imp {
         let has_content = cleaned
             .chars()
             .any(|ch| ch.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&ch));
-        if has_content {
-            cleaned
-        } else {
-            String::new()
+        if !has_content {
+            return String::new();
         }
+        // Ignore single-word English filler/lyric noise (e.g. "The", "Oh", "Yeah") from music bleed
+        let has_cjk = cleaned.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        if !has_cjk && cleaned.split_whitespace().count() <= 1 && cleaned.len() <= 5 {
+            let low = cleaned.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "the" | "a" | "an" | "i" | "it" | "is" | "in" | "of" | "to" | "on" | "at" | "and" | "or" | "so" | "oh" | "ah" | "um" | "uh" | "hmm" | "yeah" | "yes" | "no" | "hey" | "hi" | "bye" | "la"
+            ) {
+                return String::new();
+            }
+        }
+        cleaned
     }
 
     fn set_phase(state: &AppState, status: &str, transcript: &str, last_reply: Option<&str>) {
@@ -787,8 +797,8 @@ mod imp {
                     c_kws_join.as_ptr(),
                     c_kw_file.as_ptr(),
                     2,
-                    1.8,
-                    0.18,
+                    1.4,
+                    0.30,
                 )
             };
             if kws_handle.is_null() {
