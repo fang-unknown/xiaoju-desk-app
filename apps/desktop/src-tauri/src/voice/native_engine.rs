@@ -55,6 +55,12 @@ mod imp {
             out_cap: c_int,
         ) -> c_int;
         fn xj_asr_destroy(handle: *mut c_void);
+
+        fn xj_vad_create(model: *const c_char, threshold: c_float, num_threads: c_int)
+            -> *mut c_void;
+        fn xj_vad_feed(handle: *mut c_void, samples: *const c_float, n: c_int) -> c_int;
+        fn xj_vad_reset(handle: *mut c_void);
+        fn xj_vad_destroy(handle: *mut c_void);
     }
 
     fn stop_flag_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
@@ -62,8 +68,22 @@ mod imp {
         SLOT.get_or_init(|| Mutex::new(None))
     }
 
-    fn remote_tx_slot() -> &'static Mutex<Option<mpsc::SyncSender<Vec<f32>>>> {
-        static SLOT: OnceLock<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>> = OnceLock::new();
+    static ENGINE_GEN: AtomicU64 = AtomicU64::new(0);
+    static PROACTIVE_FOLLOWUP_REQ: AtomicBool = AtomicBool::new(false);
+
+    pub fn request_followup_window() {
+        PROACTIVE_FOLLOWUP_REQ.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_native_voice_running() -> bool {
+        stop_flag_slot()
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn remote_tx_slot() -> &'static Mutex<Option<(u64, mpsc::SyncSender<Vec<f32>>)>> {
+        static SLOT: OnceLock<Mutex<Option<(u64, mpsc::SyncSender<Vec<f32>>)>>> = OnceLock::new();
         SLOT.get_or_init(|| Mutex::new(None))
     }
 
@@ -99,6 +119,166 @@ mod imp {
     unsafe impl Send for VirtualMicBridge {}
     unsafe impl Sync for VirtualMicBridge {}
 
+    #[cfg(target_os = "macos")]
+    fn macos_ensure_blackhole_unmuted() {
+        use std::ffi::{c_char, c_void, CStr};
+
+        #[repr(C)]
+        struct AudioObjectPropertyAddress {
+            selector: u32,
+            scope: u32,
+            element: u32,
+        }
+        #[link(name = "CoreAudio", kind = "framework")]
+        extern "C" {
+            fn AudioObjectGetPropertyDataSize(
+                in_object_id: u32,
+                in_address: *const AudioObjectPropertyAddress,
+                in_qualifier_data_size: u32,
+                in_qualifier_data: *const c_void,
+                out_data_size: *mut u32,
+            ) -> i32;
+            fn AudioObjectGetPropertyData(
+                in_object_id: u32,
+                in_address: *const AudioObjectPropertyAddress,
+                in_qualifier_data_size: u32,
+                in_qualifier_data: *const c_void,
+                io_data_size: *mut u32,
+                out_data: *mut c_void,
+            ) -> i32;
+            fn AudioObjectHasProperty(
+                in_object_id: u32,
+                in_address: *const AudioObjectPropertyAddress,
+            ) -> u8;
+            fn AudioObjectSetPropertyData(
+                in_object_id: u32,
+                in_address: *const AudioObjectPropertyAddress,
+                in_qualifier_data_size: u32,
+                in_qualifier_data: *const c_void,
+                in_data_size: u32,
+                in_data: *const c_void,
+            ) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFStringGetCString(
+                the_string: *const c_void,
+                buffer: *mut c_char,
+                buffer_size: isize,
+                encoding: u32,
+            ) -> bool;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        let glob = u32::from_be_bytes(*b"glob");
+        let outp = u32::from_be_bytes(*b"outp");
+        let inpt = u32::from_be_bytes(*b"inpt");
+
+        let addr_devs = AudioObjectPropertyAddress {
+            selector: u32::from_be_bytes(*b"dev#"),
+            scope: glob,
+            element: 0,
+        };
+        let mut size: u32 = 0;
+        if unsafe {
+            AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr_devs,
+                0,
+                std::ptr::null(),
+                &mut size,
+            )
+        } != 0
+            || size == 0
+        {
+            return;
+        }
+        let count = (size as usize) / std::mem::size_of::<u32>();
+        let mut devs = vec![0u32; count];
+        if unsafe {
+            AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr_devs,
+                0,
+                std::ptr::null(),
+                &mut size,
+                devs.as_mut_ptr() as *mut c_void,
+            )
+        } != 0
+        {
+            return;
+        }
+        let addr_name = AudioObjectPropertyAddress {
+            selector: u32::from_be_bytes(*b"lnam"),
+            scope: glob,
+            element: 0,
+        };
+        for dev in devs {
+            let mut cf_str: *const c_void = std::ptr::null();
+            let mut nsz = std::mem::size_of::<*const c_void>() as u32;
+            if unsafe {
+                AudioObjectGetPropertyData(
+                    dev,
+                    &addr_name,
+                    0,
+                    std::ptr::null(),
+                    &mut nsz,
+                    &mut cf_str as *mut *const c_void as *mut c_void,
+                )
+            } != 0
+                || cf_str.is_null()
+            {
+                continue;
+            }
+            let mut buf = [0i8; 256];
+            let ok = unsafe {
+                CFStringGetCString(
+                    cf_str,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
+            unsafe { CFRelease(cf_str) };
+            if !ok {
+                continue;
+            }
+            let name = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+                .to_string_lossy()
+                .to_lowercase();
+            if name.contains("blackhole 2ch") {
+                let zero: u32 = 0;
+                for scope in [outp, inpt] {
+                    for elem in [0u32, 1, 2] {
+                        let addr_m = AudioObjectPropertyAddress {
+                            selector: u32::from_be_bytes(*b"mute"),
+                            scope,
+                            element: elem,
+                        };
+                        if unsafe { AudioObjectHasProperty(dev, &addr_m) } != 0 {
+                            let _ = unsafe {
+                                AudioObjectSetPropertyData(
+                                    dev,
+                                    &addr_m,
+                                    0,
+                                    std::ptr::null(),
+                                    std::mem::size_of::<u32>() as u32,
+                                    &zero as *const u32 as *const c_void,
+                                )
+                            };
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    static VIRTUAL_MIC_BROKEN: AtomicBool = AtomicBool::new(false);
+    static VIRTUAL_MIC_LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
+
     impl VirtualMicBridge {
         fn try_open() -> Option<Self> {
             let host = cpal::default_host();
@@ -108,6 +288,10 @@ mod imp {
                 name.contains("blackhole 2ch") || name.contains("cable input")
             })?;
             let dev_name = device.name().unwrap_or_else(|_| "VirtualMic".into());
+            #[cfg(target_os = "macos")]
+            if dev_name.to_lowercase().contains("blackhole 2ch") {
+                macos_ensure_blackhole_unmuted();
+            }
             let supported = device.default_output_config().ok()?;
             let out_rate = supported.sample_rate().0;
             let channels = supported.channels() as usize;
@@ -123,6 +307,7 @@ mod imp {
             }));
             let st_cb = state.clone();
             let err_fn = |err| {
+                VIRTUAL_MIC_BROKEN.store(true, Ordering::Relaxed);
                 log_line(&format!("virtual mic output error: {}", err));
             };
 
@@ -221,9 +406,28 @@ mod imp {
         }
     }
 
-    fn virtual_mic_bridge() -> Option<&'static VirtualMicBridge> {
-        static BRIDGE: OnceLock<Option<VirtualMicBridge>> = OnceLock::new();
-        BRIDGE.get_or_init(VirtualMicBridge::try_open).as_ref()
+    fn virtual_mic_slot() -> &'static Mutex<Option<VirtualMicBridge>> {
+        static BRIDGE: OnceLock<Mutex<Option<VirtualMicBridge>>> = OnceLock::new();
+        BRIDGE.get_or_init(|| Mutex::new(VirtualMicBridge::try_open()))
+    }
+
+    fn push_virtual_mic_16k_mono(samples: &[f32]) {
+        if let Ok(mut guard) = virtual_mic_slot().lock() {
+            let need_reopen = guard.is_none() || VIRTUAL_MIC_BROKEN.load(Ordering::Relaxed);
+            if need_reopen {
+                let now = now_epoch_ms();
+                let last = VIRTUAL_MIC_LAST_RETRY_MS.load(Ordering::Relaxed);
+                if now.saturating_sub(last) >= 2000 {
+                    VIRTUAL_MIC_LAST_RETRY_MS.store(now, Ordering::Relaxed);
+                    VIRTUAL_MIC_BROKEN.store(false, Ordering::Relaxed);
+                    *guard = None;
+                    *guard = VirtualMicBridge::try_open();
+                }
+            }
+            if let Some(vm) = guard.as_ref() {
+                vm.push_16k_mono(samples);
+            }
+        }
     }
 
     /// Feed 16kHz / 16-bit signed LE mono PCM from a paired mobile app directly into
@@ -237,11 +441,9 @@ mod imp {
             let s = i16::from_le_bytes([pair[0], pair[1]]);
             samples.push(s as f32 / 32768.0);
         }
-        if let Some(vm) = virtual_mic_bridge() {
-            vm.push_16k_mono(&samples);
-        }
+        push_virtual_mic_16k_mono(&samples);
         let tx = match remote_tx_slot().lock() {
-            Ok(guard) => guard.clone(),
+            Ok(guard) => guard.as_ref().map(|(_, tx)| tx.clone()),
             Err(_) => return false,
         };
         let Some(tx) = tx else {
@@ -478,12 +680,13 @@ mod imp {
     }
 
     fn flush_mic(rx: &mpsc::Receiver<Vec<f32>>, stop: &AtomicBool, dur_sec: f32) -> f32 {
-        let chunks = ((dur_sec / 0.1).round() as usize).max(1);
-        let mut vals = Vec::with_capacity(chunks);
-        for _ in 0..chunks {
+        let mut vals = Vec::new();
+        let mut elapsed = 0.0f32;
+        while elapsed < dur_sec {
             let Some(s) = recv_chunk(rx, stop) else {
                 break;
             };
+            elapsed += (s.len() as f32) / (SAMPLE_RATE as f32);
             vals.push(chunk_rms(&s));
         }
         if vals.is_empty() {
@@ -493,22 +696,46 @@ mod imp {
         vals[vals.len() / 2]
     }
 
+    /// Lightweight adaptive gain normalization for low-gain / distant mobile microphones.
+    /// Keeps loud mics untouched (1.0x) while lifting quiet mics up to 6x without boosting loud room noise.
+    fn apply_adaptive_gain(samples: &[f32], noise_floor: f32) -> Vec<f32> {
+        let target_floor = 0.012f32;
+        let gain = if noise_floor > 0.0002 {
+            (target_floor / noise_floor).clamp(1.0, 6.0)
+        } else {
+            4.0
+        };
+        if (gain - 1.0).abs() < 0.05 {
+            return samples.to_vec();
+        }
+        samples
+            .iter()
+            .map(|&s| (s * gain).clamp(-0.98, 0.98))
+            .collect()
+    }
+
     fn record_utterance(
         state: &AppState,
         rx: &mpsc::Receiver<Vec<f32>>,
         stop: &AtomicBool,
+        vad_handle: *mut c_void,
         noise_floor: f32,
         max_wait_sec: f32,
         max_record_sec: f32,
         silence_end_sec: f32,
     ) -> Vec<f32> {
-        let threshold = (noise_floor * 2.6 + 0.008).clamp(0.014, 0.08);
+        let use_vad = !vad_handle.is_null();
+        if use_vad {
+            unsafe { xj_vad_reset(vad_handle) };
+        }
+        let threshold = (noise_floor * 2.2 + 0.0018).clamp(0.0038, 0.040);
         let mut pre_roll: Vec<Vec<f32>> = Vec::with_capacity(4);
         let mut captured: Vec<f32> = Vec::new();
         let mut started = false;
         let mut waited = 0.0f32;
         let mut recorded = 0.0f32;
         let mut silent_dur = 0.0f32;
+        let mut peak_rms = 0.0f32;
 
         while !stop.load(Ordering::Relaxed) {
             if state.is_external_mic_busy() {
@@ -524,13 +751,47 @@ mod imp {
                 while rx.try_recv().is_ok() {}
                 return Vec::new();
             }
-            let rms = chunk_rms(&samples);
-            if !started {
-                pre_roll.push(samples);
-                if pre_roll.len() > 3 {
-                    pre_roll.remove(0);
+            // Suppress capture while XiaoJu itself is speaking TTS (e.g. background task alert
+            // firing during the follow-up window) so it never records its own voice as user input.
+            if crate::voice::pipeline::is_tts_speaking() {
+                state.set_mic_level(0.0);
+                while rx.try_recv().is_ok() {}
+                if !started {
+                    pre_roll.clear();
+                    if use_vad {
+                        unsafe { xj_vad_reset(vad_handle) };
+                    }
                 }
-                if rms >= threshold {
+                continue;
+            }
+            let chunk_dur = (samples.len() as f32) / (SAMPLE_RATE as f32);
+            let norm_samples = apply_adaptive_gain(&samples, noise_floor);
+            let rms = chunk_rms(&samples);
+            if rms > peak_rms {
+                peak_rms = rms;
+            }
+            state.set_mic_level((chunk_rms(&norm_samples) * 10.0).clamp(0.0, 1.0));
+            let is_speech = if use_vad {
+                unsafe {
+                    xj_vad_feed(
+                        vad_handle,
+                        norm_samples.as_ptr(),
+                        norm_samples.len() as c_int,
+                    ) != 0
+                }
+            } else if !started {
+                rms >= threshold
+            } else {
+                rms >= threshold * 0.72
+            };
+            if !started {
+                pre_roll.push(norm_samples);
+                let max_pre_samples = SAMPLE_RATE * 3 / 10;
+                let mut pre_total: usize = pre_roll.iter().map(|v| v.len()).sum();
+                while pre_roll.len() > 1 && pre_total > max_pre_samples {
+                    pre_total -= pre_roll.remove(0).len();
+                }
+                if is_speech {
                     started = true;
                     for pr in pre_roll.drain(..) {
                         captured.extend_from_slice(&pr);
@@ -538,16 +799,24 @@ mod imp {
                     recorded = (captured.len() as f32) / (SAMPLE_RATE as f32);
                     silent_dur = 0.0;
                 } else {
-                    waited += 0.1;
+                    waited += chunk_dur;
                     if waited >= max_wait_sec {
+                        log_line(&format!(
+                            "Utterance wait timeout ({:.1}s, vad={}): peak_rms={:.5} threshold={:.5} nf={:.5}",
+                            max_wait_sec,
+                            if use_vad { "silero" } else { "rms" },
+                            peak_rms,
+                            threshold,
+                            noise_floor
+                        ));
                         return Vec::new();
                     }
                 }
             } else {
-                captured.extend_from_slice(&samples);
-                recorded += 0.1;
-                if rms < threshold * 0.72 {
-                    silent_dur += 0.1;
+                captured.extend_from_slice(&norm_samples);
+                recorded += chunk_dur;
+                if !is_speech {
+                    silent_dur += chunk_dur;
                 } else {
                     silent_dur = 0.0;
                 }
@@ -645,6 +914,9 @@ mod imp {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
+                    if is_remote_mic_active() {
+                        return;
+                    }
                     let mut mono = Vec::with_capacity(data.len() / ch.max(1));
                     for frame in data.chunks(ch.max(1)) {
                         let avg = frame.iter().copied().sum::<f32>() / (frame.len() as f32);
@@ -658,6 +930,9 @@ mod imp {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
+                    if is_remote_mic_active() {
+                        return;
+                    }
                     let mut mono = Vec::with_capacity(data.len() / ch.max(1));
                     for frame in data.chunks(ch.max(1)) {
                         let avg = frame.iter().map(|&v| v as f32 / 32768.0).sum::<f32>()
@@ -672,6 +947,9 @@ mod imp {
             cpal::SampleFormat::U16 => device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
+                    if is_remote_mic_active() {
+                        return;
+                    }
                     let mut mono = Vec::with_capacity(data.len() / ch.max(1));
                     for frame in data.chunks(ch.max(1)) {
                         let avg = frame
@@ -697,6 +975,7 @@ mod imp {
     }
 
     pub fn stop_native_voice() {
+        ENGINE_GEN.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = stop_flag_slot().lock() {
             if let Some(flag) = guard.take() {
                 flag.store(true, Ordering::Relaxed);
@@ -705,6 +984,84 @@ mod imp {
         if let Ok(mut guard) = remote_tx_slot().lock() {
             *guard = None;
         }
+    }
+
+    fn transcribe_online_wav(
+        audio: &[f32],
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+    ) -> Result<String, String> {
+        let raw_base = base_url.trim().trim_end_matches('/');
+        if raw_base.is_empty() {
+            return Err("未配置在线语音识别接口地址".into());
+        }
+        let endpoint = if raw_base.ends_with("/audio/transcriptions") {
+            raw_base.to_string()
+        } else if raw_base.ends_with("/v1") {
+            format!("{}/audio/transcriptions", raw_base)
+        } else {
+            format!("{}/v1/audio/transcriptions", raw_base)
+        };
+        let model_name = if model.trim().is_empty() {
+            "whisper-1"
+        } else {
+            model.trim()
+        };
+
+        let mut wav = Vec::with_capacity(44 + audio.len() * 2);
+        let data_len = (audio.len() * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&(SAMPLE_RATE as u32).to_le_bytes());
+        wav.extend_from_slice(&((SAMPLE_RATE * 2) as u32).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for &s in audio {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let part = reqwest::blocking::multipart::Part::bytes(wav)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| format!("构造音频表单失败: {}", e))?;
+        let form = reqwest::blocking::multipart::Form::new()
+            .part("file", part)
+            .text("model", model_name.to_string());
+
+        let mut rb = crate::http_client::blocking_client()
+            .post(&endpoint)
+            .timeout(Duration::from_secs(15))
+            .multipart(form);
+        if !api_key.trim().is_empty() {
+            rb = rb.bearer_auth(api_key.trim());
+        }
+
+        let resp = rb
+            .send()
+            .map_err(|e| format!("调用在线识别接口失败: {}", e))?;
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(if body.trim().is_empty() {
+                format!("在线识别接口返回 HTTP {}", status)
+            } else {
+                body.trim().to_string()
+            });
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                return Ok(txt.to_string());
+            }
+        }
+        Ok(body.trim().to_string())
     }
 
     pub fn restart_native_voice(state: AppState) {
@@ -719,12 +1076,24 @@ mod imp {
             return;
         }
 
+        let my_gen = ENGINE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = stop_flag_slot().lock() {
             *guard = Some(stop.clone());
         }
 
-        let cfg = crate::config::load_config().voice;
+        let full_cfg = crate::config::load_config();
+        let cfg = full_cfg.voice;
+        let online_asr: Option<(String, String, String)> = if cfg.asr_mode.trim() == "online" {
+            let (base, key) = if cfg.asr_reuse_llm {
+                (full_cfg.llm.base_url.clone(), full_cfg.llm.api_key.clone())
+            } else {
+                (cfg.asr_base_url.clone(), cfg.asr_api_key.clone())
+            };
+            Some((base, key, cfg.asr_model.clone()))
+        } else {
+            None
+        };
         let wake_word_raw = if cfg.wake_word.trim().is_empty() {
             "小橘".to_string()
         } else {
@@ -759,31 +1128,31 @@ mod imp {
                     &|n| n.starts_with("joiner") && n.ends_with(".onnx"),
                 ],
             );
-            let asr_tokens = find_model_file(&asr_dir, &[&|n| n == "tokens.txt"]);
-            let asr_model = find_model_file(
-                &asr_dir,
-                &[&|n| n == "model.int8.onnx", &|n| n == "model.onnx"],
-            );
 
-            let (
-                Some(kws_tokens),
-                Some(kws_encoder),
-                Some(kws_decoder),
-                Some(kws_joiner),
-                Some(asr_tokens),
-                Some(asr_model),
-            ) = (
-                kws_tokens,
-                kws_encoder,
-                kws_decoder,
-                kws_joiner,
-                asr_tokens,
-                asr_model,
-            )
+            let (Some(kws_tokens), Some(kws_encoder), Some(kws_decoder), Some(kws_joiner)) =
+                (kws_tokens, kws_encoder, kws_decoder, kws_joiner)
             else {
-                log_line("KWS or ASR model files incomplete");
-                set_phase(&state, "error", "", Some("离线语音模型文件不完整"));
+                log_line("KWS model files incomplete");
+                set_phase(&state, "error", "", Some("唤醒词模型未就绪"));
                 return;
+            };
+
+            let asr_files = if online_asr.is_none() {
+                let asr_tokens = find_model_file(&asr_dir, &[&|n| n == "tokens.txt"]);
+                let asr_model = find_model_file(
+                    &asr_dir,
+                    &[&|n| n == "model.int8.onnx", &|n| n == "model.onnx"],
+                );
+                match (asr_tokens, asr_model) {
+                    (Some(t), Some(m)) => Some((t, m)),
+                    _ => {
+                        log_line("Offline ASR model files incomplete");
+                        set_phase(&state, "error", "", Some("请先下载离线语音包或切换在线识别"));
+                        return;
+                    }
+                }
+            } else {
+                None
             };
 
             let kw_lines = build_keywords_lines(&wake_word_raw, &kws_tokens);
@@ -818,19 +1187,44 @@ mod imp {
                 return;
             }
 
-            let c_asr_tokens = CString::new(asr_tokens.to_string_lossy().as_ref()).unwrap();
-            let c_asr_model = CString::new(asr_model.to_string_lossy().as_ref()).unwrap();
-            let asr_handle = unsafe { xj_asr_create(c_asr_tokens.as_ptr(), c_asr_model.as_ptr(), 2) };
-            if asr_handle.is_null() {
-                unsafe { xj_kws_destroy(kws_handle) };
-                log_line("xj_asr_create returned null");
-                set_phase(&state, "error", "", Some("初始化 SenseVoice 离线识别失败"));
-                return;
-            }
+            struct SendAsrHandle(*mut c_void);
+            unsafe impl Send for SendAsrHandle {}
+
+            // Lazy-load offline SenseVoice ASR on wake-word trigger (preloaded in background
+            // while the user speaks so wake latency stays ~0ms, and unloaded after 5m idle).
+            let asr_c_paths: Option<(CString, CString)> = if let Some((asr_tokens, asr_model)) = asr_files {
+                let c_asr_tokens = CString::new(asr_tokens.to_string_lossy().as_ref()).unwrap();
+                let c_asr_model = CString::new(asr_model.to_string_lossy().as_ref()).unwrap();
+                Some((c_asr_tokens, c_asr_model))
+            } else {
+                crate::voice::model_manager::ensure_vad_model_background(state.clone());
+                None
+            };
+            let mut asr_handle: *mut c_void = std::ptr::null_mut();
+            let mut asr_last_used: Option<std::time::Instant> = None;
+            let mut asr_preload: Option<std::thread::JoinHandle<Option<SendAsrHandle>>> = None;
+            const ASR_IDLE_UNLOAD_SECS: u64 = 300;
+
+            let vad_dir = models_dir.join("vad-silero");
+            let vad_handle = if let Some(vad_model) =
+                find_model_file(&vad_dir, &[&|n| n == "silero_vad.onnx", &|n| n.ends_with(".onnx")])
+            {
+                let c_vad = CString::new(vad_model.to_string_lossy().as_ref()).unwrap();
+                let h = unsafe { xj_vad_create(c_vad.as_ptr(), 0.35, 1) };
+                if h.is_null() {
+                    log_line("xj_vad_create returned null; falling back to RMS gate");
+                }
+                h
+            } else {
+                crate::voice::model_manager::ensure_vad_model_background(state.clone());
+                std::ptr::null_mut()
+            };
 
             let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
             if let Ok(mut guard) = remote_tx_slot().lock() {
-                *guard = Some(tx.clone());
+                if ENGINE_GEN.load(Ordering::SeqCst) == my_gen {
+                    *guard = Some((my_gen, tx.clone()));
+                }
             }
             let (_stream, dev_desc) = match build_cpal_stream(tx) {
                 Ok((stream, dev_name, in_rate, channels)) => (
@@ -854,8 +1248,10 @@ mod imp {
                 .collect();
 
             log_line(&format!(
-                "Pure-Rust native voice engine ready! source=[{}] kw={:?}",
-                dev_desc, kw_lines
+                "Pure-Rust native voice engine ready! source=[{}] vad={} kw={:?}",
+                dev_desc,
+                if vad_handle.is_null() { "rms" } else { "silero" },
+                kw_lines
             ));
             set_phase(&state, "listening_kws", "", None);
 
@@ -869,6 +1265,16 @@ mod imp {
             let mut asr_buf = vec![0u8; 4096];
 
             while !stop.load(Ordering::Relaxed) {
+                if !asr_handle.is_null()
+                    && asr_last_used
+                        .map(|t0| t0.elapsed().as_secs() >= ASR_IDLE_UNLOAD_SECS)
+                        .unwrap_or(false)
+                {
+                    unsafe { xj_asr_destroy(asr_handle) };
+                    asr_handle = std::ptr::null_mut();
+                    asr_last_used = None;
+                    log_line("Unloaded idle offline ASR model (5m idle) to save RAM");
+                }
                 let Some(samples) = recv_chunk(&rx, &stop) else {
                     break;
                 };
@@ -917,35 +1323,71 @@ mod imp {
                     noise_floor = noise_floor * 0.96 + rms * 0.04;
                 }
 
-                let hit = unsafe {
-                    xj_kws_feed(
-                        kws_handle,
-                        samples.as_ptr(),
-                        samples.len() as c_int,
-                        kw_buf.as_mut_ptr() as *mut c_char,
-                        kw_buf.len() as c_int,
-                    )
-                };
-                if hit == 0 {
-                    continue;
-                }
+                let proactive_fu = PROACTIVE_FOLLOWUP_REQ.swap(false, Ordering::SeqCst);
+                if !proactive_fu {
+                    let hit = unsafe {
+                        xj_kws_feed(
+                            kws_handle,
+                            samples.as_ptr(),
+                            samples.len() as c_int,
+                            kw_buf.as_mut_ptr() as *mut c_char,
+                            kw_buf.len() as c_int,
+                        )
+                    };
+                    if hit == 0 {
+                        continue;
+                    }
 
-                let triggered = unsafe {
-                    CStr::from_ptr(kw_buf.as_ptr() as *const c_char)
-                        .to_string_lossy()
-                        .to_string()
-                };
-                log_line(&format!("Wake word triggered: {}", triggered));
-                unsafe { xj_kws_reset(kws_handle) };
-                play_chime();
-                set_phase(&state, "listening", "我在听，请说…", None);
-                let _ = flush_mic(&rx, &stop, 0.25);
-                if state.is_external_mic_busy() {
-                    ext_cooldown_until = now_secs() + 1.2;
-                    was_ext_busy = true;
-                    was_ext_paused = true;
-                    set_phase(&state, "paused_external_mic", "", None);
-                    continue;
+                    let triggered = unsafe {
+                        CStr::from_ptr(kw_buf.as_ptr() as *const c_char)
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    log_line(&format!("Wake word triggered: {}", triggered));
+                    unsafe { xj_kws_reset(kws_handle) };
+                    // Start preloading offline ASR in background while user is speaking (zero perceived delay).
+                    if asr_handle.is_null() && asr_preload.is_none() {
+                        if let Some((ref ct, ref cm)) = asr_c_paths {
+                            let ct_bg = ct.clone();
+                            let cm_bg = cm.clone();
+                            asr_preload = Some(std::thread::spawn(move || {
+                                let h = unsafe { xj_asr_create(ct_bg.as_ptr(), cm_bg.as_ptr(), 2) };
+                                if h.is_null() {
+                                    None
+                                } else {
+                                    Some(SendAsrHandle(h))
+                                }
+                            }));
+                        }
+                    }
+                    play_chime();
+                    set_phase(&state, "listening", "我在听，请说…", None);
+                    let _ = flush_mic(&rx, &stop, 0.25);
+                    if state.is_external_mic_busy() {
+                        ext_cooldown_until = now_secs() + 1.2;
+                        was_ext_busy = true;
+                        was_ext_paused = true;
+                        set_phase(&state, "paused_external_mic", "", None);
+                        continue;
+                    }
+                } else {
+                    log_line("Proactive follow-up window triggered after report");
+                    unsafe { xj_kws_reset(kws_handle) };
+                    if asr_handle.is_null() && asr_preload.is_none() {
+                        if let Some((ref ct, ref cm)) = asr_c_paths {
+                            let ct_bg = ct.clone();
+                            let cm_bg = cm.clone();
+                            asr_preload = Some(std::thread::spawn(move || {
+                                let h = unsafe { xj_asr_create(ct_bg.as_ptr(), cm_bg.as_ptr(), 2) };
+                                if h.is_null() {
+                                    None
+                                } else {
+                                    Some(SendAsrHandle(h))
+                                }
+                            }));
+                        }
+                    }
+                    let _ = flush_mic(&rx, &stop, 0.15);
                 }
 
                 let mut handle_audio = |audio: &[f32], nf: &mut f32| -> bool {
@@ -956,23 +1398,51 @@ mod imp {
                         return false;
                     }
                     set_phase(&state, "thinking", "正在识别…", None);
-                    let ok = unsafe {
-                        xj_asr_decode(
-                            asr_handle,
-                            audio.as_ptr(),
-                            audio.len() as c_int,
-                            asr_buf.as_mut_ptr() as *mut c_char,
-                            asr_buf.len() as c_int,
-                        )
+                    let raw = if let Some((ref base, ref key, ref model)) = online_asr {
+                        match transcribe_online_wav(audio, base, key, model) {
+                            Ok(txt) => txt,
+                            Err(e) => {
+                                log_line(&format!("Online ASR error: {}", e));
+                                return false;
+                            }
+                        }
+                    } else {
+                        if let Some(jh) = asr_preload.take() {
+                            if let Ok(Some(SendAsrHandle(h))) = jh.join() {
+                                asr_handle = h;
+                            }
+                        }
+                        if asr_handle.is_null() {
+                            if let Some((ref ct, ref cm)) = asr_c_paths {
+                                asr_handle = unsafe { xj_asr_create(ct.as_ptr(), cm.as_ptr(), 2) };
+                            }
+                        }
+                        if asr_handle.is_null() {
+                            log_line("Offline ASR handle unavailable");
+                            return false;
+                        }
+                        asr_last_used = Some(std::time::Instant::now());
+                        let ok = unsafe {
+                            xj_asr_decode(
+                                asr_handle,
+                                audio.as_ptr(),
+                                audio.len() as c_int,
+                                asr_buf.as_mut_ptr() as *mut c_char,
+                                asr_buf.len() as c_int,
+                            )
+                        };
+                        if ok == 0 || state.is_external_mic_busy() {
+                            return false;
+                        }
+                        unsafe {
+                            CStr::from_ptr(asr_buf.as_ptr() as *const c_char)
+                                .to_string_lossy()
+                                .to_string()
+                        }
                     };
-                    if ok == 0 || state.is_external_mic_busy() {
+                    if state.is_external_mic_busy() {
                         return false;
                     }
-                    let raw = unsafe {
-                        CStr::from_ptr(asr_buf.as_ptr() as *const c_char)
-                            .to_string_lossy()
-                            .to_string()
-                    };
                     let transcript = clean_transcript(&raw, &wake_words);
                     log_line(&format!("ASR raw={:?} cleaned={:?}", raw, transcript));
                     if transcript.is_empty() {
@@ -985,28 +1455,50 @@ mod imp {
                     let st_bg = state.clone();
                     let tx_text = transcript.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = crate::voice::pipeline::handle_voice_utterance_ex(
+                        let vs = crate::voice::pipeline::handle_voice_utterance_ex(
                             st_bg, tx_text, true, true,
                         )
                         .await;
+                        log_line(&format!("Reply: {:?}", vs.last_reply));
                         done_bg.store(true, Ordering::Relaxed);
                     });
 
                     while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                         let _ = recv_chunk(&rx, &stop);
                     }
-                    let post_rms = flush_mic(&rx, &stop, 0.45);
-                    if post_rms > 0.0 {
-                        *nf = (*nf).max(post_rms.min(0.06));
-                    }
+                    let _ = flush_mic(&rx, &stop, 0.25);
+                    let _ = nf;
                     true
                 };
 
-                let audio = record_utterance(&state, &rx, &stop, noise_floor, 4.8, 8.5, 1.05);
-                if !audio.is_empty() && handle_audio(&audio, &mut noise_floor) {
+                let enter_followup = if proactive_fu {
+                    true
+                } else {
+                    let audio = record_utterance(
+                        &state,
+                        &rx,
+                        &stop,
+                        vad_handle,
+                        noise_floor,
+                        5.2,
+                        12.0,
+                        1.45,
+                    );
+                    !audio.is_empty() && handle_audio(&audio, &mut noise_floor)
+                };
+                if enter_followup {
                     while !stop.load(Ordering::Relaxed) && !state.is_external_mic_busy() {
                         set_phase(&state, "followup_window", "继续说，我在听…", None);
-                        let fu = record_utterance(&state, &rx, &stop, noise_floor, followup_sec, 8.5, 1.05);
+                        let fu = record_utterance(
+                            &state,
+                            &rx,
+                            &stop,
+                            vad_handle,
+                            noise_floor,
+                            followup_sec,
+                            12.0,
+                            1.45,
+                        );
                         if fu.is_empty() {
                             break;
                         }
@@ -1029,10 +1521,24 @@ mod imp {
 
             state.set_mic_level(0.0);
             if let Ok(mut guard) = remote_tx_slot().lock() {
-                *guard = None;
+                if guard.as_ref().map(|(g, _)| *g) == Some(my_gen) {
+                    *guard = None;
+                }
+            }
+            if let Some(jh) = asr_preload.take() {
+                if let Ok(Some(SendAsrHandle(h))) = jh.join() {
+                    if !h.is_null() {
+                        unsafe { xj_asr_destroy(h) };
+                    }
+                }
             }
             unsafe {
-                xj_asr_destroy(asr_handle);
+                if !vad_handle.is_null() {
+                    xj_vad_destroy(vad_handle);
+                }
+                if !asr_handle.is_null() {
+                    xj_asr_destroy(asr_handle);
+                }
                 xj_kws_destroy(kws_handle);
             }
             log_line("Pure-Rust native voice engine stopped cleanly");
@@ -1041,7 +1547,10 @@ mod imp {
 }
 
 #[cfg(has_native_sherpa)]
-pub use imp::{push_remote_pcm_le, restart_native_voice, stop_native_voice};
+pub use imp::{
+    is_native_voice_running, push_remote_pcm_le, request_followup_window, restart_native_voice,
+    stop_native_voice,
+};
 
 #[cfg(not(has_native_sherpa))]
 pub fn push_remote_pcm_le(_bytes: &[u8]) -> bool {
@@ -1053,3 +1562,11 @@ pub fn stop_native_voice() {}
 
 #[cfg(not(has_native_sherpa))]
 pub fn restart_native_voice(_state: crate::state::AppState) {}
+
+#[cfg(not(has_native_sherpa))]
+pub fn request_followup_window() {}
+
+#[cfg(not(has_native_sherpa))]
+pub fn is_native_voice_running() -> bool {
+    false
+}

@@ -94,6 +94,7 @@ class AmbientAudioMeter(
                 }
             } catch (_: Exception) {
             } finally {
+                running.set(false)
                 try {
                     recorder.stop()
                 } catch (_: Exception) {

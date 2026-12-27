@@ -4,5 +4,15 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>XiaoJu Desk 需要访问麦克风以在本地离线监听语音唤醒词并进行语音对话。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>XiaoJu Desk 需要屏幕与系统音频录制权限，用于驱动纯黑 OLED 音乐舞台的实时频谱律动，以及在你主动提问时单次按需看屏解答（绝不后台持续录屏）。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>XiaoJu Desk 需要发送自动化事件以控制本机 Apple Music 播放与切歌。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>XiaoJu Desk 需要访问局域网以发现并连接同 Wi-Fi 下的手机 OLED 副屏与本机监控节点。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_xiaoju-desk._tcp</string>
+	</array>
 </dict>
 </plist>

@@ -36,11 +36,9 @@ async fn open_uri(uri: &str, background: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
         let _ = background;
-        Command::new("cmd")
-            .args(["/C", "start", "", uri])
-            .output()
+        let uri_owned = uri.to_string();
+        tokio::task::spawn_blocking(move || crate::win_native::open_shell_target(&uri_owned))
             .await
-            .map(|o| o.status.success())
             .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -57,6 +55,10 @@ async fn curl_json_get(url: &str, referer: Option<&str>) -> Option<Value> {
     if let Some(r) = referer {
         cmd.args(["-H", &format!("Referer: {}", r)]);
     }
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
     let out = cmd.arg(url).output().await.ok()?;
     if !out.status.success() {
         return None;
@@ -66,26 +68,29 @@ async fn curl_json_get(url: &str, referer: Option<&str>) -> Option<Value> {
 
 async fn curl_json_post(url: &str, body: &Value) -> Option<Value> {
     let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-    let mut child = Command::new(curl_bin)
-        .args([
-            "-fsSL",
-            "--max-time",
-            "6",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-A",
-            "Mozilla/5.0",
-            "--data-binary",
-            "@-",
-            url,
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "6",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-A",
+        "Mozilla/5.0",
+        "--data-binary",
+        "@-",
+        url,
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(body.to_string().as_bytes()).await;
     }
@@ -94,6 +99,244 @@ async fn curl_json_post(url: &str, body: &Value) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&out.stdout).ok()
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DetectedMusicPlayer {
+    pub id: String,
+    pub label: String,
+    pub installed: bool,
+    pub is_web: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn has_macos_app(names: &[&str]) -> bool {
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(h) = dirs::home_dir() {
+        roots.push(h.join("Applications"));
+    }
+    for root in roots {
+        for name in names {
+            if root.join(name).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn win_registry_has_any_keyword(keywords: &[&str]) -> bool {
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: *mut c_void,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            h_key: *mut c_void,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: *mut c_void,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: *mut c_void) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn read_reg_string(hkey: *mut c_void, val_name: &[u16]) -> Option<String> {
+        let mut rtype: u32 = 0;
+        let mut len: u32 = 0;
+        if RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            std::ptr::null_mut(),
+            &mut len,
+        ) != 0
+            || len < 2
+            || len > 2048
+            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        if RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            buf.as_mut_ptr() as *mut u8,
+            &mut len,
+        ) != 0
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    let roots: [(*mut c_void, &str); 4] = [
+        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\App Paths"),
+    ];
+    let disp_w = to_wide("DisplayName");
+
+    for (hive, sub) in roots {
+        let sub_w = to_wide(sub);
+        let mut hparent: *mut c_void = std::ptr::null_mut();
+        let opened = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &mut hparent) };
+        if opened != 0 || hparent.is_null() {
+            continue;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = [0u16; 256];
+        let mut found = false;
+        loop {
+            let mut nlen = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    hparent,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut nlen,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
+            let key_low = key_name.to_lowercase();
+            if keywords.iter().any(|k| key_low.contains(k)) {
+                found = true;
+                break;
+            }
+            let kw = to_wide(&key_name);
+            let mut hsub: *mut c_void = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(hparent, kw.as_ptr(), 0, KEY_READ, &mut hsub) } == 0
+                && !hsub.is_null()
+            {
+                if let Some(dn) = unsafe { read_reg_string(hsub, &disp_w) } {
+                    let dn_low = dn.to_lowercase();
+                    if keywords.iter().any(|k| dn_low.contains(k)) {
+                        found = true;
+                    }
+                }
+                unsafe { RegCloseKey(hsub) };
+            }
+            if found {
+                break;
+            }
+        }
+        unsafe { RegCloseKey(hparent) };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn win_has_any_path(rel_paths: &[&str]) -> bool {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"] {
+        if let Ok(v) = std::env::var(env_key) {
+            bases.push(PathBuf::from(v));
+        }
+    }
+    bases.push(PathBuf::from(r"C:\"));
+    bases.push(PathBuf::from(r"D:\"));
+    for b in bases {
+        for r in rel_paths {
+            if b.join(r).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn win_has_msix_prefix(prefix: &str) -> bool {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let pkgs = PathBuf::from(local).join("Packages");
+        if let Ok(rd) = fs::read_dir(pkgs) {
+            let p_low = prefix.to_lowercase();
+            for ent in rd.flatten() {
+                if let Some(name) = ent.file_name().to_str() {
+                    if name.to_lowercase().starts_with(&p_low) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detect which desktop players with true one-shot autoplay support are actually installed.
+/// (Currently Apple Music via AppleScript & Metrolist via deep link on macOS; other players
+/// are still automatically mirrored to OLED via system MediaRemote / SMTC when playing.)
+pub fn detect_installed_music_players() -> Vec<DetectedMusicPlayer> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut list = vec![
+            DetectedMusicPlayer {
+                id: "apple_music".into(),
+                label: "Apple Music".into(),
+                installed: has_macos_app(&["Music.app"]),
+                is_web: false,
+            },
+            DetectedMusicPlayer {
+                id: "metrolist".into(),
+                label: "Metrolist".into(),
+                installed: has_macos_app(&["Metrolist.app"]),
+                is_web: false,
+            },
+        ];
+        list.retain(|p| p.installed);
+        list
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
 }
 
 pub fn resolve_target_player(preferred: &str) -> &'static str {
@@ -107,17 +350,18 @@ pub fn resolve_target_player(preferred: &str) -> &'static str {
         _ => {}
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if std::path::Path::new("/Applications/Metrolist.app").exists() {
-            return "metrolist";
-        }
-        "apple_music"
+    let detected = detect_installed_music_players();
+    if let Some(first_native) = detected.first() {
+        return match first_native.id.as_str() {
+            "netease" => "netease",
+            "qqmusic" => "qqmusic",
+            "spotify" => "spotify",
+            "apple_music" => "apple_music",
+            "metrolist" => "metrolist",
+            _ => "none",
+        };
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "youtube_music"
-    }
+    "none"
 }
 
 fn find_first_ytm_id(val: &Value, key: &str) -> Option<String> {
@@ -360,6 +604,12 @@ pub async fn play_music_query(preferred: &str, query: &str, is_album: bool) -> V
             let web = format!("{}://music.youtube.com/search?q={}", scheme, url_encode(effective_q));
             let _ = open_uri(&web, false).await;
             json!({ "ok": true, "player": "metrolist", "query": effective_q })
+        }
+        "none" => {
+            json!({
+                "ok": false,
+                "error": "本机未检测到支持语音点歌的音乐软件，你可以手动打开播放器放歌，副屏会自动同屏展示。"
+            })
         }
         _ => {
             if let Some(yt_url) = search_ytm_url(effective_q, album_mode).await {

@@ -18,6 +18,17 @@ pub fn unregister_child_pid(pid: u32) {
     }
 }
 
+/// Register a spawned `std::process::Child` and reap it on a background thread
+/// so exited helpers never linger as `<defunct>` zombies.
+pub fn track_and_reap_child(mut child: std::process::Child) {
+    let pid = child.id();
+    register_child_pid(pid);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        unregister_child_pid(pid);
+    });
+}
+
 /// Terminate every tracked helper process (`dns-sd`, Swift media/beat helpers, `log stream`)
 /// when XiaoJu Desk exits so no zombie helpers remain.
 pub fn kill_all_managed_children() {
@@ -41,8 +52,10 @@ fn terminate_pid(pid: u32) {
 
 #[cfg(windows)]
 fn terminate_pid(pid: u32) {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F", "/T"])
+        .creation_flags(0x08000000)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -108,6 +121,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 
 #[cfg(target_os = "windows")]
 pub fn is_autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
     std::process::Command::new("reg")
         .args([
             "query",
@@ -115,6 +129,7 @@ pub fn is_autostart_enabled() -> bool {
             "/v",
             "XiaoJuDesk",
         ])
+        .creation_flags(0x08000000)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -124,6 +139,7 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
     if !enabled {
         let _ = std::process::Command::new("reg")
             .args([
@@ -133,6 +149,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                 "XiaoJuDesk",
                 "/f",
             ])
+            .creation_flags(0x08000000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         return Ok(false);
     }
@@ -150,6 +169,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             &val,
             "/f",
         ])
+        .creation_flags(0x08000000)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);

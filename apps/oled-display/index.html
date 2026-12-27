@@ -2,15 +2,22 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
 <meta name="theme-color" content="#000000" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <link rel="manifest" href="./manifest.json" />
 <link rel="icon" type="image/png" href="./icon-192.png" />
 <title>Homelab Cat StandBy</title>
 <style>
+  :root {
+    --sat: env(safe-area-inset-top, 0px);
+    --sar: env(safe-area-inset-right, 0px);
+    --sab: env(safe-area-inset-bottom, 0px);
+    --sal: env(safe-area-inset-left, 0px);
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body {
     background: #000000 !important;
@@ -50,11 +57,53 @@
 <body>
 <canvas id="stage"></canvas>
 <button class="fs-btn" onclick="toggleFS()">FULLSCREEN</button>
+<script src="./bridge.js"></script>
 
 <script>
 const canvas = document.getElementById('stage');
 const ctx = canvas.getContext('2d');
 let W = 0, H = 0, DPR = 1, PORTRAIT_ROT = false, PHYS_W = 0, PHYS_H = 0;
+let SAFE_INSET = { left: 0, top: 0, right: 0, bottom: 0 };
+
+function refreshSafeInsets() {
+  try {
+    const raw = window.XiaoJuNative?.getDisplayCutout?.();
+    if (raw) {
+      const d = JSON.parse(raw);
+      const l = Math.max(0, Number(d.safeLeft) || 0);
+      const t = Math.max(0, Number(d.safeTop) || 0);
+      const r = Math.max(0, Number(d.safeRight) || 0);
+      const b = Math.max(0, Number(d.safeBottom) || 0);
+      SAFE_INSET = PORTRAIT_ROT
+        ? { left: b, top: l, right: t, bottom: r }
+        : { left: l, top: t, right: r, bottom: b };
+      return;
+    }
+    // Browser / PWA fallback via CSS env(safe-area-inset-*)
+    const cs = getComputedStyle(document.documentElement);
+    const l = Math.max(0, parseFloat(cs.getPropertyValue('--sal')) || 0);
+    const t = Math.max(0, parseFloat(cs.getPropertyValue('--sat')) || 0);
+    const r = Math.max(0, parseFloat(cs.getPropertyValue('--sar')) || 0);
+    const b = Math.max(0, parseFloat(cs.getPropertyValue('--sab')) || 0);
+    SAFE_INSET = PORTRAIT_ROT
+      ? { left: b, top: l, right: t, bottom: r }
+      : { left: l, top: t, right: r, bottom: b };
+  } catch (_) {}
+}
+window.onDisplayCutoutUpdate = () => refreshSafeInsets();
+
+function getBaseEyeSize(approvalActive = false) {
+  if (approvalActive) {
+    return {
+      ew: Math.min(W * 0.115, 108),
+      eh: Math.min(H * 0.36, 136),
+    };
+  }
+  return {
+    ew: Math.min(W * 0.175, 152),
+    eh: Math.min(H * 0.42, 168),
+  };
+}
 
 function applyCanvasTransform() {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
@@ -71,6 +120,7 @@ function resize() {
   PORTRAIT_ROT = (PHYS_H > PHYS_W);
   W = PORTRAIT_ROT ? PHYS_H : PHYS_W;
   H = PORTRAIT_ROT ? PHYS_W : PHYS_H;
+  refreshSafeInsets();
   canvas.width = Math.floor(PHYS_W * DPR);
   canvas.height = Math.floor(PHYS_H * DPR);
   applyCanvasTransform();
@@ -89,7 +139,7 @@ function toggleFS() {
 
 // PWA Service Worker + 任意轻点自动兜底恢复全屏
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').catch(() => {});
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 function ensureFS() {
   const isPwaFS = window.matchMedia && (window.matchMedia('(display-mode: fullscreen)').matches || window.matchMedia('(display-mode: standalone)').matches);
@@ -103,19 +153,120 @@ window.addEventListener('mousedown', ensureFS, { passive: true });
 
 // ===== 实时遥测数据 =====
 let D = {
-  pve: { cpu: 4, mem: 89, memUsed: 13.7, memTot: 15.4, freeGb: 114.6, stPct: 86, uptime: '230天', upDays: 230, ok: true },
-  hwPve: { cpu_temp: 45, nvme_temp: 50, board_temp: 28, cpu_ghz: 2.4, load1: 0.4 },
-  hwNas: { cpu: 2, mem_pct: 30, mem_used: 2.9, mem_tot: 9.7, disk_pct: 93, free_gb: 13, net_rx_bps: 0, net_tx_bps: 0, docker_up: 12, docker_tot: 13 },
-  hwAi:  { cpu: 2, mem_pct: 27, mem_used: 2.1, mem_tot: 7.6, disk_pct: 24, free_gb: 322, cpu_temp: 43, gpu_temp: 40, net_rx_bps: 0, net_tx_bps: 0 },
-  nets: [], services: [], vms: [], runVms: 3,
+  local: { name: '本机', cpu: 0, mem: 0, memUsed: 0, memTot: 16, disk_pct: 0, free_gb: 0, load1: 0, net_rx_bps: 0, net_tx_bps: 0 },
+  pve: { cpu: 0, mem: 0, memUsed: 0, memTot: 16, freeGb: 0, stPct: 0, uptime: '--', upDays: 0, ok: true },
+  hwPve: { load1: 0 },
+  hwNas: { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 },
+  hwAi:  { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 },
+  nodes: [],
+  nets: [], services: [], vms: [], runVms: 0,
   netOk: true, svcOk: true,
-  weather: { kind: 'cloudy', label: '阴', temp_c: '10' },
+  weather: { kind: 'cloudy', label: '阴', temp_c: '--' },
   alerts: []
 };
 window.D = D;
 window.updateStandaloneCampData = function (patch) {
   if (!patch || typeof patch !== 'object') return;
   Object.assign(D, patch);
+};
+window.resetDesktopRuntimeState = function () {
+  D.netOk = true;
+  D.svcOk = true;
+  D.pve = { ok: true, cpu: 0, mem: 0, memUsed: 0, memTot: 0 };
+  D.hwPve = { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 };
+  D.hwAi = { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 };
+  D.nodes = [];
+  D.nets = [];
+  D.services = [];
+  D.vms = [];
+  D.runVms = 0;
+  D.alerts = [];
+  if (typeof panelPage === 'number') panelPage = 0;
+  if (typeof P === 'object' && P) {
+    P.agent_busy = null;
+    P.busy_apps = {};
+    P.ai_quotas = {};
+    P.task_flash = null;
+    P.followup_hint = null;
+    P.approval = null;
+    P.active_dispatch = null;
+    P.dashboard_card = null;
+    P.screen_locked = false;
+    P.deep_sleep = false;
+    P.foreground_app = null;
+    P.focus_mode = null;
+    P.mic_activity = null;
+    P.present = true;
+  }
+  if (typeof D === 'object' && D && D.pomodoro && !D.pomodoro.local) {
+    D.pomodoro = null;
+  }
+  if (typeof V === 'object' && V) {
+    V.phase = 'idle';
+    V.text = '';
+    if (typeof voiceSubHideAt === 'number') voiceSubHideAt = 0;
+  }
+  if (typeof activeTaskFlash !== 'undefined') activeTaskFlash = null;
+  if (typeof taskFlashStartAt === 'number') taskFlashStartAt = 0;
+  if (typeof ambientNoticeState === 'object' && ambientNoticeState) {
+    ambientNoticeState.active = null;
+    ambientNoticeState.queue = [];
+    ambientNoticeState.hitRect = null;
+  }
+  if (typeof closeClipboardQrOverlay === 'function') closeClipboardQrOverlay();
+  if (typeof peripheralToast === 'object' && peripheralToast) peripheralToast.showUntil = 0;
+  if (typeof nodeAlertBanner === 'object' && nodeAlertBanner) {
+    nodeAlertBanner.alerts = [];
+    nodeAlertBanner.until = 0;
+  }
+  if (typeof powerNet === 'object' && powerNet) {
+    powerNet.rx_bps = 0;
+    powerNet.tx_bps = 0;
+    powerNet.has_battery = false;
+    powerNet.plugged_in = false;
+    powerNet.charging = false;
+    powerNet.chargeFlashUntil = 0;
+  }
+  if (typeof desktopInt === 'object' && desktopInt) {
+    desktopInt.cursor_active = false;
+    desktopInt.typing_intensity = 0;
+    desktopInt.thinking_pause = false;
+    desktopInt.lastAt = 0;
+  }
+  if (typeof arHudLogs !== 'undefined' && Array.isArray(arHudLogs)) arHudLogs.length = 0;
+  if (typeof stopFrontCamera === 'function') stopFrontCamera();
+  if (typeof motionFaceDown === 'boolean') motionFaceDown = false;
+  if (typeof hydrateActive === 'boolean') hydrateActive = false;
+  if (typeof focusMode !== 'undefined' && focusMode) {
+    focusMode.active = false;
+    focusMode.mode = 'off';
+    focusMode.label = '';
+  }
+  if (typeof fgApp !== 'undefined' && fgApp) {
+    fgApp.app = '';
+    fgApp.bundle = '';
+    fgApp.category = 'normal';
+    fgApp.is_fullscreen = false;
+    fgApp.icon_key = '';
+  }
+  if (typeof micAct !== 'undefined' && micAct) {
+    micAct.mode = 'idle';
+    micAct.app = '';
+    micAct.mic_in_use = false;
+    micAct.camera_in_use = false;
+  }
+  if (typeof sysVol !== 'undefined' && sysVol) {
+    sysVol.showUntil = 0;
+    sysVol.synced = false;
+  }
+  if (typeof M !== 'undefined' && M) {
+    M.state = 'stopped';
+    M.media_kind = 'none';
+    M.title = '';
+    M.artist = '';
+    M.has_cover = false;
+    M.cover_id = 0;
+  }
 };
 
 function fmtSpd(bps) {
@@ -201,10 +352,21 @@ function deriveThemePalette(colorInput) {
   };
 }
 
-let activeTheme = deriveThemePalette('#29e3ff');
+function readCachedThemeColor() {
+  try {
+    const saved = localStorage.getItem('xiaoju_last_theme_color_v1');
+    if (saved) return saved;
+    const raw = JSON.parse(localStorage.getItem('xiaoju_standalone_cfg_v1') || '{}');
+    if (raw && raw.themeColor) return raw.themeColor;
+  } catch (_) {}
+  return '#29e3ff';
+}
+
+let activeTheme = deriveThemePalette(readCachedThemeColor());
 function applyThemeColor(color) {
   if (!color) return;
   activeTheme = deriveThemePalette(color);
+  try { localStorage.setItem('xiaoju_last_theme_color_v1', activeTheme.primary); } catch (_) {}
 }
 window.applyThemeColor = applyThemeColor;
 window.getActiveThemeColor = () => activeTheme.primary;
@@ -214,13 +376,27 @@ const sensingCfg = {
   foreground_props: true,
   power_net: true,
   peripherals: true,
+  cursor_gaze: true,
   oled_pixel_shift: true,
   oled_night_dim: true,
+  standby_clock: false,
+  clock_style: 'analog',
+  auto_night_clock: false,
+  night_start_hour: 23,
+  night_end_hour: 7,
+  thermal_gpu: true,
+  calendar_unread: true,
+  dev_context: true,
+  clipboard_relay: true,
+  auto_brightness_sync: true,
 };
+window.getDesktopSensingCfg = () => sensingCfg;
 window.onSensingUpdate = function (d) {
   if (!d || typeof d !== 'object') return;
   for (const k of Object.keys(sensingCfg)) {
-    if (typeof d[k] === 'boolean') sensingCfg[k] = d[k];
+    if (typeof sensingCfg[k] === 'boolean' && typeof d[k] === 'boolean') sensingCfg[k] = d[k];
+    else if (typeof sensingCfg[k] === 'string' && typeof d[k] === 'string') sensingCfg[k] = d[k];
+    else if (typeof sensingCfg[k] === 'number' && typeof d[k] === 'number') sensingCfg[k] = d[k];
   }
 };
 const BURN_IN_OFFSETS = [
@@ -234,12 +410,17 @@ function getBurnInShift() {
 function isNightDimHour() {
   if (!sensingCfg.oled_night_dim) return false;
   const hr = new Date().getHours();
-  return hr >= 23 || hr < 7;
+  const start = Number.isFinite(sensingCfg.night_start_hour) ? sensingCfg.night_start_hour : 23;
+  const end = Number.isFinite(sensingCfg.night_end_hour) ? sensingCfg.night_end_hour : 7;
+  if (start === end) return false;
+  return start > end ? (hr >= start || hr < end) : (hr >= start && hr < end);
 }
 
 async function fetchStatus() {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    if (window.XiaoJuBridge?.isStandalone?.()) return;
     if (j.app_ver) {
       if (!localAppVer) localAppVer = j.app_ver;
       else if (localAppVer !== j.app_ver) { location.reload(); return; }
@@ -248,41 +429,35 @@ async function fetchStatus() {
     if (j.theme_color) applyThemeColor(j.theme_color);
     else if (j.eye_theme && EYE_THEMES[j.eye_theme]) { eyeTheme = j.eye_theme; applyThemeColor(j.eye_theme); }
     const p = j.pve || {}, nets = j.net || [], svcs = j.services || [];
-    D.pve.ok = !!(p.configured && p.ok);
-    D.netOk = nets.length > 0 && nets.every(x => x.ok);
+    D.pve.ok = p.ok !== false;
+    D.netOk = nets.length === 0 || nets.every(x => x.ok);
     D.svcOk = svcs.length === 0 || svcs.every(x => x.ok);
     D.nets = nets;
-    D.services = svcs;
-    D.vms = p.vms || [];
+    D.services = svcs.map(s => ({ ...s, detail: s.detail || (s.ms ? `${s.ms}ms` : 'OK') }));
+    D.nodes = Array.isArray(j.nodes) ? j.nodes : [];
+    D.vms = Array.isArray(j.vms) ? j.vms : (p.vms || []);
     D.runVms = D.vms.filter(v => v.status === 'running').length;
+    if (j.local && typeof j.local === 'object') {
+      D.local = j.local;
+      D.pve.cpu = j.local.cpu ?? 0;
+      D.pve.mem = j.local.mem ?? 0;
+      D.pve.memUsed = j.local.memUsed ?? 0;
+      D.pve.memTot = j.local.memTot ?? 16;
+    }
 
-    if (D.pve.ok && p.nodes && p.nodes[0]) {
-      const n = p.nodes[0];
-      D.pve.cpu = n.cpu || 0; D.pve.mem = n.mem_pct || 0;
-      D.pve.memUsed = n.mem_used || 0; D.pve.memTot = n.mem_tot || 16;
-      D.pve.uptime = n.uptime || '--'; D.pve.upDays = n.uptime_days || 0;
-    }
-    if (D.pve.ok && p.storages && p.storages[0]) {
-      D.pve.freeGb = p.storages[0].free_gb || 0; D.pve.stPct = p.storages[0].pct || 0;
-    }
     if (j.hw_pve && Object.keys(j.hw_pve).length) D.hwPve = j.hw_pve;
     if (j.hw_nas && Object.keys(j.hw_nas).length) D.hwNas = j.hw_nas;
     if (j.hw_ai && Object.keys(j.hw_ai).length) D.hwAi = j.hw_ai;
     if (j.weather && j.weather.kind) D.weather = j.weather;
     if (j.pomodoro) D.pomodoro = j.pomodoro;
+    if (j.daily_report) D.daily_report = j.daily_report;
+    if (j.pet_bond && typeof window.onPetBondUpdate === 'function') window.onPetBondUpdate(j.pet_bond);
     if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
     if (Array.isArray(j.agent_logs)) {
       for (const item of j.agent_logs) pushAgentHudLog(item);
     }
 
-    const al = [];
-    if (!D.pve.ok) al.push('PVE离线');
-    if (!D.netOk) al.push('网络波动');
-    if (!D.svcOk) al.push('服务异常');
-    if ((D.hwNas.disk_pct || 0) >= 90) al.push(`.20盘${D.hwNas.disk_pct}%(剩${D.hwNas.free_gb}G)`);
-    if ((D.hwPve.cpu_temp || 0) >= 75) al.push(`PVE高温${D.hwPve.cpu_temp}°C`);
-    if ((D.hwAi.cpu_temp || 0) >= 75) al.push(`.21高温${D.hwAi.cpu_temp}°C`);
-    D.alerts = al;
+    D.alerts = Array.isArray(j.alerts) ? j.alerts : [];
   } catch (e) {}
 }
 fetchStatus();
@@ -290,6 +465,7 @@ setInterval(fetchStatus, 5000);
 
 // ===== 实时存在感（Mac 键鼠 + 麦克风声音 + 按需25秒前置摄像头追脸 + 久坐喝水提醒 + 10分钟全黑休息）=====
 let P = { idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, screen_locked: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 };
+window.P = P;
 let lockSleepStartAt = 0;
 
 window.onScreenLockUpdate = function (d) {
@@ -300,6 +476,7 @@ window.onScreenLockUpdate = function (d) {
   P.present = !locked;
   P.deep_sleep = locked;
   if (locked && !wasLocked) {
+    localWakeUntil = 0;
     lockSleepStartAt = performance.now();
   } else if (!locked && wasLocked) {
     lockSleepStartAt = 0;
@@ -311,14 +488,134 @@ window.onScreenLockUpdate = function (d) {
 let seenReturnTs = 0;
 let seenHydrateTs = 0;
 let seenTaskFlashTs = -1;
+let localWakeUntil = performance.now() + 60000;
+function bumpLocalWake(ms = 60000) {
+  localWakeUntil = Math.max(localWakeUntil, performance.now() + ms);
+}
 let taskFlashStartAt = 0;
 let activeTaskFlash = null;
 const appIconImgs = {};
-['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor'].forEach(k => {
-  const im = new Image();
-  im.src = './assets/app_icons/' + k + '.png';
-  appIconImgs[k] = im;
+const appIconFailedAt = {};
+const appIconLoading = {};
+const STATIC_APP_ICONS = new Set(['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor']);
+function ensureAppIconImg(k) {
+  if (!k) return null;
+  const isStaticIcon = STATIC_APP_ICONS.has(k);
+  if (isStaticIcon) {
+    if (appIconImgs[k]) return appIconImgs[k];
+    const im = new Image();
+    im.onerror = () => { appIconFailedAt[k] = Date.now(); };
+    im.src = './assets/app_icons/' + encodeURIComponent(k) + '.png';
+    appIconImgs[k] = im;
+    return im;
+  }
+  if (window.XiaoJuBridge?.isStandalone?.()) return null;
+  const base = (window.XiaoJuBridge && typeof window.XiaoJuBridge.getApiBase === 'function')
+    ? window.XiaoJuBridge.getApiBase()
+    : '';
+  if (window.XiaoJuNative && !base) return null;
+  const existing = appIconImgs[k];
+  if (existing && existing._xiaojuBase === base) return existing;
+  const failAt = appIconFailedAt[k] || 0;
+  if (failAt && (Date.now() - failAt) < 6000) return null;
+  if (appIconLoading[k]) return existing || null;
+  appIconLoading[k] = true;
+  fetch('/api/app_icon/' + encodeURIComponent(k) + '.png', { cache: 'no-store' })
+    .then(r => {
+      if (!r.ok) throw new Error('icon_http_' + r.status);
+      return r.blob();
+    })
+    .then(blob => {
+      if (!blob || !blob.size) throw new Error('icon_empty');
+      const objUrl = URL.createObjectURL(blob);
+      const im = new Image();
+      im._xiaojuBase = base;
+      im._xiaojuObjUrl = objUrl;
+      im.onload = () => {
+        delete appIconFailedAt[k];
+        delete appIconLoading[k];
+      };
+      im.onerror = () => {
+        try { URL.revokeObjectURL(objUrl); } catch (_) {}
+        appIconFailedAt[k] = Date.now();
+        delete appIconLoading[k];
+      };
+      im.src = objUrl;
+      const old = appIconImgs[k];
+      if (old && old._xiaojuObjUrl) {
+        try { URL.revokeObjectURL(old._xiaojuObjUrl); } catch (_) {}
+      }
+      appIconImgs[k] = im;
+    })
+    .catch(() => {
+      appIconFailedAt[k] = Date.now();
+      delete appIconLoading[k];
+    });
+  return existing || null;
+}
+function isAppIconReady(k) {
+  const im = ensureAppIconImg(k);
+  return !!(im && im.complete && im.naturalWidth > 0);
+}
+window.addEventListener('xiaoju:mode', () => {
+  for (const key of Object.keys(appIconImgs)) {
+    if (!STATIC_APP_ICONS.has(key)) {
+      const old = appIconImgs[key];
+      if (old && old._xiaojuObjUrl) {
+        try { URL.revokeObjectURL(old._xiaojuObjUrl); } catch (_) {}
+      }
+      delete appIconImgs[key];
+      delete appIconFailedAt[key];
+      delete appIconLoading[key];
+    }
+  }
 });
+function getAgentBadgeColor(k) {
+  const fixed = {
+    antigravity: '#4285f4',
+    codex: '#22d3ee',
+    claude: '#ff7b47',
+    gemini: '#8ab4f8',
+    doubao: '#60a5fa',
+    cursor: '#a78bfa',
+    trae: '#34d399',
+    workbuddy: '#34d399',
+    qoder: '#fb923c',
+    lingma: '#818cf8',
+    kimi: '#38bdf8',
+    yuanbao: '#2dd4bf',
+    deepseek: '#60a5fa',
+    qwen: '#a78bfa',
+    openclaw: '#f472b6',
+    windsurf: '#22d3ee',
+    opencode: '#f59e0b',
+  };
+  if (fixed[k]) return fixed[k];
+  const palette = ['#38bdf8', '#34d399', '#a78bfa', '#fb923c', '#f472b6', '#2dd4bf', '#facc15'];
+  let h = 0;
+  for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) >>> 0;
+  return palette[h % palette.length];
+}
+function getAgentMonogram(k) {
+  const map = {
+    doubao: '豆',
+    yuanbao: '元',
+    lingma: '灵',
+    chatglm: '智',
+    comate: '文',
+    coze: '扣',
+    iflow: '流',
+    deepseek: 'DS',
+    openclaw: 'OC',
+    opencode: 'OC',
+    workbuddy: 'WB',
+    roocode: 'RC',
+    chatgpt: 'GP',
+  };
+  if (map[k]) return map[k];
+  return k.slice(0, 2).toUpperCase();
+}
+['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor'].forEach(ensureAppIconImg);
 function handleIncomingTaskFlash(tf) {
   if (!tf || !tf.ts) return;
   if (seenTaskFlashTs === -1) {
@@ -347,6 +644,19 @@ const noteList = [];
 // 按需前置摄像头（平时彻底关闭，仅触发时开 12 秒后自动 stop 降温）
 let camActiveUntil = 0, camStream = null, camVideo = null, camPrev = null;
 let camTrackX = 0, camTrackY = 0, camHasTarget = false, lastCamAutoAt = 0;
+const nativeFace = { hasFace: false, x: 0, y: 0, size: 0, lastAt: 0 };
+window.onNativeFaceTrack = function (hasFace, nx, ny, size) {
+  const now = performance.now();
+  nativeFace.hasFace = !!hasFace;
+  if (hasFace) {
+    nativeFace.x = Math.max(-1, Math.min(1, Number(nx) || 0));
+    nativeFace.y = Math.max(-1, Math.min(1, Number(ny) || 0));
+    nativeFace.size = Math.max(0, Math.min(1, Number(size) || 0));
+    nativeFace.lastAt = now;
+  } else {
+    nativeFace.size = 0;
+  }
+};
 let camPrevSkinCnt = 0, camLastLoomAt = 0, camLastWaveAt = 0, camWaveHits = 0, camLoomHits = 0, camWarmupUntil = 0;
 const camCvs = document.createElement('canvas');
 camCvs.width = 64; camCvs.height = 48;
@@ -355,6 +665,11 @@ const camCtx = camCvs.getContext('2d', { willReadFrequently: true });
 async function wakeFrontCamera(durationMs = 12000) {
   const now = performance.now();
   camActiveUntil = Math.max(camActiveUntil, now + durationMs);
+  if (typeof window.XiaoJuNative?.startFaceTrack === 'function') {
+    try {
+      if (window.XiaoJuNative.startFaceTrack(durationMs)) return;
+    } catch (_) {}
+  }
   if (camStream) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
   try {
@@ -376,6 +691,8 @@ async function wakeFrontCamera(durationMs = 12000) {
 }
 
 function stopFrontCamera() {
+  nativeFace.hasFace = false;
+  try { window.XiaoJuNative?.stopFaceTrack?.(); } catch (_) {}
   if (camStream) {
     camStream.getTracks().forEach(tr => tr.stop());
     if (camVideo) {
@@ -453,10 +770,12 @@ setInterval(() => {
 }, 100);
 
 async function fetchPresence() {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/presence', { cache: 'no-store' })).json();
+    if (window.XiaoJuBridge?.isStandalone?.()) return;
     if (!j || typeof j.idle_sec !== 'number') return;
-    P = j;
+    Object.assign(P, j);
     if (j.theme_color) applyThemeColor(j.theme_color);
     const now = performance.now();
     // 1. 刚回到桌前：开心迎接 + 按需开启 25 秒前置摄像头追脸
@@ -564,14 +883,14 @@ async function captureVisionFrame(reqId, camera = 'user') {
     vStream.getTracks().forEach(tr => tr.stop());
     vStream = null;
     if (vEl) { try { vEl.pause(); vEl.srcObject = null; } catch (e) {} vEl = null; }
-    await fetch('/api/vision/upload', {
+    await fetch('/api/camera/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: reqId, image_b64: b64, mime_type: 'image/jpeg', width: tw, height: th }),
     });
   } catch (err) {
     try {
-      await fetch('/api/vision/upload', {
+      await fetch('/api/camera/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: reqId, error: String(err && err.message ? err.message : err) }),
@@ -585,8 +904,10 @@ async function captureVisionFrame(reqId, camera = 'user') {
 }
 
 async function fetchVoiceState() {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/voice_state', { cache: 'no-store' })).json();
+    if (window.XiaoJuBridge?.isStandalone?.()) return;
     if (!j || !j.phase) return;
     V = j;
     if (j.phase === 'speaking' && j.utterance_id && j.utterance_id !== seenUtteranceId) {
@@ -606,9 +927,20 @@ window.setStandaloneVoiceState = function (phase, text) {
   V.text = text || '';
   V.ts = Date.now() / 1000;
   if (phase && phase !== 'idle') {
-    voiceSubHideAt = performance.now() + 9000;
+    hydrateActive = false;
+    voiceSubHideAt = performance.now() + 30000;
   } else {
     voiceSubHideAt = 0;
+  }
+};
+window.isVoiceStageActiveNow = function () {
+  return isVoiceStageActive(performance.now());
+};
+window.returnToEyesScene = function (onlyIfOpening) {
+  if (onlyIfOpening) {
+    if (scene === 'opening') scene = 'eyes';
+  } else if (scene === 'opening' || scene === 'camp') {
+    scene = 'eyes';
   }
 };
 
@@ -646,13 +978,17 @@ function drawVoiceStage(t) {
     : (phase === 'speaking' ? (0.45 + 0.45 * Math.abs(Math.sin(t * 0.011))) : 0.25);
 
   // 状态配色（与待机猫眼 & Vision Pro 同套现代赛博极光色系）
+  const tPrimary = (activeTheme && activeTheme.primary) || '#29e3ff';
+  const tDeep = (activeTheme && activeTheme.deep) || '#0077cc';
+  const tSoft = (activeTheme && activeTheme.soft) || '#bae6fd';
+  const tRgb = (activeTheme && activeTheme.rgb) ? activeTheme.rgb.join(', ') : '41, 227, 255';
   const pal = phase === 'looking'
     ? { main: '#4dffb5', end: '#0ea5e9', aura1: 'rgba(77, 255, 181, 0.26)', aura2: 'rgba(56, 189, 248, 0.22)', text: '#a7f3d0' }
     : phase === 'thinking'
     ? { main: '#a78bfa', end: '#4f46e5', aura1: 'rgba(139, 92, 246, 0.30)', aura2: 'rgba(56, 189, 248, 0.22)', text: '#e0e7ff' }
     : phase === 'speaking'
     ? { main: '#fbbf24', end: '#ea580c', aura1: 'rgba(251, 191, 36, 0.26)', aura2: 'rgba(56, 189, 248, 0.20)', text: '#fef3c7' }
-    : { main: '#29e3ff', end: '#0077ff', aura1: 'rgba(41, 227, 255, 0.28)', aura2: 'rgba(99, 102, 241, 0.22)', text: '#bae6fd' };
+    : { main: tPrimary, end: tDeep, aura1: `rgba(${tRgb}, 0.28)`, aura2: 'rgba(99, 102, 241, 0.22)', text: tSoft };
 
   ctx.save();
 
@@ -707,12 +1043,12 @@ function drawVoiceStage(t) {
     const rad = Math.min(w * 0.42, h * 0.48);
 
     ctx.save();
-    ctx.shadowColor = pal.main;
+    ctx.shadowColor = activeTheme.primary;
     ctx.shadowBlur = phase === 'listening' ? (26 + micNorm * 16) : 28;
     const eg = ctx.createLinearGradient(ex, ey - h / 2, ex, ey + h / 2);
     eg.addColorStop(0, '#ffffff');
-    eg.addColorStop(0.18, pal.main);
-    eg.addColorStop(1, pal.end);
+    eg.addColorStop(0.18, activeTheme.primary);
+    eg.addColorStop(1, activeTheme.deep);
     ctx.fillStyle = eg;
     roundRect(ex - w / 2, ey - h / 2, w, h, rad);
     ctx.fill();
@@ -752,15 +1088,6 @@ function drawVoiceStage(t) {
       ctx.arc(pupX + pRadX * 0.26, pupY + pRadY * 0.28, Math.max(2, pRadX * 0.13), 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
-    }
-
-    // 说话时底部柔和笑眼弧遮罩（温柔弯眼质感）
-    if (phase === 'speaking' && h > 40) {
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = '#000000';
-      ctx.beginPath();
-      ctx.ellipse(ex, ey + h * 0.56, w * 0.54, h * 0.24, 0, 0, Math.PI * 2);
-      ctx.fill();
     }
     ctx.restore();
   });
@@ -812,7 +1139,7 @@ function drawVoiceStage(t) {
         { c1: 'rgba(244, 114, 182, 0.30)', c2: 'rgba(168, 85, 247, 0.16)', edge: '#f9a8d4', amp: 15 * talkAmp, f1: 0.031, f2: 0.021, sp: 0.0105, ph: 3.1 },
       ]
     : [
-        { c1: 'rgba(41, 227, 255, 0.46)', c2: 'rgba(59, 130, 246, 0.24)', edge: '#67e8f9', amp: 28 * talkAmp, f1: 0.019, f2: 0.035, sp: 0.0085, ph: 0.0 },
+        { c1: `rgba(${tRgb}, 0.46)`, c2: 'rgba(59, 130, 246, 0.24)', edge: tSoft, amp: 28 * talkAmp, f1: 0.019, f2: 0.035, sp: 0.0085, ph: 0.0 },
         { c1: 'rgba(129, 140, 248, 0.38)', c2: 'rgba(168, 85, 247, 0.20)', edge: '#c4b5fd', amp: 22 * talkAmp, f1: 0.025, f2: 0.014, sp: -0.0065, ph: 1.8 },
         { c1: 'rgba(236, 72, 153, 0.30)', c2: 'rgba(56, 189, 248, 0.16)', edge: '#f472b6', amp: 16 * talkAmp, f1: 0.032, f2: 0.022, sp: 0.0110, ph: 3.4 },
         { c1: 'rgba(255, 255, 255, 0.24)', c2: 'rgba(186, 230, 253, 0.10)', edge: '#ffffff', amp: 10 * talkAmp, f1: 0.040, f2: 0.018, sp: -0.0095, ph: 4.9 },
@@ -889,28 +1216,85 @@ const MUSIC_PAUSE_HIDE_MS = 3000;
 let coverImg = new Image();
 let loadedCoverId = 0;
 let coverReady = false;
+let coverBlobUrl = '';
+let coverFetchGen = 0;
+let coverRetryAfter = 0;
 coverImg.onload = () => { coverReady = true; };
-coverImg.onerror = () => { coverReady = false; };
+coverImg.onerror = () => {
+  coverReady = false;
+  loadedCoverId = 0;
+  coverRetryAfter = performance.now() + 2000;
+};
+
+async function loadPairedCover(coverId) {
+  const gen = ++coverFetchGen;
+  loadedCoverId = coverId;
+  coverReady = false;
+  try {
+    const resp = await fetch('/api/music_cover?v=' + encodeURIComponent(coverId), { cache: 'no-store' });
+    if (gen !== coverFetchGen) return;
+    if (!resp.ok) throw new Error('cover_http_' + resp.status);
+    const blob = await resp.blob();
+    if (gen !== coverFetchGen || !blob || !blob.size) {
+      if (gen === coverFetchGen) {
+        loadedCoverId = 0;
+        coverRetryAfter = performance.now() + 2000;
+      }
+      return;
+    }
+    const nextUrl = URL.createObjectURL(blob);
+    if (coverBlobUrl) {
+      try { URL.revokeObjectURL(coverBlobUrl); } catch (_) {}
+    }
+    coverBlobUrl = nextUrl;
+    coverImg.src = nextUrl;
+  } catch (_) {
+    if (gen === coverFetchGen) {
+      coverReady = false;
+      loadedCoverId = 0;
+      coverRetryAfter = performance.now() + 2000;
+    }
+  }
+}
+
+window.addEventListener('xiaoju:mode', () => {
+  loadedCoverId = 0;
+  coverReady = false;
+  coverRetryAfter = 0;
+  fetchMusicState();
+});
+window.addEventListener('xiaoju:token', () => {
+  loadedCoverId = 0;
+  coverReady = false;
+  coverRetryAfter = 0;
+  fetchMusicState();
+});
 
 async function fetchMusicState() {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/music_state', { cache: 'no-store' })).json();
+    if (window.XiaoJuBridge?.isStandalone?.()) return;
     if (j && j.state) {
       const wasActive = isMusicStageActive();
-      M = j;
+      const prevState = M.state;
+      Object.assign(M, j);
       if (j.state === 'paused') {
-        if (!musicPausedAt) musicPausedAt = performance.now();
+        if (wasActive || prevState === 'playing' || prevState === 'voice_paused') {
+          if (!musicPausedAt) musicPausedAt = performance.now();
+        } else if (!musicPausedAt) {
+          musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
+        }
       } else {
         musicPausedAt = 0;
       }
       if (wasActive && !isMusicStageActive()) {
         scene = 'eyes';
       }
-      if (j.has_cover && j.cover_id && j.cover_id !== loadedCoverId) {
-        loadedCoverId = j.cover_id;
-        coverReady = false;
-        const coverPath = '/api/music_cover?v=' + encodeURIComponent(j.cover_id);
-        coverImg.src = window.XiaoJuBridge?.apiUrl ? window.XiaoJuBridge.apiUrl(coverPath) : coverPath;
+      if (j.has_cover && j.cover_id) {
+        if (j.cover_id !== loadedCoverId && performance.now() >= coverRetryAfter) {
+          loadPairedCover(j.cover_id);
+        }
       } else if (!j.has_cover) {
         loadedCoverId = 0;
         coverReady = false;
@@ -918,13 +1302,58 @@ async function fetchMusicState() {
     }
   } catch (e) {}
 }
+let standaloneLyricKey = '';
+async function fetchStandaloneLyrics(title, artist) {
+  const key = `${title}|${artist}`;
+  if (!title || key === standaloneLyricKey) return;
+  standaloneLyricKey = key;
+  const parseLrc = (raw) => {
+    const out = [];
+    String(raw || '').split(/\r?\n/).forEach((line) => {
+      const m = line.match(/^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)$/);
+      if (!m) return;
+      const sec = Number(m[1]) * 60 + Number(m[2]) + (m[3] ? Number(m[3].padEnd(3, '0')) / 1000 : 0);
+      const txt = (m[4] || '').trim();
+      if (txt) out.push([sec, txt]);
+    });
+    return out.sort((a, b) => a[0] - b[0]);
+  };
+  try {
+    const q = new URLSearchParams({ track_name: title, artist_name: artist || '' });
+    let r = await fetch(`https://lrclib.net/api/get?${q.toString()}`);
+    let d = r.ok ? await r.json() : null;
+    if (!d || !d.syncedLyrics) {
+      const sq = new URLSearchParams({ q: `${title} ${artist || ''}`.trim() });
+      const sr = await fetch(`https://lrclib.net/api/search?${sq.toString()}`);
+      if (sr.ok) {
+        const arr = await sr.json();
+        if (Array.isArray(arr)) d = arr.find((x) => x && x.syncedLyrics) || null;
+      }
+    }
+    if (d && d.syncedLyrics && `${M.title}|${M.artist}` === key) {
+      const parsed = parseLrc(d.syncedLyrics);
+      if (parsed.length) M.lyrics = parsed;
+    }
+  } catch (_) {}
+}
+
 window.M = M;
 window.onStandaloneMusicUpdate = function (j) {
   if (!j || !j.state) return;
   const wasActive = isMusicStageActive();
+  const prevState = M.state;
+  const trackChanged = (j.title || '') !== (M.title || '') || (j.artist || '') !== (M.artist || '');
   Object.assign(M, j);
+  if (trackChanged) {
+    M.lyrics = Array.isArray(j.lyrics) ? j.lyrics : [];
+    if (!M.lyrics.length && j.title) fetchStandaloneLyrics(j.title, j.artist || '');
+  }
   if (j.state === 'paused') {
-    if (!musicPausedAt) musicPausedAt = performance.now();
+    if (wasActive || prevState === 'playing' || prevState === 'voice_paused') {
+      if (!musicPausedAt) musicPausedAt = performance.now();
+    } else if (!musicPausedAt) {
+      musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
+    }
   } else {
     musicPausedAt = 0;
   }
@@ -957,8 +1386,9 @@ let smoothBeat = 0;
 let smoothEnergy = 0.2;
 let partyEnergy = 0;
 async function pollLiveBeat() {
+  const sseOk = Boolean(window.XiaoJuBridge?.isSseConnected?.());
   try {
-    if (isMusicStageActive() && M.state === 'playing') {
+    if (!window.XiaoJuBridge?.isStandalone?.() && !sseOk && isMusicStageActive() && M.state === 'playing') {
       const j = await (await fetch('/api/live_beat', { cache: 'no-store' })).json();
       if (j && typeof j.energy === 'number') {
         Object.assign(liveBeat, j);
@@ -969,7 +1399,7 @@ async function pollLiveBeat() {
       }
     }
   } catch (e) {}
-  setTimeout(pollLiveBeat, 45);
+  setTimeout(pollLiveBeat, (window.XiaoJuBridge?.isStandalone?.() || sseOk) ? 1000 : 45);
 }
 pollLiveBeat();
 
@@ -979,24 +1409,36 @@ function isVideoStageActive() {
   if (M.media_kind !== 'video') return false;
   if (M.state === 'playing') return true;
   if (M.state === 'paused') {
-    if (!musicPausedAt) musicPausedAt = performance.now();
+    if (!musicPausedAt) musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
     const hideMs = (P.agent_busy && P.agent_busy.active) ? 3000 : MUSIC_PAUSE_HIDE_MS;
     return (performance.now() - musicPausedAt) < hideMs;
   }
   return false;
 }
 
+let musicPauseResetDone = false;
 function isMusicStageActive() {
   if (!sensingCfg.media_stage) return false;
   if (forceCrt || forceFgRaw || forceFocus || forcePomo || forcePowerNet || forcePeripheral || M.media_kind === 'video') return false;
-  if (M.state === 'playing' || M.state === 'voice_paused') return true;
+  if (M.state === 'playing' || M.state === 'voice_paused') {
+    musicPauseResetDone = false;
+    return true;
+  }
   if (M.state === 'paused') {
-    if (!musicPausedAt) musicPausedAt = performance.now();
+    if (!musicPausedAt) musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
     const hideMs = (P.agent_busy && P.agent_busy.active) ? 3000 : MUSIC_PAUSE_HIDE_MS;
     const active = (performance.now() - musicPausedAt) < hideMs;
-    if (!active && scene !== 'eyes') scene = 'eyes';
-    return active;
+    if (active) {
+      musicPauseResetDone = false;
+      return true;
+    }
+    if (!musicPauseResetDone) {
+      musicPauseResetDone = true;
+      if (scene !== 'eyes') scene = 'eyes';
+    }
+    return false;
   }
+  musicPauseResetDone = false;
   return false;
 }
 
@@ -1700,27 +2142,29 @@ function getPillDockZone() {
   const onAir = isOnAirStageActive();
   // 1. 像素猫营地：左下角是时钟、右侧是监控面板，左上角夜空完全留白
   if (!onVideo && !onMusic && !onAir && scene === 'camp') {
-    return { align: 'left', minX: 14, maxX: Math.max(180, W * 0.47), baseY: 12, growDir: 1 };
+    return { align: 'left', minX: 14 + SAFE_INSET.left, maxX: Math.max(180 + SAFE_INSET.left, W * 0.47), baseY: 12 + SAFE_INSET.top, growDir: 1 };
   }
   // 2. 音乐舞台横屏：顶部正中是歌词、右半是歌名与控制，左下角专辑封面下方留白
   if (onMusic && W >= H) {
-    return { align: 'left', minX: 16, maxX: Math.max(180, W * 0.47), baseY: H - 12, growDir: -1 };
+    return { align: 'left', minX: 16 + SAFE_INSET.left, maxX: Math.max(180 + SAFE_INSET.left, W * 0.47), baseY: H - 12 - SAFE_INSET.bottom, growDir: -1 };
   }
   // 3. CRT 视频舞台：顶部有兔耳天线与仙人掌，底部贴边最不挡画面
   if (onVideo) {
-    return { align: 'left', minX: 14, maxX: W - 14, baseY: H - 10, growDir: -1 };
+    return { align: 'left', minX: 14 + SAFE_INSET.left, maxX: W - 14 - SAFE_INSET.right, baseY: H - 10 - SAFE_INSET.bottom, growDir: -1 };
   }
-  // 4. 大眼睛舞台 + 游戏手柄/创作台道具（底部居中被道具占用，自动靠左下角纯黑安全区）
+  // 4. 大眼睛舞台 + 游戏手柄/创作台道具（底部居中被道具占用，自动靠左下角纯黑安全区；若有节日图标则右让）
   if (!onAir && !onMusic && !onVideo && scene === 'eyes') {
     const prop = getActiveFgProp();
     if (prop === 'gaming' || prop === 'creative') {
-      return { align: 'left', minX: 14, maxX: Math.max(180, W * 0.36), baseY: H - 12, growDir: -1 };
+      const leftStart = SAFE_INSET.left + (holidayHit ? 78 : 14);
+      return { align: 'left', minX: leftStart, maxX: Math.max(leftStart + 140, W * 0.40), baseY: H - 12 - SAFE_INSET.bottom, growDir: -1 };
     }
   }
   // 5. 默认安全区（大眼睛 / Agent AR 眼镜与顶部 AI 图标 / 番茄钟 / ON AIR / 竖屏音乐 / 独立模式）：
-  // 底部居中纯黑留白区，避开顶部 AI 图标、歌词和右侧音量滑动区；若有底部追问胶囊则自动上移避让
-  const bottomPad = followupBtn ? (followupBtn.h + 18) : 12;
-  return { align: 'center', minX: 16, maxX: W - 16, baseY: H - bottomPad, growDir: -1 };
+  // 底部居中纯黑留白区，避开顶部 AI 图标、歌词、左下角节日图标和右侧音量滑动区；若有底部追问胶囊则自动上移避让
+  const bottomPad = (followupBtn ? (followupBtn.h + 18) : 12) + SAFE_INSET.bottom;
+  const leftGuard = SAFE_INSET.left + ((!onAir && !onMusic && !onVideo && scene === 'eyes' && holidayHit) ? 78 : 16);
+  return { align: 'center', minX: leftGuard, maxX: W - 16 - SAFE_INSET.right, baseY: H - bottomPad, growDir: -1 };
 }
 
 function flushPillDock() {
@@ -1839,7 +2283,7 @@ let powerNet = {
   ts: 0,
 };
 
-window.onPowerNetUpdate = function (d) {
+window.onPowerNetUpdate = function (d, isSnapshot) {
   if (!d || typeof d !== 'object') return;
   if (forcePowerNet) return;
   const wasPlugged = powerNet.has_battery ? powerNet.plugged_in : true;
@@ -1849,14 +2293,357 @@ window.onPowerNetUpdate = function (d) {
   if (typeof d.battery_pct === 'number') powerNet.battery_pct = d.battery_pct;
   powerNet.charging = !!d.charging;
   powerNet.plugged_in = !!d.plugged_in;
+  powerNet.battery_rem_min = typeof d.battery_rem_min === 'number' ? d.battery_rem_min : null;
   powerNet.ts = d.ts || 0;
-  if (powerNet.has_battery && !wasPlugged && powerNet.plugged_in) {
+  if (!isSnapshot && powerNet.has_battery && !wasPlugged && powerNet.plugged_in) {
     powerNet.chargeFlashUntil = performance.now() + 3400;
     try { window.XiaoJuNative?.haptic?.('medium'); } catch (_) {}
   }
 };
 
-fetch('/api/power_net', { cache: 'no-store' })
+// ===== 5 层全息感知状态 & 统一 NoticeQueue 提醒调度器（L0/L1/L2/L3/L4） =====
+let thermalGpu = { thermal_level: 'nominal', gpu_util_pct: null, gpu_mem_used_mb: null, gpu_mem_total_mb: null, gpu_temp_c: null, ts: 0 };
+let unreadBadges = { items: [], total: 0, ts: 0 };
+let calendarNext = { has_next: false, title: '', start_ts: 0, minutes_until: 999, location: '', meeting_url: '', ts: 0 };
+let devContext = { repo_name: '', branch: '', dirty_count: 0, docker_running: 0, active_build: null, download_active: false, download_name: '', download_bps: 0, ts: 0 };
+let displayEnv = { dark_mode: null, brightness_pct: null, ts: 0 };
+let fgStatsToday = { total_secs: 0, categories: {} };
+
+const ambientNoticeState = {
+  active: null,
+  queue: [],
+  hitRect: null,
+  cooldowns: Object.create(null),
+};
+let clipboardQrOverlayEl = null;
+let clipboardQrAutoHideTimer = null;
+
+function closeClipboardQrOverlay() {
+  if (clipboardQrAutoHideTimer) {
+    clearTimeout(clipboardQrAutoHideTimer);
+    clipboardQrAutoHideTimer = null;
+  }
+  if (clipboardQrOverlayEl) {
+    try { clipboardQrOverlayEl.remove(); } catch (_) {}
+    clipboardQrOverlayEl = null;
+  }
+}
+
+function openClipboardQrOverlay() {
+  fetch('/api/clipboard_relay', { cache: 'no-store' })
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+      if (!d || !d.has_item) return;
+      closeClipboardQrOverlay();
+      const wrap = document.createElement('div');
+      wrap.style.cssText =
+        'position:fixed;inset:0;z-index:9998;background:rgba(0,0,0,0.92);' +
+        'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;' +
+        'padding:20px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#f8fafc;';
+      const title = document.createElement('div');
+      title.textContent = d.kind === 'otp' ? '验证码' : (d.kind === 'url' ? '扫码打开链接' : '扫码获取剪贴板文本');
+      title.style.cssText = 'font-size:14px;font-weight:600;color:#38bdf8;letter-spacing:0.5px;';
+      wrap.appendChild(title);
+
+      if (d.kind === 'otp') {
+        const codeBox = document.createElement('div');
+        codeBox.textContent = d.full_text || d.preview || '';
+        codeBox.style.cssText = 'font-size:44px;font-weight:700;letter-spacing:8px;color:#ffffff;padding:14px 28px;border-radius:16px;border:1px solid rgba(56,189,248,0.45);background:rgba(15,23,42,0.85);';
+        wrap.appendChild(codeBox);
+      } else if (d.qr_svg) {
+        const qrBox = document.createElement('div');
+        qrBox.innerHTML = d.qr_svg;
+        qrBox.style.cssText = 'background:#ffffff;padding:12px;border-radius:16px;line-height:0;box-shadow:0 0 32px rgba(56,189,248,0.22);';
+        wrap.appendChild(qrBox);
+      }
+
+      const sub = document.createElement('div');
+      sub.textContent = d.preview || '';
+      sub.style.cssText = 'max-width:86vw;font-size:12px;color:rgba(226,232,240,0.78);text-align:center;word-break:break-all;';
+      wrap.appendChild(sub);
+
+      const hint = document.createElement('div');
+      hint.textContent = '轻触任意处关闭';
+      hint.style.cssText = 'font-size:11px;color:rgba(148,163,184,0.65);margin-top:2px;';
+      wrap.appendChild(hint);
+
+      wrap.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeClipboardQrOverlay();
+      });
+      document.body.appendChild(wrap);
+      clipboardQrOverlayEl = wrap;
+      clipboardQrAutoHideTimer = setTimeout(closeClipboardQrOverlay, 30000);
+    })
+    .catch(() => {});
+}
+
+window.onThermalGpuUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  thermalGpu = Object.assign(thermalGpu, d);
+};
+window.onUnreadBadgesUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  unreadBadges = {
+    items: Array.isArray(d.items) ? d.items : [],
+    total: Number(d.total) || 0,
+    ts: d.ts || 0,
+  };
+};
+window.onCalendarNextUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  calendarNext = Object.assign(calendarNext, d);
+};
+window.onDevContextUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  devContext = Object.assign(devContext, d);
+};
+window.onClipboardRelayUpdate = function () {};
+window.onDisplayEnvUpdate = function (d) {
+  if (!d || typeof d !== 'object' || typeof d.dark_mode !== 'boolean') return;
+  const prevDark = displayEnv.dark_mode;
+  displayEnv = Object.assign(displayEnv, d);
+  // Only adjust physical brightness on an actual dark/light transition (never clobber user's initial brightness or night dim)
+  if (prevDark !== null && prevDark !== d.dark_mode && !isNightDimHour()
+      && sensingCfg.auto_brightness_sync
+      && window.XiaoJuNative && typeof window.XiaoJuNative.setBrightness === 'function') {
+    try {
+      const target = d.dark_mode ? 0.42 : 0.72;
+      window.XiaoJuNative.setBrightness(target);
+    } catch (_) {}
+  }
+};
+
+window.onAmbientNotice = function (n) {
+  if (!n || typeof n !== 'object' || !n.title) return;
+  const now = performance.now();
+  const prio = typeof n.priority === 'number' ? n.priority : 1;
+  // 4-level interruption policy:
+  // Sleep mode silently drops P1 gentle notices
+  const isSleep = focusMode.active && focusMode.mode === 'sleep';
+  if (isSleep && prio >= 1) return;
+  // Cooldown dedupe on client side as well
+  if (n.cooldown_key && n.cooldown_sec > 0) {
+    const prev = ambientNoticeState.cooldowns[n.cooldown_key] || 0;
+    if ((now - prev) < n.cooldown_sec * 1000) return;
+    ambientNoticeState.cooldowns[n.cooldown_key] = now;
+  }
+  const ttl = Math.max(2200, Math.min(12000, Number(n.ttl_ms) || 4500));
+  const entry = { ...n, priority: prio, ttl_ms: ttl, showUntil: now + ttl };
+
+  // P0 preempts current P1 immediately
+  if (!ambientNoticeState.active || prio < ambientNoticeState.active.priority) {
+    ambientNoticeState.active = entry;
+  } else {
+    ambientNoticeState.queue = ambientNoticeState.queue.filter(x => x.kind !== entry.kind);
+    if (ambientNoticeState.queue.length < 4) ambientNoticeState.queue.push(entry);
+  }
+
+  const quietNow = fgApp.is_fullscreen || fgApp.category === 'gaming' || focusMode.active || isOnAirStageActive();
+  if (!quietNow || prio === 0) {
+    try { window.XiaoJuBridge?.haptic?.(prio === 0 ? 'medium' : 'light'); } catch (_) {}
+  }
+};
+
+function handleAmbientNoticeClick() {
+  const cur = ambientNoticeState.active;
+  if (!cur) return false;
+  ambientNoticeState.active = null;
+  ambientNoticeState.hitRect = null;
+  if (cur.action_kind === 'clipboard_qr') {
+    openClipboardQrOverlay();
+    return true;
+  }
+  if (cur.action_kind === 'eject_volume' && cur.action_payload) {
+    fetch('/api/eject_volume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: cur.action_payload }),
+    }).catch(() => {});
+    try { window.XiaoJuBridge?.haptic?.('medium'); } catch (_) {}
+    return true;
+  }
+  return true;
+}
+
+function drawAmbientNoticePill(t) {
+  if (ambientNoticeState.active && t >= ambientNoticeState.active.showUntil) {
+    ambientNoticeState.active = null;
+    ambientNoticeState.hitRect = null;
+    if (ambientNoticeState.queue.length > 0) {
+      const next = ambientNoticeState.queue.shift();
+      next.showUntil = t + next.ttl_ms;
+      ambientNoticeState.active = next;
+    }
+  }
+  const cur = ambientNoticeState.active;
+  if (!cur) {
+    ambientNoticeState.hitRect = null;
+    return;
+  }
+  if (isOnAirStageActive() && cur.priority > 0) {
+    ambientNoticeState.hitRect = null;
+    return;
+  }
+  const rem = cur.showUntil - t;
+  const fade = rem < 420 ? Math.max(0, rem / 420) : 1;
+  const text = cur.subtitle ? `${cur.title} · ${cur.subtitle}` : cur.title;
+  const shortText = text.length > 42 ? (text.slice(0, 41) + '…') : text;
+  const accentMap = {
+    bt_low: '#f59e0b',
+    thermal: '#fb7185',
+    calendar_now: '#f43f5e',
+    calendar_soon: '#38bdf8',
+    clipboard: '#38bdf8',
+    build_done: '#34d399',
+    download_done: '#34d399',
+    usb_mount: '#a78bfa',
+    usb_eject: '#94a3b8',
+    audio_switch: '#e2e8f0',
+  };
+  const accent = accentMap[cur.kind] || '#38bdf8';
+
+  ctx.save();
+  ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  const tw = ctx.measureText(shortText).width;
+  ctx.restore();
+  const pw = Math.min(W - 36, Math.max(146, tw + 38));
+  const ph = 27;
+
+  enqueueStatusPill(pw, ph, (px, py, w, h) => {
+    ambientNoticeState.hitRect = { x: px, y: py, w, h };
+    ctx.save();
+    ctx.globalAlpha = 0.95 * fade;
+    ctx.fillStyle = 'rgba(9, 12, 20, 0.84)';
+    roundRect(px, py, w, h, h * 0.5);
+    ctx.fill();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = cur.priority === 0 ? 1.5 : 1.05;
+    roundRect(px, py, w, h, h * 0.5);
+    ctx.stroke();
+
+    ctx.fillStyle = accent;
+    ctx.beginPath();
+    ctx.arc(px + 14, py + h * 0.5, 3.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(shortText, px + 24, py + h * 0.5 + 0.5);
+    ctx.restore();
+  });
+}
+
+function drawAmbientMicroLayer(t) {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
+  const isSleep = focusMode.active && focusMode.mode === 'sleep';
+  if (isSleep || isOnAirStageActive()) return;
+
+  const [sx, sy] = getBurnInShift();
+
+  // L1-A: Upcoming calendar meeting pill (<= 5 min)
+  if (sensingCfg.calendar_unread && calendarNext.has_next && calendarNext.minutes_until >= 0 && calendarNext.minutes_until <= 5) {
+    const label = calendarNext.minutes_until === 0
+      ? `会议开始 · ${calendarNext.title}`
+      : `${calendarNext.minutes_until}m 后 · ${calendarNext.title}`;
+    const trimmed = label.length > 32 ? (label.slice(0, 31) + '…') : label;
+    ctx.save();
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const tw = ctx.measureText(trimmed).width;
+    ctx.restore();
+    const pw = Math.min(W - 44, Math.max(120, tw + 34));
+    enqueueStatusPill(pw, 24, (px, py, w, h) => {
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+      roundRect(px, py, w, h, h * 0.5);
+      ctx.fill();
+      ctx.strokeStyle = calendarNext.minutes_until <= 1 ? 'rgba(244, 63, 94, 0.75)' : 'rgba(56, 189, 248, 0.52)';
+      ctx.lineWidth = 1.1;
+      roundRect(px, py, w, h, h * 0.5);
+      ctx.stroke();
+      ctx.fillStyle = calendarNext.minutes_until <= 1 ? '#fb7185' : '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(px + 13, py + h * 0.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(trimmed, px + 22, py + h * 0.5 + 0.5);
+      ctx.restore();
+    });
+  }
+
+  // L1-B: Minimal bottom-left unread app badge dots (zero noise when 0)
+  if (sensingCfg.calendar_unread && unreadBadges.total > 0 && unreadBadges.items.length > 0 && !fgApp.is_fullscreen && scene === 'eyes') {
+    ctx.save();
+    let bx = 18 + sx;
+    const by = H - 18 + sy;
+    ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const showItems = unreadBadges.items.slice(0, 4);
+    for (const item of showItems) {
+      const col = item.color || '#38bdf8';
+      const txt = `${item.label} ${item.count > 99 ? '99+' : item.count}`;
+      const tw = ctx.measureText(txt).width;
+      const pw = tw + 20;
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = 'rgba(10, 14, 24, 0.72)';
+      roundRect(bx, by - 10, pw, 20, 10);
+      ctx.fill();
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(bx + 8, by, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.88)';
+      ctx.fillText(txt, bx + 15, by + 0.5);
+      bx += pw + 6;
+    }
+    ctx.restore();
+  }
+
+  // L1-C: 保持大眼待机纯黑极简美感，Git/Docker 不再常驻右下角（已收进 L4 营地第 1 页摘要）
+
+  // L1-D: Ultra-thin 2px bottom breathing progress line during active download or build
+  if (sensingCfg.dev_context && (devContext.download_active || devContext.active_build)) {
+    ctx.save();
+    const isDl = !!devContext.download_active;
+    const sweep = ((t * 0.00075) % 1.4) - 0.2;
+    const grad = ctx.createLinearGradient(0, H - 2, W, H - 2);
+    const cMain = isDl ? 'rgba(56, 189, 248, 0.85)' : 'rgba(52, 211, 153, 0.85)';
+    grad.addColorStop(Math.max(0, Math.min(1, sweep - 0.18)), 'rgba(0,0,0,0)');
+    grad.addColorStop(Math.max(0, Math.min(1, sweep)), cMain);
+    grad.addColorStop(Math.max(0, Math.min(1, sweep + 0.18)), 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, H - 2, W, 2);
+    ctx.restore();
+  }
+}
+
+const pollFgStats = () => {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
+  fetch('/api/fg_stats', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => {
+    if (d && !window.XiaoJuBridge?.isStandalone?.()) fgStatsToday = d;
+  }).catch(() => {});
+};
+if (!window.XiaoJuBridge?.isStandalone?.()) {
+  fetch('/api/thermal_gpu', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onThermalGpuUpdate(d)).catch(() => {});
+  fetch('/api/unread_badges', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onUnreadBadgesUpdate(d)).catch(() => {});
+  fetch('/api/calendar_next', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onCalendarNextUpdate(d)).catch(() => {});
+  fetch('/api/dev_context', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onDevContextUpdate(d)).catch(() => {});
+  fetch('/api/display_env', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onDisplayEnvUpdate(d)).catch(() => {});
+  pollFgStats();
+}
+setInterval(pollFgStats, 60000);
+window.addEventListener('xiaoju:mode', (ev) => {
+  if (ev?.detail?.mode === 'paired') pollFgStats();
+});
+
+if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/power_net', { cache: 'no-store' })
   .then(r => r.json())
   .then(d => {
     if (d && typeof d === 'object' && !forcePowerNet) {
@@ -2034,7 +2821,7 @@ window.onFocusModeUpdate = function (d) {
   focusMode.ts = d.ts || 0;
 };
 
-fetch('/api/focus_mode', { cache: 'no-store' })
+if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/focus_mode', { cache: 'no-store' })
   .then(r => r.json())
   .then(d => {
     if (d && typeof d.active === 'boolean' && !forceFocus) {
@@ -2104,6 +2891,7 @@ let fgApp = {
   bundle: '',
   category: ['coding', 'gaming', 'reading', 'creative', 'normal'].includes(forceFgRaw) ? forceFgRaw : 'normal',
   is_fullscreen: forceFs,
+  icon_key: '',
   ts: 0,
 };
 let fsDimAlpha = forceFs ? 0.56 : 0;
@@ -2114,19 +2902,23 @@ window.onForegroundAppUpdate = function (d) {
   fgApp.app = d.app || '';
   fgApp.bundle = d.bundle || '';
   fgApp.category = d.category || 'normal';
+  fgApp.icon_key = d.icon_key || '';
   if (!forceFs) fgApp.is_fullscreen = !!d.is_fullscreen;
   fgApp.ts = d.ts || 0;
+  if (fgApp.icon_key) ensureAppIconImg(fgApp.icon_key);
 };
 
-fetch('/api/foreground_app', { cache: 'no-store' })
+if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/foreground_app', { cache: 'no-store' })
   .then(r => r.json())
   .then(d => {
     if (d && typeof d.category === 'string' && !forceFgRaw) {
       fgApp.app = d.app || '';
       fgApp.bundle = d.bundle || '';
       fgApp.category = d.category || 'normal';
+      fgApp.icon_key = d.icon_key || '';
       if (!forceFs) fgApp.is_fullscreen = !!d.is_fullscreen;
       fgApp.ts = d.ts || 0;
+      if (fgApp.icon_key) ensureAppIconImg(fgApp.icon_key);
     }
   })
   .catch(() => {});
@@ -2173,15 +2965,17 @@ window.onMicActivityUpdate = function (d) {
   micAct.ts = d.ts || 0;
 };
 
-fetch('/api/mic_activity', { cache: 'no-store' })
+if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/mic_activity', { cache: 'no-store' })
   .then(r => r.json())
   .then(d => {
-    if (d && typeof d.mode === 'string' && !forceOnAir && !forceDictation) {
-      micAct.mode = d.mode || 'idle';
-      micAct.app = d.app || '';
-      micAct.mic_in_use = !!d.mic_in_use;
-      micAct.camera_in_use = !!d.camera_in_use;
-      micAct.ts = d.ts || 0;
+    if (d && typeof d.mode === 'string') {
+      if (!forceOnAir && !forceDictation) {
+        micAct.mode = d.mode || 'idle';
+        micAct.app = d.app || '';
+        micAct.mic_in_use = !!d.mic_in_use;
+        micAct.camera_in_use = !!d.camera_in_use;
+        micAct.ts = d.ts || 0;
+      }
     }
   })
   .catch(() => {});
@@ -2207,7 +3001,7 @@ function drawOnAirStage(t) {
 
   ctx.save();
 
-  // 1. 暗室墙面深红背光晕染（柔和自然，不碰四角圆弧）
+  // 1. 暗室墙面背光晕染
   const haloR = Math.max(boxW * 0.68, 230);
   const halo = ctx.createRadialGradient(cx, boxCy, boxH * 0.22, cx, boxCy, haloR);
   halo.addColorStop(0, `rgba(225, 29, 72, ${(0.28 * breathe).toFixed(3)})`);
@@ -2304,7 +3098,7 @@ function drawOnAirStage(t) {
   ctx.stroke();
 
   // 4. 脉动指示灯 + ON AIR 发光雕刻字样
-  const fontSize = Math.round(Math.min(fh * 0.56, fw * 0.165, 42));
+  const fontSize = Math.round(Math.min(fh * 0.54, fw * 0.165, 42));
   ctx.font = `800 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -2323,7 +3117,7 @@ function drawOnAirStage(t) {
   ctx.fill();
   ctx.restore();
 
-  // ON AIR 主文字（白炽内芯 + 红宝石辉光）
+  // 主文字（白炽内芯 + 辉光）
   ctx.save();
   ctx.shadowColor = 'rgba(255, 190, 200, 0.72)';
   ctx.shadowBlur = 14 * breathe;
@@ -2453,16 +3247,23 @@ function drawDictationPill(t) {
 let sysVol = {
   volume: /^\d+$/.test(forceVolRaw) ? Math.min(100, Math.max(0, parseInt(forceVolRaw, 10))) : 50,
   muted: forceVolRaw === 'mute' || forceVolRaw === 'muted',
+  synced: false,
   showUntil: forceVolRaw ? (performance.now() + 999999) : 0,
   hit: null,
 };
 let lastVolPostAt = 0;
 
-window.onSystemVolumeUpdate = function (d) {
+window.onSystemVolumeUpdate = function (d, isSnapshot) {
   if (!d || typeof d.volume !== 'number') return;
-  sysVol.volume = Math.max(0, Math.min(100, Math.round(d.volume)));
-  sysVol.muted = !!d.muted;
-  sysVol.showUntil = performance.now() + 2600;
+  const nextVol = Math.max(0, Math.min(100, Math.round(d.volume)));
+  const nextMuted = !!d.muted;
+  const changed = sysVol.synced && (nextVol !== sysVol.volume || nextMuted !== sysVol.muted);
+  sysVol.volume = nextVol;
+  sysVol.muted = nextMuted;
+  sysVol.synced = true;
+  if (!isSnapshot && changed) {
+    sysVol.showUntil = performance.now() + 2600;
+  }
 };
 
 function sendSystemVolume(payload, optimisticVol, optimisticMuted) {
@@ -2487,12 +3288,13 @@ function sendSystemVolume(payload, optimisticVol, optimisticMuted) {
 }
 
 // 初始拉取一次当前系统音量（静默同步，不弹 HUD）
-fetch('/api/system_volume', { cache: 'no-store' })
+if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/system_volume', { cache: 'no-store' })
   .then(r => r.json())
   .then(d => {
     if (d && typeof d.volume === 'number' && !forceVolRaw) {
       sysVol.volume = Math.max(0, Math.min(100, Math.round(d.volume)));
       sysVol.muted = !!d.muted;
+      sysVol.synced = true;
     }
   })
   .catch(() => {});
@@ -2803,9 +3605,10 @@ function drawCrtVideoStage(t) {
     ctx.translate(-(cabX + cabW * 0.5), -(cabY + cabH * 0.5));
   }
 
-  // 0. 底部极柔和的环境弥散光（胡桃木暖光 + 显像管微蓝反光）
+  // 0. 底部极柔和的环境弥散光（胡桃木暖光 + 主题色微光反光）
+  const crtRgb = (activeTheme && activeTheme.rgb) ? activeTheme.rgb.join(', ') : '41, 227, 255';
   const ambG = ctx.createRadialGradient(crtCx, crtCy, th * 0.25, cabX + cabW * 0.5, cabY + cabH * 0.5, cabW * 0.64);
-  ambG.addColorStop(0, 'rgba(41, 227, 255, 0.12)');
+  ambG.addColorStop(0, `rgba(${crtRgb}, 0.12)`);
   ambG.addColorStop(0.55, 'rgba(120, 72, 36, 0.08)');
   ambG.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = ambG;
@@ -3083,7 +3886,7 @@ function drawCrtVideoStage(t) {
     ctx.globalAlpha = 0.26;
     ctx.fillStyle = '#ff3b5c';
     roundRect(ex - w / 2 - 2.4, ey - h / 2, w, h, rad); ctx.fill();
-    ctx.fillStyle = '#29e3ff';
+    ctx.fillStyle = eyeCol;
     roundRect(ex - w / 2 + 2.4, ey - h / 2, w, h, rad); ctx.fill();
     ctx.restore();
 
@@ -3456,7 +4259,42 @@ let seqStart = 0;
 let seqDur = 3200; // 自动演出 3.4 秒悠闲电影感；手动单点 1.8 秒干脆利落
 let autoBrief = false;
 let panelPage = urlPage !== null ? (+urlPage % 3) : 0;
+function getCampPageCount() {
+  const hasNodes = Array.isArray(D.nodes) && D.nodes.length > 0;
+  const isStandaloneMode = Boolean(window.XiaoJuNative && window.XiaoJuBridge?.getMode?.() === 'standalone');
+  let cnt = 1;
+  if (hasNodes) cnt += 1;
+  if (!isStandaloneMode) cnt += 1;
+  return cnt;
+}
 let approvalBtns = [];
+let dashboardCardRect = null;
+let nodeAlertRect = null;
+let nodeAlertBanner = { text: '', until: 0 };
+let dismissedAlertSig = '';
+
+window.onNodeAlertEvent = function (ev) {
+  if (!ev) return;
+  const list = Array.isArray(ev.alerts) ? ev.alerts : [];
+  D.alerts = list;
+  if (ev.cleared || list.length === 0) {
+    nodeAlertBanner = { text: '', until: 0 };
+    nodeAlertRect = null;
+    dismissedAlertSig = '';
+    return;
+  }
+  const sig = list.join('|');
+  dismissedAlertSig = '';
+  const newly = Array.isArray(ev.newly_triggered) && ev.newly_triggered.length > 0
+    ? ev.newly_triggered
+    : list;
+  if (newly.length > 0) {
+    nodeAlertBanner = {
+      text: newly.slice(0, 2).join(' · '),
+      until: performance.now() + 8000,
+    };
+  }
+};
 let lastArBounds = null;
 const arHudLogs = [];
 const arHudSeenIds = new Set();
@@ -3485,6 +4323,643 @@ function pushAgentHudLog(item) {
 }
 window.pushAgentHudLog = pushAgentHudLog;
 let followupBtn = null;
+let dispatchPillRect = null;
+let dispatchCloseRect = null;
+
+// ===== 11 套高定 OLED 节日惊喜系统（左下角精致徽章 + 眼睛定时好奇偷瞄 + 点开专属节日互动彩蛋） =====
+const HOLIDAY_CATALOG = {
+  xmaseve: {
+    name: '平安夜快乐',
+    sub: 'CHRISTMAS EVE',
+    wish: '愿今晚灯火温柔，苹果清甜，一切从容安好',
+    accent: '#fb7185',
+    accent2: '#fbbf24',
+    fx: 'snow',
+  },
+  xmas: {
+    name: '圣诞快乐',
+    sub: 'MERRY CHRISTMAS',
+    wish: '树顶星光已点亮，愿好心情和惊喜都如期而至',
+    accent: '#34d399',
+    accent2: '#fbbf24',
+    fx: 'snow',
+  },
+  newyear: {
+    name: '元旦快乐',
+    sub: 'HAPPY NEW YEAR',
+    wish: '新岁启封，愿所念皆如愿，所行皆坦途',
+    accent: '#fbbf24',
+    accent2: '#38bdf8',
+    fx: 'fireworks',
+  },
+  spring: {
+    name: '新春大吉',
+    sub: 'LUNAR NEW YEAR',
+    wish: '灯火可亲，岁岁平安，新的一年热气腾腾',
+    accent: '#f43f5e',
+    accent2: '#fbbf24',
+    fx: 'fireworks',
+  },
+  valentine: {
+    name: '情人节快乐',
+    sub: 'HAPPY VALENTINE',
+    wish: '今天适合被温柔偏爱，也记得好好宠爱自己',
+    accent: '#fb7185',
+    accent2: '#f472b6',
+    fx: 'hearts',
+  },
+  children: {
+    name: '六一快乐',
+    sub: 'CHILDREN DAY',
+    wish: '大人也要永远保留一点好奇心和随时出发的勇气',
+    accent: '#38bdf8',
+    accent2: '#fbbf24',
+    fx: 'confetti',
+  },
+  dragonboat: {
+    name: '端午安康',
+    sub: 'DRAGON BOAT FESTIVAL',
+    wish: '粽叶飘香，愿夏日清风常伴，万事顺遂',
+    accent: '#34d399',
+    accent2: '#a3e635',
+    fx: 'confetti',
+  },
+  qixi: {
+    name: '七夕快乐',
+    sub: 'QIXI FESTIVAL',
+    wish: '星河长明，愿所有双向奔赴都在今夜闪闪发光',
+    accent: '#c084fc',
+    accent2: '#f472b6',
+    fx: 'hearts',
+  },
+  midautumn: {
+    name: '中秋快乐',
+    sub: 'MID-AUTUMN FESTIVAL',
+    wish: '月满人间，天灯徐升，愿团圆与松弛常在',
+    accent: '#fbbf24',
+    accent2: '#fb923c',
+    fx: 'lanterns',
+  },
+  halloween: {
+    name: '万圣夜奇遇',
+    sub: 'TRICK OR TREAT',
+    wish: '不给糖就捣蛋！今晚小橘子负责帮你赶走坏情绪',
+    accent: '#fb923c',
+    accent2: '#a855f7',
+    fx: 'bats',
+  },
+  dumpling: {
+    name: '冬至安康',
+    sub: 'WINTER SOLSTICE',
+    wish: '长夜渐短，记得吃一碗热乎乎的饺子或汤圆',
+    accent: '#fdba74',
+    accent2: '#38bdf8',
+    fx: 'snow',
+  },
+};
+
+// 农历主要节日公历对照（2025 ~ 2030）
+const LUNAR_HOLIDAY_DATES = {
+  2025: { spring: [[1,29],[1,30],[1,31]], dragonboat: [[5,31]], qixi: [[8,29]], midautumn: [[10,6]] },
+  2026: { spring: [[2,17],[2,18],[2,19]], dragonboat: [[6,19]], qixi: [[8,19]], midautumn: [[9,25]] },
+  2027: { spring: [[2,6],[2,7],[2,8]],    dragonboat: [[6,9]],  qixi: [[8,8]],  midautumn: [[9,15]] },
+  2028: { spring: [[1,26],[1,27],[1,28]], dragonboat: [[5,28]], qixi: [[8,26]], midautumn: [[10,3]] },
+  2029: { spring: [[2,13],[2,14],[2,15]], dragonboat: [[6,16]], qixi: [[8,15]], midautumn: [[9,22]] },
+  2030: { spring: [[2,3],[2,4],[2,5]],    dragonboat: [[6,5]],  qixi: [[8,5]],  midautumn: [[9,12]] },
+};
+
+const forceHolidayRaw = (new URLSearchParams(location.search).get('holiday') || '').trim().toLowerCase();
+const HOLIDAY_SEEN_KEY = 'xiaoju_holiday_seen_v1';
+let holidayHit = null;
+let holidayGlance = { until: 0, nextAt: performance.now() + 7000 };
+let holidayOverlay = { active: false, id: '', startedAt: 0, until: 0, particles: [], cardRect: null, closeRect: null };
+
+function holidaySeenToken(id) {
+  return `${new Date().getFullYear()}:${id}`;
+}
+function isHolidaySeen(id) {
+  if (!id) return false;
+  try {
+    const map = JSON.parse(localStorage.getItem(HOLIDAY_SEEN_KEY) || '{}');
+    return !!map[holidaySeenToken(id)];
+  } catch (_) {
+    return false;
+  }
+}
+function markHolidaySeen(id) {
+  if (!id) return;
+  try {
+    const map = JSON.parse(localStorage.getItem(HOLIDAY_SEEN_KEY) || '{}');
+    map[holidaySeenToken(id)] = Date.now();
+    localStorage.setItem(HOLIDAY_SEEN_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
+
+function getActiveHolidayId() {
+  if (forceHolidayRaw && HOLIDAY_CATALOG[forceHolidayRaw]) return forceHolidayRaw;
+  const nowD = new Date();
+  const y = nowD.getFullYear();
+  const m = nowD.getMonth() + 1;
+  const d = nowD.getDate();
+  const y2 = y % 100;
+  const dongzhiDay = Math.floor(y2 * 0.2422 + 21.94) - Math.floor(y2 / 4);
+  let found = '';
+  if (m === 12 && d === 24) found = 'xmaseve';
+  else if (m === 12 && d === 25) found = 'xmas';
+  else if (m === 1 && d === 1) found = 'newyear';
+  else if (m === 2 && d === 14) found = 'valentine';
+  else if (m === 6 && d === 1) found = 'children';
+  else if (m === 10 && d === 31) found = 'halloween';
+  else if (m === 12 && d === dongzhiDay) found = 'dumpling';
+  else {
+    const yr = LUNAR_HOLIDAY_DATES[y];
+    if (yr) {
+      for (const [k, pairs] of Object.entries(yr)) {
+        if (pairs.some(([lm, ld]) => lm === m && ld === d)) { found = k; break; }
+      }
+    }
+  }
+  if (found && isHolidaySeen(found)) return '';
+  return found;
+}
+
+function drawStar4(cx, cy, rOut, rIn) {
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4 - Math.PI / 2;
+    const r = i % 2 === 0 ? rOut : rIn;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+function drawHolidayArt(id, cx, cy, sc, t) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(sc, sc);
+  const pulse = 0.55 + 0.45 * Math.sin(t * 0.005);
+
+  if (id === 'xmas') {
+    ctx.fillStyle = '#78350f';
+    roundRect(-2.4, 8.5, 4.8, 5.2, 1.4);
+    ctx.fill();
+    const layers = [
+      { y: 8.8, w: 12.2, h: 7.4, c1: '#059669', c2: '#047857' },
+      { y: 3.4, w: 9.6,  h: 6.8, c1: '#10b981', c2: '#059669' },
+      { y: -1.8, w: 6.8, h: 6.4, c1: '#34d399', c2: '#10b981' },
+    ];
+    for (const lv of layers) {
+      const g = ctx.createLinearGradient(0, lv.y - lv.h, 0, lv.y);
+      g.addColorStop(0, lv.c1);
+      g.addColorStop(1, lv.c2);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(0, lv.y - lv.h);
+      ctx.quadraticCurveTo(lv.w * 0.65, lv.y - lv.h * 0.2, lv.w, lv.y);
+      ctx.quadraticCurveTo(0, lv.y + 2.2, -lv.w, lv.y);
+      ctx.quadraticCurveTo(-lv.w * 0.65, lv.y - lv.h * 0.2, 0, lv.y - lv.h);
+      ctx.closePath();
+      ctx.fill();
+    }
+    const bulbs = [
+      [-4.6, 5.6, '#fb7185', 0], [4.2, 6.2, '#fbbf24', 1.4],
+      [0.4, 2.2, '#38bdf8', 2.5], [-3.2, 0.2, '#fbbf24', 3.6],
+      [2.6, -2.0, '#fb7185', 4.7],
+    ];
+    for (const [bx, by, col, ph] of bulbs) {
+      const a = 0.5 + 0.5 * Math.sin(t * 0.006 + ph);
+      ctx.save();
+      ctx.shadowColor = col;
+      ctx.shadowBlur = 5 * a;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(bx, by, 1.55, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.shadowColor = '#fbbf24';
+    ctx.shadowBlur = 8 * pulse;
+    ctx.fillStyle = '#fde68a';
+    drawStar4(0, -10.2, 4.4, 1.5);
+    ctx.fill();
+    ctx.restore();
+  } else if (id === 'xmaseve') {
+    const ag = ctx.createRadialGradient(-3.5, -2.5, 1.5, 0, 2, 12.5);
+    ag.addColorStop(0, '#fda4af');
+    ag.addColorStop(0.38, '#f43f5e');
+    ag.addColorStop(1, '#9f1239');
+    ctx.fillStyle = ag;
+    ctx.beginPath();
+    ctx.moveTo(0, -6.2);
+    ctx.bezierCurveTo(6.5, -10.5, 12.5, -2.5, 9.2, 6.8);
+    ctx.bezierCurveTo(6.5, 12.4, 1.5, 11.2, 0, 9.6);
+    ctx.bezierCurveTo(-1.5, 11.2, -6.5, 12.4, -9.2, 6.8);
+    ctx.bezierCurveTo(-12.5, -2.5, -6.5, -10.5, 0, -6.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(-4.2, -0.5, 4.5, Math.PI * 1.05, Math.PI * 1.48); ctx.stroke();
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(0, -6.5); ctx.quadraticCurveTo(0.8, -10.5, 2.2, -11.5); ctx.stroke();
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.ellipse(4.8, -9.2, 3.8, 1.9, -0.45, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fde68a';
+    ctx.globalAlpha = 0.5 + 0.5 * pulse;
+    drawStar4(8.5, -7.2, 3.0, 1.0);
+    ctx.fill();
+  } else if (id === 'newyear') {
+    const rays = 8;
+    const rot = t * 0.0005;
+    for (let i = 0; i < rays; i++) {
+      const a = rot + (i * Math.PI * 2) / rays;
+      const len = (i % 2 === 0 ? 11.5 : 8.2) * (0.9 + 0.1 * pulse);
+      ctx.strokeStyle = i % 2 === 0 ? '#fbbf24' : '#38bdf8';
+      ctx.lineWidth = i % 2 === 0 ? 1.8 : 1.3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * 3.2, Math.sin(a) * 3.2);
+      ctx.lineTo(Math.cos(a) * len, Math.sin(a) * len);
+      ctx.stroke();
+      ctx.fillStyle = i % 2 === 0 ? '#fef3c7' : '#bae6fd';
+      ctx.beginPath(); ctx.arc(Math.cos(a) * (len + 1.4), Math.sin(a) * (len + 1.4), 1.3, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.shadowColor = '#fbbf24';
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = '#fffbeb';
+    drawStar4(0, 0, 5.2, 2.0);
+    ctx.fill();
+  } else if (id === 'spring') {
+    const swing = Math.sin(t * 0.0025) * 0.08;
+    ctx.rotate(swing);
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(0, -12.5); ctx.lineTo(0, -9); ctx.stroke();
+    const lg = ctx.createRadialGradient(0, -1, 1.5, 0, 0, 11);
+    lg.addColorStop(0, '#fb923c');
+    lg.addColorStop(0.55, '#ef4444');
+    lg.addColorStop(1, '#991b1b');
+    ctx.fillStyle = lg;
+    ctx.beginPath(); ctx.ellipse(0, -1, 10.5, 8.2, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath(); ctx.ellipse(0, -1, 4.8, 8.0, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#fbbf24';
+    roundRect(-4.6, -10.0, 9.2, 2.2, 1.0); ctx.fill();
+    roundRect(-4.2, 6.2, 8.4, 2.2, 1.0); ctx.fill();
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(0, 8.4); ctx.lineTo(0, 12.6);
+    ctx.moveTo(-2.2, 8.4); ctx.lineTo(-2.8, 11.8);
+    ctx.moveTo(2.2, 8.4); ctx.lineTo(2.8, 11.8);
+    ctx.stroke();
+  } else if (id === 'valentine') {
+    const scH = 0.94 + 0.08 * pulse;
+    ctx.scale(scH, scH);
+    const hg = ctx.createLinearGradient(-10, -8, 10, 10);
+    hg.addColorStop(0, '#fda4af');
+    hg.addColorStop(0.5, '#f43f5e');
+    hg.addColorStop(1, '#db2777');
+    ctx.shadowColor = '#f43f5e';
+    ctx.shadowBlur = 8 * pulse;
+    ctx.fillStyle = hg;
+    ctx.beginPath();
+    ctx.moveTo(0, 9.5);
+    ctx.bezierCurveTo(-13, 2, -13, -9.5, -5.2, -9.5);
+    ctx.bezierCurveTo(-1.8, -9.5, 0, -6.8, 0, -5.2);
+    ctx.bezierCurveTo(0, -6.8, 1.8, -9.5, 5.2, -9.5);
+    ctx.bezierCurveTo(13, -9.5, 13, 2, 0, 9.5);
+    ctx.closePath();
+    ctx.fill();
+  } else if (id === 'children') {
+    const pg = ctx.createLinearGradient(-11, -8, 11, 8);
+    pg.addColorStop(0, '#7dd3fc');
+    pg.addColorStop(1, '#38bdf8');
+    ctx.fillStyle = pg;
+    ctx.beginPath();
+    ctx.moveTo(11, -8); ctx.lineTo(-11, -1); ctx.lineTo(-2.5, 2.8); ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.moveTo(11, -8); ctx.lineTo(-2.5, 2.8); ctx.lineTo(2.5, 9.5); ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#0284c7';
+    ctx.beginPath();
+    ctx.moveTo(-2.5, 2.8); ctx.lineTo(-2.2, 8.2); ctx.lineTo(1.2, 5.2); ctx.closePath();
+    ctx.fill();
+  } else if (id === 'dragonboat') {
+    const zg = ctx.createLinearGradient(0, -10, 0, 10);
+    zg.addColorStop(0, '#34d399');
+    zg.addColorStop(1, '#047857');
+    ctx.fillStyle = zg;
+    ctx.beginPath();
+    ctx.moveTo(0, -10.5);
+    ctx.quadraticCurveTo(11, -2, 10.5, 7.5);
+    ctx.quadraticCurveTo(0, 11.5, -10.5, 7.5);
+    ctx.quadraticCurveTo(-11, -2, 0, -10.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-8.2, 2.5); ctx.quadraticCurveTo(0, -1.5, 8.2, 2.5);
+    ctx.moveTo(0, -9.2); ctx.lineTo(0, 9.2);
+    ctx.stroke();
+  } else if (id === 'qixi') {
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.arc(0, 4, 11, Math.PI * 1.15, Math.PI * 1.85); ctx.stroke();
+    ctx.shadowColor = '#f472b6'; ctx.shadowBlur = 7;
+    ctx.fillStyle = '#fbcfe8'; drawStar4(-6, -2, 4.8, 1.7); ctx.fill();
+    ctx.shadowColor = '#38bdf8'; ctx.shadowBlur = 7;
+    ctx.fillStyle = '#bae6fd'; drawStar4(6, 1, 4.8, 1.7); ctx.fill();
+  } else if (id === 'midautumn') {
+    const kg = ctx.createLinearGradient(0, -11, 0, 9);
+    kg.addColorStop(0, '#fb923c');
+    kg.addColorStop(0.65, '#fbbf24');
+    kg.addColorStop(1, '#fef3c7');
+    ctx.shadowColor = '#fbbf24';
+    ctx.shadowBlur = 8 * pulse;
+    ctx.fillStyle = kg;
+    ctx.beginPath();
+    ctx.moveTo(-6.5, -9.5);
+    ctx.quadraticCurveTo(0, -12.5, 6.5, -9.5);
+    ctx.quadraticCurveTo(10.5, -2, 6.2, 8.2);
+    ctx.lineTo(-6.2, 8.2);
+    ctx.quadraticCurveTo(-10.5, -2, -6.5, -9.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fffbeb';
+    ctx.beginPath(); ctx.arc(0, 6.5, 2.2, 0, Math.PI * 2); ctx.fill();
+  } else if (id === 'halloween') {
+    ctx.fillStyle = '#16a34a';
+    ctx.beginPath(); ctx.moveTo(-1.2, -7.5); ctx.quadraticCurveTo(0.5, -12, 3.2, -11); ctx.lineTo(1.8, -7.5); ctx.closePath(); ctx.fill();
+    const pg = ctx.createRadialGradient(0, 0, 2, 0, 1, 11.5);
+    pg.addColorStop(0, '#fb923c');
+    pg.addColorStop(1, '#c2410c');
+    ctx.fillStyle = pg;
+    ctx.beginPath(); ctx.ellipse(0, 1.5, 11, 8.8, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.shadowColor = '#fde047'; ctx.shadowBlur = 6;
+    ctx.beginPath(); ctx.moveTo(-5.5, -1); ctx.lineTo(-2.5, -1); ctx.lineTo(-4, -3.6); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(2.5, -1); ctx.lineTo(5.5, -1); ctx.lineTo(4, -3.6); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.arc(0, 3.2, 4.2, 0.15, Math.PI - 0.15); ctx.fill();
+  } else if (id === 'dumpling') {
+    ctx.strokeStyle = 'rgba(255, 247, 237, 0.52)';
+    ctx.lineWidth = 1.4;
+    ctx.lineCap = 'round';
+    for (let s = -1; s <= 1; s++) {
+      const sx = s * 5.2;
+      const sy = -9 - ((t * 0.011 + s * 4) % 6);
+      ctx.beginPath(); ctx.moveTo(sx, sy + 4.5); ctx.quadraticCurveTo(sx + 2, sy + 2.2, sx, sy); ctx.stroke();
+    }
+    const dg = ctx.createLinearGradient(0, -6, 0, 9);
+    dg.addColorStop(0, '#fff7ed');
+    dg.addColorStop(1, '#fed7aa');
+    ctx.fillStyle = dg;
+    ctx.beginPath();
+    ctx.moveTo(-11.5, 4.5);
+    ctx.quadraticCurveTo(0, -9.5, 11.5, 4.5);
+    ctx.quadraticCurveTo(0, 10.5, -11.5, 4.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#fb923c';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let k = -2; k <= 2; k++) {
+      ctx.arc(k * 3.8, -0.5 + Math.abs(k) * 1.1, 2.0, Math.PI * 1.1, Math.PI * 1.9);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHolidayBadge(t, away, protesting) {
+  const id = getActiveHolidayId();
+  if (!id || away || protesting || holidayOverlay.active) {
+    holidayHit = null;
+    return;
+  }
+  const meta = HOLIDAY_CATALOG[id];
+  const isGlancing = t < holidayGlance.until;
+  const bounce = isGlancing ? Math.abs(Math.sin(t * 0.016)) * 5.5 : Math.sin(t * 0.0024) * 2.2;
+  const bx = 42 + SAFE_INSET.left;
+  const by = H - 38 - SAFE_INSET.bottom - bounce;
+  const r = 21;
+  holidayHit = { id, x: bx - r - 8, y: by - r - 8, w: (r + 8) * 2, h: (r + 8) * 2 };
+
+  ctx.save();
+  const breathe = 0.65 + 0.35 * Math.sin(t * 0.0035);
+  const halo = ctx.createRadialGradient(bx, by, r * 0.4, bx, by, r * 1.65);
+  halo.addColorStop(0, meta.accent + (isGlancing ? '38' : '1f'));
+  halo.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(bx, by, r * 1.65, 0, Math.PI * 2); ctx.fill();
+
+  ctx.fillStyle = 'rgba(10, 14, 24, 0.78)';
+  ctx.beginPath(); ctx.arc(bx, by, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = isGlancing ? meta.accent : (meta.accent + '88');
+  ctx.lineWidth = isGlancing ? 1.6 : 1.15;
+  ctx.beginPath(); ctx.arc(bx, by, r, 0, Math.PI * 2); ctx.stroke();
+
+  drawHolidayArt(id, bx, by + 1, isGlancing ? 1.06 : 0.96, t);
+
+  const orbitCount = isGlancing ? 3 : 1;
+  for (let i = 0; i < orbitCount; i++) {
+    const a = t * (isGlancing ? 0.004 : 0.0016) + i * ((Math.PI * 2) / orbitCount);
+    const sx = bx + Math.cos(a) * (r + 4.5);
+    const sy = by + Math.sin(a) * (r + 4.5);
+    ctx.fillStyle = i % 2 === 0 ? meta.accent2 : meta.accent;
+    ctx.globalAlpha = 0.65 + 0.35 * breathe;
+    drawStar4(sx, sy, isGlancing ? 3.2 : 2.3, 0.9);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function spawnHolidayBurst(cx, cy, id, count) {
+  const meta = HOLIDAY_CATALOG[id] || HOLIDAY_CATALOG.xmas;
+  const colors = [meta.accent, meta.accent2, '#ffffff', '#fde68a', '#bae6fd'];
+  for (let i = 0; i < count; i++) {
+    const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+    const spd = 1.4 + Math.random() * 3.4;
+    holidayOverlay.particles.push({
+      kind: 'burst',
+      x: cx,
+      y: cy,
+      vx: Math.cos(a) * spd,
+      vy: Math.sin(a) * spd - 0.6,
+      size: 2.2 + Math.random() * 3.2,
+      col: colors[i % colors.length],
+      life: 1,
+      decay: 0.014 + Math.random() * 0.012,
+      ch: meta.fx === 'hearts' ? '♥' : (meta.fx === 'bats' ? '✦' : ''),
+    });
+  }
+}
+
+function openHolidayEasterEgg(id, now) {
+  if (!HOLIDAY_CATALOG[id]) return;
+  if (!forceHolidayRaw) markHolidaySeen(id);
+  holidayOverlay.active = true;
+  holidayOverlay.id = id;
+  holidayOverlay.startedAt = now;
+  holidayOverlay.until = now + 14000;
+  holidayOverlay.particles = [];
+  const meta = HOLIDAY_CATALOG[id];
+  const count = meta.fx === 'lanterns' ? 14 : 34;
+  for (let i = 0; i < count; i++) {
+    holidayOverlay.particles.push({
+      kind: 'ambient',
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vx: (Math.random() - 0.5) * (meta.fx === 'bats' ? 2.4 : 0.7),
+      vy: meta.fx === 'lanterns' || meta.fx === 'hearts' ? -(0.45 + Math.random() * 0.85) : (0.55 + Math.random() * 1.1),
+      size: meta.fx === 'lanterns' ? (7 + Math.random() * 5) : (2.2 + Math.random() * 3.5),
+      ph: Math.random() * Math.PI * 2,
+      col: i % 2 === 0 ? meta.accent : meta.accent2,
+    });
+  }
+  spawnHolidayBurst(W * 0.5, H * 0.42, id, 26);
+  try { window.XiaoJuNative?.haptic?.('medium'); } catch (_) {}
+}
+
+function drawHolidayEasterEggOverlay(t) {
+  if (!holidayOverlay.active) return;
+  if (!forceHolidayRaw && holidayOverlay.until > 0 && t >= holidayOverlay.until) {
+    holidayOverlay.active = false;
+    return;
+  }
+  const meta = HOLIDAY_CATALOG[holidayOverlay.id] || HOLIDAY_CATALOG.xmas;
+  const age = t - holidayOverlay.startedAt;
+  const alpha = Math.min(1, age / 260);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = 'rgba(2, 4, 10, 0.84)';
+  ctx.fillRect(0, 0, W, H);
+
+  if (Math.random() < (meta.fx === 'fireworks' ? 0.055 : 0.028)) {
+    spawnHolidayBurst(W * (0.14 + Math.random() * 0.72), H * (0.14 + Math.random() * 0.55), holidayOverlay.id, 20);
+  }
+
+  const cw = Math.min(W - 44, 340);
+  const ch = Math.min(H - 56, 200);
+  const cx = (W - cw) * 0.5;
+  const cy = (H - ch) * 0.5;
+  holidayOverlay.cardRect = { x: cx, y: cy, w: cw, h: ch };
+
+  const cardG = ctx.createLinearGradient(cx, cy, cx + cw, cy + ch);
+  cardG.addColorStop(0, 'rgba(14, 18, 30, 0.92)');
+  cardG.addColorStop(1, 'rgba(6, 9, 16, 0.95)');
+  ctx.fillStyle = cardG;
+  ctx.shadowColor = meta.accent;
+  ctx.shadowBlur = 24;
+  roundRect(cx, cy, cw, ch, 24);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = meta.accent + '88';
+  ctx.lineWidth = 1.4;
+  roundRect(cx, cy, cw, ch, 24);
+  ctx.stroke();
+
+  const clx = cx + cw - 28, cly = cy + 24;
+  holidayOverlay.closeRect = { x: clx - 16, y: cly - 16, w: 32, h: 32 };
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.beginPath(); ctx.arc(clx, cly, 12, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(clx - 4, cly - 4); ctx.lineTo(clx + 4, cly + 4);
+  ctx.moveTo(clx + 4, cly - 4); ctx.lineTo(clx - 4, cly + 4);
+  ctx.stroke();
+
+  const artY = cy + 62 + Math.sin(t * 0.003) * 3;
+  drawHolidayArt(holidayOverlay.id, W * 0.5, artY, 2.35, t);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = meta.accent2;
+  ctx.font = '700 10.5px "SF Mono", ui-monospace, monospace';
+  ctx.fillText(meta.sub, W * 0.5, cy + 112);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '700 20px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.fillText(meta.name, W * 0.5, cy + 138);
+
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.84)';
+  ctx.font = '500 12.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.fillText(meta.wish, W * 0.5, cy + 166);
+
+  for (let i = holidayOverlay.particles.length - 1; i >= 0; i--) {
+    const p = holidayOverlay.particles[i];
+    if (p.kind === 'burst') {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.045;
+      p.life -= p.decay;
+      if (p.life <= 0) { holidayOverlay.particles.splice(i, 1); continue; }
+      ctx.save();
+      ctx.globalAlpha = alpha * p.life;
+      ctx.shadowColor = p.col;
+      ctx.shadowBlur = 8;
+      ctx.fillStyle = p.col;
+      if (p.ch) {
+        ctx.font = `700 ${Math.round(p.size * 4)}px -apple-system, sans-serif`;
+        ctx.fillText(p.ch, p.x, p.y);
+      } else {
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    } else {
+      p.x += p.vx + Math.sin(t * 0.002 + p.ph) * 0.35;
+      p.y += p.vy;
+      if (p.y > H + 16) { p.y = -12; p.x = Math.random() * W; }
+      if (p.y < -20) { p.y = H + 14; p.x = Math.random() * W; }
+      if (p.x < -16) p.x = W + 12;
+      if (p.x > W + 16) p.x = -12;
+      ctx.save();
+      ctx.globalAlpha = alpha * (0.45 + 0.45 * Math.sin(t * 0.004 + p.ph));
+      if (meta.fx === 'snow') {
+        ctx.fillStyle = '#f8fafc';
+        ctx.shadowColor = '#bae6fd'; ctx.shadowBlur = 6;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.size * 0.72, 0, Math.PI * 2); ctx.fill();
+      } else if (meta.fx === 'lanterns') {
+        ctx.fillStyle = '#fbbf24';
+        ctx.shadowColor = '#fb923c'; ctx.shadowBlur = 10;
+        roundRect(p.x - p.size * 0.45, p.y - p.size * 0.6, p.size * 0.9, p.size * 1.15, p.size * 0.35);
+        ctx.fill();
+      } else if (meta.fx === 'hearts') {
+        ctx.fillStyle = p.col;
+        ctx.font = `700 ${Math.round(p.size * 3.6)}px -apple-system, sans-serif`;
+        ctx.fillText('♥', p.x, p.y);
+      } else if (meta.fx === 'bats') {
+        ctx.strokeStyle = p.col;
+        ctx.lineWidth = 1.8;
+        const flap = Math.sin(t * 0.015 + p.ph) * 3;
+        ctx.beginPath();
+        ctx.moveTo(p.x - 7, p.y + flap); ctx.quadraticCurveTo(p.x - 3, p.y - 3, p.x, p.y);
+        ctx.quadraticCurveTo(p.x + 3, p.y - 3, p.x + 7, p.y + flap);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = p.col;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(t * 0.003 + p.ph);
+        ctx.fillRect(-p.size, -p.size * 0.45, p.size * 2, p.size * 0.9);
+      }
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+
 let lastPageFlip = performance.now();
 let lastInteract = performance.now();
 let lastTapT = 0;
@@ -3512,7 +4987,52 @@ function triggerCloseSequence() {
 function wakeToCamp(isAuto = false) { triggerOpenSequence(isAuto); }
 window.openCampView = function () { triggerOpenSequence(false); };
 
+let petBond = { xp: 0, level: 1, title: '初见', mood: 70, streak_days: 1, streak_multiplier: 1.0, current_level_xp: 0, next_level_xp: 60, has_sparkle: false, selected_accessory: 'auto', unlocked_accessories: [], unlocked_accessory: params.get('acc') || 'none' };
+window.getPetBondState = () => petBond;
+let petBondLoaded = false;
+window.onPetBondUpdate = function (b) {
+  if (!b || typeof b !== 'object') return;
+  const prevLvl = petBond.level || 1;
+  const prevXp = Number(petBond.xp) || 0;
+  petBond = Object.assign({}, petBond, b);
+  if (params.get('acc')) petBond.unlocked_accessory = params.get('acc');
+  window.refreshMobileBondCards?.();
+  const wasLoaded = petBondLoaded;
+  const gained = Number(b.xp_gained) || (wasLoaded && Number(b.xp) > prevXp ? (Number(b.xp) - prevXp) : 0);
+  petBondLoaded = true;
+  if (b.leveled_up || (wasLoaded && typeof b.level === 'number' && b.level > prevLvl)) {
+    const now = performance.now();
+    eyeWelcomeUntil = now + 2600;
+    try { window.XiaoJuBridge?.haptic?.('medium'); } catch (_) {}
+    for (let i = 0; i < 6; i++) {
+      patParticles.push({
+        x: W * 0.5 + (Math.random() - 0.5) * 180,
+        y: H * 0.42 + (Math.random() - 0.5) * 30,
+        vy: -0.9 - Math.random() * 0.8,
+        ch: i % 2 === 0 ? '♥' : '✦',
+        col: i % 2 === 0 ? '#fb7185' : '#fbbf24',
+        until: now + 1500,
+      });
+    }
+  } else if (gained > 0) {
+    const now = performance.now();
+    const count = Math.min(5, Math.max(2, Math.round(gained / 3) + 1));
+    for (let i = 0; i < count; i++) {
+      if (patParticles.length >= 16) break;
+      patParticles.push({
+        x: W * 0.5 + (Math.random() - 0.5) * 160,
+        y: H * 0.44 + (Math.random() - 0.5) * 26,
+        vy: -0.85 - Math.random() * 0.65,
+        ch: '♥',
+        col: i % 2 === 0 ? '#fb7185' : '#ff8a3d',
+        until: now + 1350,
+      });
+    }
+  }
+};
+
 let motionTiltX = 0, motionTiltY = 0, motionShakeUntil = 0, motionFaceDown = false;
+let faceDownPausedMedia = false, faceDownMutedVol = false, faceDownMutedMic = false;
 let motionEnabled = true, faceDownSleepEnabled = true;
 window.setMotionConfig = function (cfg) {
   if (!cfg) return;
@@ -3536,9 +5056,39 @@ window.onFaceDownChange = function (down) {
   const next = !!down;
   if (next !== motionFaceDown) {
     motionFaceDown = next;
-    if (!next) window.XiaoJuBridge?.haptic?.('light');
+    const isPaired = !window.XiaoJuBridge?.isStandalone?.();
+    if (next) {
+      stopFrontCamera();
+      try { window.XiaoJuBridge?.haptic?.('medium'); } catch (_) {}
+      if (isPaired) {
+        faceDownPausedMedia = false;
+        faceDownMutedVol = false;
+        if (M && M.state === 'playing' && M.media_kind !== 'none') {
+          faceDownPausedMedia = true;
+          sendMusicCmd('pause');
+        }
+        if (!sysVol.muted) {
+          faceDownMutedVol = true;
+          sendSystemVolume({ muted: true }, sysVol.volume, true);
+        }
+      }
+    } else {
+      try { window.XiaoJuBridge?.haptic?.('light'); } catch (_) {}
+      eyeWelcomeUntil = performance.now() + 900;
+      if (isPaired) {
+        if (faceDownMutedVol) {
+          faceDownMutedVol = false;
+          sendSystemVolume({ muted: false }, sysVol.volume, false);
+        }
+        if (faceDownPausedMedia) {
+          faceDownPausedMedia = false;
+          sendMusicCmd('play');
+        }
+      }
+    }
   }
 };
+window.onMotionFaceDown = window.onFaceDownChange;
 function sleepToEyes() { triggerCloseSequence(); }
 
 const ptr = { down: false, x: 0, y: 0, startX: 0, startY: 0 };
@@ -3546,11 +5096,12 @@ let eyeDragMode = '';
 let eyePatUntil = 0, eyePatScore = 0, lastPatX = 0, lastPatEventAt = 0;
 const patParticles = [];
 let eyeTappedPomo = false;
-let volDragStartY = 0, volDragStartVal = 50;
+let volDragStartY = 0, volDragStartVal = 50, volLastHapticStep = 10, volDragDirty = false;
 function isEyesInteractive() {
   const now = performance.now();
   return scene === 'eyes'
     && !hydrateActive
+    && !holidayOverlay.active
     && !isMusicStageActive()
     && !isVideoStageActive()
     && !isOnAirStageActive()
@@ -3558,19 +5109,41 @@ function isEyesInteractive() {
     && !(P.approval && P.approval.id)
     && now >= eyeBlackoutUntil;
 }
+function isInRect(r, x, y) {
+  return !!r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
 function onDown(x, y) {
+  bumpLocalWake(60000);
+  if (motionFaceDown) motionFaceDown = false;
+  if (window.XiaoJuBridge?.isStandalone?.()) {
+    P.deep_sleep = false;
+    P.screen_locked = false;
+    P.present = true;
+  }
   ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
   eyeTappedEye = false;
   eyeTappedPomo = false;
   eyeDragMode = '';
-  // 右侧边缘（x > 82% 宽度）上下滑动直接调节电脑系统音量
-  if (x > W * 0.82 && !hydrateActive) {
-    eyeDragMode = 'volume';
-    volDragStartY = y;
-    volDragStartVal = sysVol.volume;
+  if (hydrateActive || holidayOverlay.active || (P.approval && P.approval.id)) {
     return;
   }
+  // 右侧边缘（自适应宽度并避开安全区）上下滑动直接调节电脑系统音量（仅合体/桌面模式）
+  if (!window.XiaoJuBridge?.isStandalone?.()) {
+    const volZoneW = Math.min(130, Math.max(72, W * 0.16));
+    if (x > W - volZoneW - SAFE_INSET.right) {
+      eyeDragMode = 'volume';
+      volDragStartY = y;
+      volDragStartVal = sysVol.volume;
+      volLastHapticStep = Math.floor(sysVol.volume / 5);
+      volDragDirty = false;
+      return;
+    }
+  }
   if (isEyesInteractive()) {
+    const now = performance.now();
+    if (isInRect(holidayHit, x, y) || isInRect(followupBtn, x, y) || isInRect(dispatchPillRect, x, y) || isInRect(dispatchCloseRect, x, y) || (now < sysVol.showUntil && isInRect(sysVol.hit, x, y))) {
+      return;
+    }
     if (isPomoActive()) {
       const g = getPomoClockGeom();
       if (Math.hypot(x - g.px, y - g.py) <= g.pr + g.bezel + 22) {
@@ -3596,11 +5169,18 @@ function onMove(x, y) {
     if (Math.abs(dy) > 10) {
       const target = Math.max(0, Math.min(100, Math.round(volDragStartVal + (dy / Math.max(140, H * 0.55)) * 100)));
       const now = performance.now();
+      const step = Math.floor(target / 5);
+      if (step !== volLastHapticStep) {
+        volLastHapticStep = step;
+        try { window.XiaoJuBridge?.haptic?.('light'); } catch (_) {}
+      }
       sysVol.volume = target;
       sysVol.muted = target === 0;
       sysVol.showUntil = now + 2600;
+      volDragDirty = true;
       if (now - lastVolPostAt > 120) {
         lastVolPostAt = now;
+        volDragDirty = false;
         sendSystemVolume({ volume: target }, target, target === 0);
       }
     }
@@ -3637,7 +5217,16 @@ function onMove(x, y) {
 function onUp(x, y) {
   if (!ptr.down) return;
   ptr.down = false;
+  const prevDragMode = eyeDragMode;
   eyeDragMode = '';
+  if (prevDragMode === 'volume' && volDragDirty) {
+    volDragDirty = false;
+    sendSystemVolume({ volume: sysVol.volume }, sysVol.volume, sysVol.volume === 0);
+  }
+  if (prevDragMode === 'pat' && eyePatScore > 34) {
+    eyePatScore = 0;
+    return;
+  }
   const dx = x - ptr.startX, dy = y - ptr.startY;
   if (Math.abs(dx) < 24 && Math.abs(dy) < 24) {
     const now = performance.now();
@@ -3658,10 +5247,62 @@ function onUp(x, y) {
       }
       return;
     }
+    if (nodeAlertRect) {
+      const r = nodeAlertRect;
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        dismissedAlertSig = Array.isArray(D.alerts) ? D.alerts.join('|') : '__dismissed__';
+        D.alerts = [];
+        nodeAlertBanner = { text: '', until: 0 };
+        nodeAlertRect = null;
+        try { window.XiaoJuBridge?.haptic?.('light'); } catch (_) {}
+        return;
+      }
+    }
+    if (dashboardCardRect && P.dashboard_card && P.dashboard_card.id) {
+      const r = dashboardCardRect;
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+        P.dashboard_card = null;
+        dashboardCardRect = null;
+        fetch('/api/dashboard_card', { method: 'DELETE' }).catch(() => {});
+        try { window.XiaoJuBridge?.haptic?.('light'); } catch (_) {}
+        return;
+      }
+    }
+    if (holidayOverlay.active) {
+      const closeBtn = holidayOverlay.closeRect;
+      const hitClose = closeBtn && x >= closeBtn.x && x <= closeBtn.x + closeBtn.w && y >= closeBtn.y && y <= closeBtn.y + closeBtn.h;
+      if (hitClose) {
+        holidayOverlay.active = false;
+        eyeWelcomeUntil = now + 900;
+      } else {
+        spawnHolidayBurst(x, y, holidayOverlay.id, 18);
+        try { window.XiaoJuNative?.haptic?.('light'); } catch (_) {}
+      }
+      return;
+    }
+    if (dispatchCloseRect && P.active_dispatch && P.active_dispatch.id && isInRect(dispatchCloseRect, x, y)) {
+      const cancelId = P.active_dispatch.id;
+      P.active_dispatch = null;
+      dispatchPillRect = null;
+      dispatchCloseRect = null;
+      fetch('/api/dispatch/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: cancelId }),
+      }).catch(() => {});
+      try { window.XiaoJuBridge?.haptic?.('medium'); } catch (_) {}
+      return;
+    }
     if (followupBtn && x >= followupBtn.x && x <= followupBtn.x + followupBtn.w && y >= followupBtn.y && y <= followupBtn.y + followupBtn.h) {
       P.followup_hint = null;
       followupBtn = null;
       sendPetEvent('agent_followup', 1);
+      return;
+    }
+    if (ambientNoticeState.hitRect && ambientNoticeState.active &&
+        x >= ambientNoticeState.hitRect.x && x <= ambientNoticeState.hitRect.x + ambientNoticeState.hitRect.w &&
+        y >= ambientNoticeState.hitRect.y && y <= ambientNoticeState.hitRect.y + ambientNoticeState.hitRect.h) {
+      handleAmbientNoticeClick();
       return;
     }
     if (sysVol.hit && performance.now() < sysVol.showUntil &&
@@ -3671,13 +5312,17 @@ function onUp(x, y) {
       return;
     }
     if (hydrateActive) {
-      // 点一下屏幕关闭喝水提醒
+      // 点一下屏幕关闭喝水提醒并记录按时喝水亲密度
       hydrateActive = false;
+      sendPetEvent('hydrate_done', 1);
+      return;
+    }
+    if (isOnAirStageActive()) {
       return;
     }
     if (isVideoStageActive()) {
       // 拍一下老电视：物理抖动 + 小仙人掌晃动 + 瞬间修好信号雪花！
-      slapCrtTv(now);
+      slapCrtTv(performance.now());
       return;
     }
     if (isMusicStageActive()) {
@@ -3696,8 +5341,18 @@ function onUp(x, y) {
       if (now < eyeBlackoutUntil) {
         return;
       }
+      if (isVoiceStageActive(now) || (window._xjSheetClosedAt && now - window._xjSheetClosedAt < 450)) {
+        return;
+      }
+      if (holidayHit && x >= holidayHit.x && x <= holidayHit.x + holidayHit.w && y >= holidayHit.y && y <= holidayHit.y + holidayHit.h) {
+        openHolidayEasterEgg(holidayHit.id, now);
+        return;
+      }
       if (isPomoActive() && eyeTappedPomo) {
         triggerPomoPeek(now);
+        return;
+      }
+      if (tryCatchFirefly(x, y, now)) {
         return;
       }
       if (isDouble) {
@@ -3712,24 +5367,32 @@ function onUp(x, y) {
       lastInteract = now;
       if (isDouble) {
         triggerCloseSequence();
-      } else if (x < W * 0.48) {
-        const s = Math.max(4, Math.floor(Math.min(W / 135, H / 64)));
-        const gy = Math.floor(H * 0.75);
-        const catX = Math.floor(W * 0.30 + catJumpX);
-        if (Math.abs(x - (catX + s * 2)) < s * 5.5 && y > gy + catJumpY - s * 11.5 && y < gy + catJumpY + s * 2) {
-          pokePixelCat(x);
-        } else {
-          petPixelCat();
-        }
       } else {
-        panelPage = (panelPage + 1) % 3;
-        lastPageFlip = now;
+        const CAMP_W = 850, CAMP_H = 393;
+        const campScale = Math.min(W / CAMP_W, H / CAMP_H) || 1;
+        const campOffX = (W - CAMP_W * campScale) * 0.5;
+        const campOffY = (H - CAMP_H * campScale) * 0.5;
+        const cx = (x - campOffX) / campScale;
+        const cy = (y - campOffY) / campScale;
+        if (cx < CAMP_W * 0.48) {
+          const s = Math.max(4, Math.floor(Math.min(CAMP_W / 135, CAMP_H / 64)));
+          const gy = Math.floor(CAMP_H * 0.75);
+          const catX = Math.floor(CAMP_W * 0.30 + catJumpX);
+          if (Math.abs(cx - (catX + s * 2)) < s * 5.5 && cy > gy + catJumpY - s * 11.5 && cy < gy + catJumpY + s * 2) {
+            pokePixelCat(cx);
+          } else {
+            petPixelCat();
+          }
+        } else {
+          panelPage = (panelPage + 1) % getCampPageCount();
+          lastPageFlip = now;
+        }
       }
     }
   } else if (Math.abs(dx) > 90 && Math.abs(dx) > Math.abs(dy) * 1.4) {
     if (isVideoStageActive()) {
       // 拍一下老电视：物理抖动 + 小仙人掌晃动 + 瞬间修好信号雪花！
-      slapCrtTv(now);
+      slapCrtTv(performance.now());
       return;
     }
     if (isMusicStageActive()) {
@@ -3746,6 +5409,8 @@ let seenTouch = false;
 canvas.addEventListener('touchstart', e => { seenTouch = true; const t = e.touches[0]; onDown(...mapPt(t.clientX, t.clientY)); }, { passive: true });
 canvas.addEventListener('touchmove', e => { const t = e.touches[0]; onMove(...mapPt(t.clientX, t.clientY)); }, { passive: true });
 canvas.addEventListener('touchend', e => { const t = e.changedTouches[0]; onUp(...mapPt(t.clientX, t.clientY)); }, { passive: true });
+canvas.addEventListener('touchcancel', () => { ptr.down = false; eyeDragMode = ''; }, { passive: true });
+window.addEventListener('blur', () => { ptr.down = false; eyeDragMode = ''; });
 canvas.addEventListener('mousedown', e => { if (!seenTouch) onDown(...mapPt(e.clientX, e.clientY)); });
 canvas.addEventListener('mousemove', e => { if (!seenTouch) onMove(...mapPt(e.clientX, e.clientY)); });
 canvas.addEventListener('mouseup', e => { if (!seenTouch) onUp(...mapPt(e.clientX, e.clientY)); });
@@ -3776,18 +5441,114 @@ function roundRect(x, y, w, h, r) {
 // 锁屏待机态：纯粹发光电子猫眼
 // =========================================================================
 let eyeLookX = 0, eyeLookY = 0, eyeTgtX = 0, eyeTgtY = 0, eyeNextLook = 0;
+const forceFirefly = params.get('firefly') === '1';
+const fireflies = [];
+const fireflySparks = [];
+let nextFireflyAt = forceFirefly ? 0 : (performance.now() + 28000 + Math.random() * 18000);
+function spawnFireflies(t) {
+  const count = Math.random() < 0.45 ? 2 : 1;
+  for (let i = 0; i < count; i++) {
+    const fromLeft = Math.random() < 0.5;
+    const baseY = H * (0.20 + Math.random() * 0.56);
+    fireflies.push({
+      x: fromLeft ? -14 : (W + 14),
+      y: baseY,
+      baseY,
+      vx: (fromLeft ? 1 : -1) * (0.48 + Math.random() * 0.36),
+      amp: 16 + Math.random() * 22,
+      freq: 0.0014 + Math.random() * 0.0012,
+      ph: Math.random() * Math.PI * 2,
+      col: i === 0 ? '#fde047' : '#bef264',
+      bornAt: t,
+      until: t + 14000 + Math.random() * 5000,
+    });
+  }
+  nextFireflyAt = t + (forceFirefly ? 16000 : (75000 + Math.random() * 40000));
+}
+function tryCatchFirefly(x, y, now) {
+  for (let i = fireflies.length - 1; i >= 0; i--) {
+    const f = fireflies[i];
+    if (Math.hypot(x - f.x, y - f.y) <= 40) {
+      fireflies.splice(i, 1);
+      for (let k = 0; k < 10; k++) {
+        const ang = (Math.PI * 2 * k) / 10 + (Math.random() - 0.5) * 0.4;
+        const spd = 1.1 + Math.random() * 1.6;
+        fireflySparks.push({
+          x: f.x,
+          y: f.y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          r: 1.8 + Math.random() * 1.6,
+          col: f.col,
+          until: now + 680 + Math.random() * 240,
+        });
+      }
+      eyeWelcomeUntil = now + 1200;
+      try { window.XiaoJuBridge?.haptic?.('light'); } catch (_) {}
+      sendPetEvent('catch_firefly', 1);
+      return true;
+    }
+  }
+  return false;
+}
+const desktopInt = {
+  cursor_x: 0,
+  cursor_y: 0,
+  cursor_active: false,
+  typing_intensity: 0,
+  typing_pulse: 0,
+  thinking_pause: false,
+  lastAt: 0,
+  lastTypingAt: 0,
+  nodImpulse: 0,
+  sparks: [],
+};
+window.onDesktopInteractionUpdate = function (d) {
+  if (!d || typeof d !== 'object') return;
+  const now = performance.now();
+  if (typeof d.cursor_x === 'number') desktopInt.cursor_x = Math.max(-1, Math.min(1, d.cursor_x));
+  if (typeof d.cursor_y === 'number') desktopInt.cursor_y = Math.max(-1, Math.min(1, d.cursor_y));
+  desktopInt.cursor_active = !!d.cursor_active;
+  const nextTyping = typeof d.typing_intensity === 'number' ? Math.max(0, Math.min(1, d.typing_intensity)) : 0;
+  const nextPulse = typeof d.typing_pulse === 'number' ? d.typing_pulse : desktopInt.typing_pulse;
+  if (nextPulse !== desktopInt.typing_pulse && nextTyping >= 0.14) {
+    desktopInt.lastTypingAt = now;
+    desktopInt.nodImpulse = Math.min(1.0, desktopInt.nodImpulse + 0.58);
+    if (nextTyping >= 0.52 && desktopInt.sparks.length < 6 && Math.random() < 0.42) {
+      desktopInt.sparks.push({
+        ox: (Math.random() - 0.5) * 210,
+        oy: -10 - Math.random() * 18,
+        vy: -0.75 - Math.random() * 0.65,
+        vx: (Math.random() - 0.5) * 0.45,
+        ch: Math.random() < 0.68 ? '✦' : '⚡',
+        until: now + 950,
+      });
+    }
+  }
+  desktopInt.typing_intensity = nextTyping;
+  desktopInt.typing_pulse = nextPulse;
+  desktopInt.thinking_pause = !!d.thinking_pause;
+  desktopInt.lastAt = now;
+};
 let eyeBlinkAt = 0, eyeNextBlink = 2200, eyeMood = 'idle', eyeMoodUntil = 0;
 let eyeDodgeX = 0, eyeDodgeY = 0, eyeDodgeTgtX = 0, eyeDodgeTgtY = 0;
 let eyePokeSide = 0, eyePokeUntil = 0, eyePokeCount = 0, eyeLastPokeAt = 0, eyeTappedEye = false;
 let eyeBlackoutStart = 0, eyeBlackoutUntil = 0;
 let eyeNextYawnAt = 16000, eyeYawnUntil = 0, lastLateVoiceAt = 0;
-let eyeMouse = { active: false, state: 'scurry', x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, dir: 1, ph: 0, until: 0, nextAt: 4500, coolUntil: 0, alertUntil: 0, nextMoveAt: 0, orbitDir: 1, gazeLagX: 0, gazeLagY: 0 };
+let eyeMouse = { active: false, state: 'scurry', x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, dir: 1, ph: 0, until: 0, nextAt: performance.now() + 45000 + Math.random() * 20000, coolUntil: 0, alertUntil: 0, nextMoveAt: 0, orbitDir: 1, gazeLagX: 0, gazeLagY: 0 };
+let eyeIdleSince = 0, eyeLastFrameAt = 0;
 let lastPetVoiceAt = 0;
 
 function sendPetEvent(ev, cnt = 1) {
   const now = performance.now();
   if (now - lastPetVoiceAt < 450) return;
   lastPetVoiceAt = now;
+  if (window.XiaoJuNative && window.XiaoJuBridge?.getMode?.() === 'standalone') {
+    window.XiaoJuBridge.playPetSound(ev, cnt);
+    if (ev === 'poke_eye' || ev === 'poke_cat') window.XiaoJuBridge.haptic('light');
+    window.recordStandaloneBondAction?.(ev, cnt);
+    return;
+  }
   fetch('/api/pet_event', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -3798,14 +5559,13 @@ function sendPetEvent(ev, cnt = 1) {
 function checkEyePoke(px, py, isPress) {
   const now = performance.now();
   if (now < eyeBlackoutUntil) return true;
-  const ew = Math.min(W * 0.175, 152);
-  const eh = Math.min(H * 0.42, 168);
+  const { ew, eh } = getBaseEyeSize(false);
   const gap = ew * 1.48;
   const eyC = H * 0.5 + eyeLookY + eyeDodgeY;
   const exL = W * 0.5 - gap * 0.56 + eyeLookX + eyeDodgeX;
   const exR = W * 0.5 + gap * 0.56 + eyeLookX + eyeDodgeX;
-  const hitL = Math.abs(px - exL) < ew * 0.78 && Math.abs(py - eyC) < eh * 0.78;
-  const hitR = Math.abs(px - exR) < ew * 0.78 && Math.abs(py - eyC) < eh * 0.78;
+  const hitL = Math.abs(px - exL) < ew * 0.52 && Math.abs(py - eyC) < eh * 0.52;
+  const hitR = Math.abs(px - exR) < ew * 0.52 && Math.abs(py - eyC) < eh * 0.52;
   if (!hitL && !hitR) return false;
   const side = (hitL && hitR) ? (Math.abs(px - exL) <= Math.abs(px - exR) ? -1 : 1) : (hitL ? -1 : 1);
   const exHit = side < 0 ? exL : exR;
@@ -3989,9 +5749,23 @@ function drawEyesLockscreen(t, alpha) {
   const pomo = getActivePomo();
   const pomoActive = !!pomo;
   updatePomoPeek(t, pomo);
-  // 待机小老鼠：与猫眼真正的“你追我赶”（专注番茄钟、高负载忙活或前台专注场景期间不出来打扰）
-  if (!away && !poked && !protesting && !laserActive && !camStream && !welcome && !pomoActive && !workingBusy && !fgFocused) {
-    if (!eyeMouse.active && t > eyeMouse.nextAt) {
+  // 待机小老鼠：需在大眼睛纯待机状态连续空闲至少 45~70 秒（真正无聊一会儿）才出现，
+  // 刚从 AR 眼镜 / 音乐 / 视频 / 营地 / 交互切回时自动重置空闲计时，绝不立刻弹出。
+  const canIdleForMouse = !away && !poked && !protesting && !laserActive && !camStream
+    && !welcome && !pomoActive && !workingBusy && !fgFocused && !holidayOverlay.active && !ptr.down;
+  if (!canIdleForMouse || (eyeLastFrameAt > 0 && t - eyeLastFrameAt > 800)) {
+    eyeIdleSince = t;
+    if (!eyeMouse.active) {
+      const minWait = t + 45000 + Math.random() * 25000;
+      if (eyeMouse.nextAt < minWait) eyeMouse.nextAt = minWait;
+    }
+  } else if (eyeIdleSince === 0) {
+    eyeIdleSince = t;
+  }
+  eyeLastFrameAt = t;
+
+  if (canIdleForMouse) {
+    if (!eyeMouse.active && t > eyeMouse.nextAt && (t - eyeIdleSince) >= 45000) {
       const fromLeft = Math.random() < 0.5;
       const topSide = Math.random() < 0.5;
       const sx = fromLeft ? 28 : (W - 28);
@@ -4109,10 +5883,53 @@ function drawEyesLockscreen(t, alpha) {
         eyeBlinkAt = t;
       }
     }
-  } else if (laserActive || poked || pomoActive || workingBusy) {
+  } else if (!ptr.down || t >= eyeMouse.until) {
     eyeMouse.active = false;
   }
   const mouseActive = eyeMouse.active;
+  const desktopIntFresh = sensingCfg.cursor_gaze && !window.XiaoJuBridge?.isStandalone?.()
+    && desktopInt.lastAt > 0 && (t - desktopInt.lastAt) < 4000;
+  const cursorGazeActive = desktopIntFresh && desktopInt.cursor_active
+    && !away && !poked && !protesting && !approvalActive && !pomoActive;
+  const typingIntensity = (desktopIntFresh && !away && !poked && !protesting && !approvalActive)
+    ? desktopInt.typing_intensity
+    : 0;
+  const thinkingPause = desktopIntFresh && desktopInt.thinking_pause
+    && !away && !poked && !protesting && !approvalActive && !workingBusy && !talking && !welcome && !camStream;
+  desktopInt.nodImpulse *= 0.84;
+  if (desktopInt.nodImpulse < 0.01) desktopInt.nodImpulse = 0;
+  const typingNodY = typingIntensity > 0.12
+    ? desktopInt.nodImpulse * 6.5 * Math.min(1, typingIntensity + 0.35)
+    : 0;
+
+  const canIdleForFirefly = (forceFirefly && !away && !poked && !protesting && !approvalActive && !pomoActive)
+    || (canIdleForMouse && !eyeMouse.active);
+  if (canIdleForFirefly) {
+    if (fireflies.length === 0 && t >= nextFireflyAt && (forceFirefly || (t - eyeIdleSince) >= 24000)) {
+      spawnFireflies(t);
+    }
+  } else if (fireflies.length > 0) {
+    fireflies.length = 0;
+  }
+  let targetFirefly = null;
+  let bestFfDist = Infinity;
+  for (let i = fireflies.length - 1; i >= 0; i--) {
+    const f = fireflies[i];
+    f.x += f.vx;
+    f.y = Math.max(28, Math.min(H - 28, f.baseY + Math.sin(t * f.freq + f.ph) * f.amp));
+    if (t >= f.until || f.x < -30 || f.x > W + 30) {
+      fireflies.splice(i, 1);
+      continue;
+    }
+    const d = Math.hypot(f.x - W * 0.5, f.y - H * 0.5);
+    if (d < bestFfDist) {
+      bestFfDist = d;
+      targetFirefly = f;
+    }
+  }
+
+  const nativeFaceActive = nativeFace.hasFace && (t - nativeFace.lastAt) < 1200
+    && !away && !poked && !protesting && !approvalActive && !pomoActive;
   if (laserActive) {
     eyeTgtX = Math.max(-maxLookX * 0.65, Math.min(maxLookX * 0.65, (ptr.x - W * 0.5) * 0.36));
     eyeTgtY = Math.max(-maxLookY * 0.65, Math.min(maxLookY * 0.65, (ptr.y - H * 0.5) * 0.32));
@@ -4120,23 +5937,52 @@ function drawEyesLockscreen(t, alpha) {
     // 猫眼盯着滞后的追逐目标，形成你追我赶的追焦拉扯感
     eyeTgtX = Math.max(-maxLookX * 0.88, Math.min(maxLookX * 0.88, (eyeMouse.gazeLagX - W * 0.5) * 0.45));
     eyeTgtY = Math.max(-maxLookY * 0.88, Math.min(maxLookY * 0.88, (eyeMouse.gazeLagY - H * 0.5) * 0.45));
+  } else if (nativeFaceActive) {
+    // 7B: 端侧原生硬件人脸精准对视（Camera2 ISP / Apple Vision，纯本地不上云）
+    eyeTgtX = nativeFace.x * maxLookX * 0.92;
+    eyeTgtY = nativeFace.y * maxLookY * 0.82;
   } else if (camStream && camHasTarget) {
     // 前置摄像头按需开启中：大幅度死死盯住你的脸！
     eyeTgtX = Math.max(-maxLookX, Math.min(maxLookX, camTrackX * 1.25));
     eyeTgtY = Math.max(-maxLookY, Math.min(maxLookY, camTrackY * 1.25));
   } else if (away) {
     eyeTgtX = 0; eyeTgtY = 12;
+  } else if (cursorGazeActive) {
+    // 跨屏眼神追踪电脑鼠标：常规态大幅自然追随，戴 VR/道具态克制微追随
+    const gxScale = (workingBusy || fgProp) ? 0.28 : 0.85;
+    const gyScale = (workingBusy || fgProp) ? 0.22 : 0.78;
+    eyeTgtX = desktopInt.cursor_x * maxLookX * gxScale;
+    eyeTgtY = desktopInt.cursor_y * maxLookY * gyScale;
+  } else if (targetFirefly) {
+    // 闲暇萤火虫：猫眼温柔跟随发光萤火虫转动
+    eyeTgtX = Math.max(-maxLookX * 0.75, Math.min(maxLookX * 0.75, (targetFirefly.x - W * 0.5) * 0.42));
+    eyeTgtY = Math.max(-maxLookY * 0.70, Math.min(maxLookY * 0.70, (targetFirefly.y - H * 0.5) * 0.38));
   } else if ((workingBusy || fgProp) && t > eyeNextLook) {
     // 戴 VR 专注干活或佩戴专属场景道具：居中稳重，仅在极小范围内缓慢阅读/操作微扫视
     eyeTgtX = (Math.random() * 2 - 1) * maxLookX * 0.12;
     eyeTgtY = (Math.random() * 2 - 1) * maxLookY * 0.08;
     eyeNextLook = t + 2200 + Math.random() * 1800;
+  } else if (!workingBusy && !fgProp && !pomoActive && !holidayOverlay.active && getActiveHolidayId()) {
+    // 节日彩蛋期间，小橘子每隔 10~15 秒会好奇地瞥一眼左下角节日图标
+    if (t < holidayGlance.until) {
+      eyeTgtX = -maxLookX * 0.86;
+      eyeTgtY = maxLookY * 0.72;
+    } else if (t > holidayGlance.nextAt) {
+      holidayGlance.until = t + 2200;
+      holidayGlance.nextAt = t + 11000 + Math.random() * 5000;
+      eyeTgtX = -maxLookX * 0.86;
+      eyeTgtY = maxLookY * 0.72;
+    } else if (t > eyeNextLook) {
+      eyeTgtX = (Math.random() * 2 - 1) * maxLookX;
+      eyeTgtY = (Math.random() * 2 - 1) * maxLookY;
+      eyeNextLook = t + 1800 + Math.random() * 3200;
+    }
   } else if (t > eyeNextLook) {
     eyeTgtX = (Math.random() * 2 - 1) * maxLookX;
     eyeTgtY = (Math.random() * 2 - 1) * maxLookY;
     eyeNextLook = t + 1800 + Math.random() * 3200;
   }
-  if ((workingBusy || fgProp) && !laserActive) {
+  if ((workingBusy || fgProp) && !laserActive && !cursorGazeActive) {
     eyeTgtX = Math.max(-maxLookX * 0.14, Math.min(maxLookX * 0.14, eyeTgtX));
     eyeTgtY = Math.max(-maxLookY * 0.10, Math.min(maxLookY * 0.10, eyeTgtY));
   }
@@ -4151,7 +5997,7 @@ function drawEyesLockscreen(t, alpha) {
     const tiltAddY = (motionEnabled && !laserActive && !mouseActive && !camStream) ? motionTiltY * maxLookY * 0.36 : 0;
     const jitterX = shakeDizzy ? Math.sin(t * 0.045) * 14 : 0;
     const jitterY = shakeDizzy ? Math.cos(t * 0.038) * 9 : 0;
-    const lookSpd = camStream ? 0.22 : (ptr.down ? 0.28 : (workingBusy ? 0.045 : 0.065));
+    const lookSpd = (camStream || nativeFaceActive) ? 0.22 : (ptr.down ? 0.28 : (cursorGazeActive ? 0.14 : (workingBusy ? 0.045 : 0.065)));
     eyeLookX += (eyeTgtX + tiltAddX + jitterX - eyeLookX) * lookSpd;
     eyeLookY += (eyeTgtY + tiltAddY + jitterY - eyeLookY) * lookSpd;
   }
@@ -4163,8 +6009,8 @@ function drawEyesLockscreen(t, alpha) {
 
   const severe = !D.netOk || !D.pve.ok || !D.svcOk;
   const warn = D.alerts.length > 0;
-  const shaken = motionEnabled && t < motionShakeUntil;
-  const annoyed = (shaken || (poked && eyePokeCount >= 3)) && !severe && !welcome;
+  const shaken = motionEnabled && t < motionShakeUntil && !severe && !welcome;
+  const annoyed = (poked && eyePokeCount >= 3) && !severe && !welcome && !shaken;
   const chargingGlow = powerNet.has_battery && t < powerNet.chargeFlashUntil && !severe && !annoyed;
   const lowBattTired = isLowBatteryNow() && !severe && !annoyed && !workingBusy && !welcome;
   const nightAmber = (lateNight || fgProp === 'reading' || lowBattTired || (focusMode.active && focusMode.mode === 'sleep')) && !severe && !annoyed && !workingBusy && !welcome;
@@ -4172,11 +6018,12 @@ function drawEyesLockscreen(t, alpha) {
   const gradEnd = severe ? '#aa1111' : (warn ? '#b35c00' : (nightAmber ? '#92400e' : activeTheme.deep));
   const hudLogActive = workingBusy && !approvalActive && arHudLogs.length > 0 && (t - arHudLastAt) < 22000;
   const cx = W * 0.5;
-  const cy = approvalActive ? H * 0.46 : (fgProp === 'gaming' ? H * 0.36 : (fgProp === 'creative' ? H * 0.38 : H * 0.5));
+  const cy = approvalActive ? H * 0.46 : (fgProp === 'gaming' ? H * 0.36 : (fgProp === 'creative' ? H * 0.38 : (fgProp === 'reading' ? H * 0.45 : (workingBusy ? H * 0.59 : H * 0.5))));
   const talkBoost = (!approvalActive && talking) ? Math.min(0.16, Math.max(0.03, (P.sound_db + 45) / 160)) : 0;
   const propScale = fgProp ? 0.84 : 1.0;
-  const ew = (approvalActive ? Math.min(W * 0.115, 108) : Math.min(W * 0.175, 152)) * (1 + talkBoost) * propScale;
-  const eh = (approvalActive ? Math.min(H * 0.36, 136) : Math.min(H * 0.42, 168)) * (1 + talkBoost) * propScale;
+  const { ew: _baseEw, eh: _baseEh } = getBaseEyeSize(approvalActive);
+  const ew = _baseEw * (1 + talkBoost) * propScale;
+  const eh = _baseEh * (1 + talkBoost) * propScale;
   const gap = ew * 1.48;
   const driftScale = approvalActive ? 0 : (workingBusy || fgProp ? 0.32 : 1.0);
   const driftX = driftScale === 0 ? 0 : (Math.sin(t * 0.00018) * 18 * driftScale + (patting ? Math.sin(t * 0.085) * 1.4 : 0));
@@ -4185,6 +6032,40 @@ function drawEyesLockscreen(t, alpha) {
   ctx.save();
   ctx.globalAlpha = alpha;
   if (!pomoActive) {
+  // 深夜过点（23:30~05:00）：极简纯黑星空 + 3D 真实月相月亮（置于最底层，在眼睛下方）
+  if (lateNight && !away && !protesting) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    const starCoords = [[0.26, 0.09, 1.4], [0.38, 0.15, 1.1], [0.52, 0.07, 1.6], [0.66, 0.11, 1.2], [0.79, 0.16, 1.5], [0.89, 0.10, 1.1], [0.85, 0.28, 1.3]];
+    starCoords.forEach(([sx, sy, sr], idx) => {
+      const tw = 0.20 + 0.45 * (0.5 + 0.5 * Math.sin(t * 0.0022 + idx * 1.7));
+      ctx.fillStyle = `rgba(226, 232, 240, ${tw.toFixed(2)})`;
+      const px = W * sx + driftX * 0.22;
+      const py = H * sy + driftY * 0.18;
+      ctx.beginPath(); ctx.arc(px, py, sr, 0, Math.PI * 2); ctx.fill();
+    });
+
+    const mr = Math.round(Math.max(28, Math.min(38, H * 0.096)));
+    const mx = Math.max(mr + 24 + SAFE_INSET.left, W * 0.13) + driftX * 0.25;
+    const my = Math.max(mr + 20, H * 0.21) + driftY * 0.18;
+    const synodic = 29.53058867;
+    const refNewMoon = Date.UTC(2000, 0, 6, 18, 14, 0);
+    const moonPhase = ((((Date.now() - refNewMoon) / 86400000) % synodic) + synodic) % synodic / synodic;
+    const illum = 0.5 * (1 - Math.cos(moonPhase * Math.PI * 2));
+
+    const glowA = 0.06 + 0.14 * illum;
+    const mGlow = ctx.createRadialGradient(mx, my, mr * 0.55, mx, my, mr * 2.3);
+    mGlow.addColorStop(0, `rgba(226, 232, 240, ${glowA.toFixed(3)})`);
+    mGlow.addColorStop(0.5, `rgba(186, 206, 235, ${(glowA * 0.35).toFixed(3)})`);
+    mGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = mGlow;
+    ctx.beginPath(); ctx.arc(mx, my, mr * 2.3, 0, Math.PI * 2); ctx.fill();
+
+    const moonC = getPhotorealMoonCanvas(mr, moonPhase);
+    ctx.drawImage(moonC, Math.round(mx - moonC.width / 2), Math.round(my - moonC.height / 2));
+    ctx.restore();
+  }
   [-1, 1].forEach(side => {
     const normX = laserActive
       ? Math.max(-1, Math.min(1, (ptr.x - W * 0.5) / (W * 0.42)))
@@ -4195,8 +6076,15 @@ function drawEyesLockscreen(t, alpha) {
     // 3D 侧视透视：往哪边看，那一侧眼睛略微收窄，另一侧略微放大
     const persp = 1 - side * normX * 0.12;
     const ex = cx + side * gap * 0.56 + eyeLookX + eyeDodgeX + driftX;
-    const ey = cy + eyeLookY + eyeDodgeY + driftY;
+    const ey = cy + eyeLookY + eyeDodgeY + driftY + typingNodY;
     let w = ew * persp, h = eh * blink * (1 - Math.abs(normX) * 0.06);
+    if (nativeFaceActive && nativeFace.size >= 0.42 && !away && !poked && !yawning) {
+      // 凑近对视时微微睁大眼，增加生命感
+      w *= 1.05;
+      h *= 1.09;
+    } else if (typingIntensity >= 0.55 && !away && !poked && !yawning) {
+      h *= (1 + (typingIntensity - 0.55) * 0.14);
+    }
     if (away) h *= 0.24;
     else if (poked) h *= 0.78;
     else if (yawning) h *= 0.16;
@@ -4207,10 +6095,11 @@ function drawEyesLockscreen(t, alpha) {
     else if (lowBattTired) h *= 0.48;
     else if (lateNight) h *= 0.44;
     else if (tired90) h *= 0.56;
+    else if (thinkingPause) h *= (side === -1 ? 1.12 : 0.78);
     else if (eyeMood === 'curious' && !talking && !welcome && !camStream) h *= (side === -1 ? 1.12 : 0.78);
     else if (eyeMood === 'sleepy' && !talking && !welcome && !camStream) h *= 0.45;
 
-    ctx.shadowColor = baseCol; ctx.shadowBlur = talking ? 42 : 32;
+    ctx.shadowColor = baseCol; ctx.shadowBlur = (talking ? 42 : 32) + typingIntensity * 12;
     if (!D.netOk || !D.pve.ok) {
       ctx.strokeStyle = baseCol; ctx.lineWidth = 14; ctx.lineCap = 'round';
       const s = ew * 0.34;
@@ -4238,6 +6127,31 @@ function drawEyesLockscreen(t, alpha) {
       ctx.beginPath();
       ctx.ellipse(ex + side * ew * 0.16, ey + eh * 0.24, ew * 0.24, 10, 0, 0, Math.PI * 2);
       ctx.fill();
+    } else if (shaken) {
+      // 摇晃晕眩：左右反向旋转的蚊香圈圈眼！
+      const maxR = Math.min(w, h) * 0.44;
+      const rot = t * 0.011 * side;
+      ctx.save();
+      ctx.translate(ex, ey);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.shadowColor = '#fbbf24';
+      ctx.shadowBlur = 18;
+      ctx.lineWidth = Math.max(5, maxR * 0.13);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      const turns = 2.6;
+      const steps = 64;
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const ang = rot + frac * Math.PI * 2 * turns * side;
+        const rr = frac * maxR;
+        const px = Math.cos(ang) * rr;
+        const py = Math.sin(ang) * rr;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
     } else if (welcome) {
       // 欢迎回到桌面：开心弯弯月牙眼 ^ ^
       ctx.strokeStyle = baseCol; ctx.lineWidth = 16; ctx.lineCap = 'round';
@@ -4291,7 +6205,29 @@ function drawEyesLockscreen(t, alpha) {
     }
   });
 
-  if (annoyed || protesting) {
+  if (shaken) {
+    // 头顶绕圈晕眩小星星 + 「好晕呀…」
+    const topX = cx + eyeLookX + eyeDodgeX + driftX;
+    const topY = cy + eyeLookY + eyeDodgeY + driftY - eh * 0.78;
+    ctx.save();
+    for (let k = 0; k < 3; k++) {
+      const a = t * 0.006 + (k * Math.PI * 2) / 3;
+      const sx = topX + Math.cos(a) * (ew * 0.85);
+      const sy = topY - 12 + Math.sin(a) * 12;
+      ctx.fillStyle = k % 2 === 0 ? '#fde047' : '#38bdf8';
+      ctx.shadowColor = ctx.fillStyle;
+      ctx.shadowBlur = 10;
+      ctx.font = '700 18px -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('✦', sx, sy);
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fde047';
+    ctx.font = '700 22px -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('好晕呀…', topX, topY + 8);
+    ctx.restore();
+  } else if (annoyed || protesting) {
     ctx.shadowBlur = 0;
     ctx.fillStyle = '#ff6b4a';
     ctx.font = '700 22px -apple-system, sans-serif';
@@ -4469,8 +6405,8 @@ function drawEyesLockscreen(t, alpha) {
     const busyApps = [];
     for (const rawKey of rawBusyApps) {
       const k = String(rawKey || '').trim().toLowerCase();
-      const im = appIconImgs[k];
-      if (k && !busyApps.includes(k) && im && im.complete && im.naturalWidth > 0) {
+      if (k && !busyApps.includes(k)) {
+        ensureAppIconImg(k);
         busyApps.push(k);
         if (busyApps.length >= 6) break;
       }
@@ -4482,38 +6418,52 @@ function drawEyesLockscreen(t, alpha) {
       const rr = Math.round(sz * 0.65);
       const step = Math.max(rr * 2 + 20, 60);
       const startX = gx + pxShift * 0.2 - ((cnt - 1) * step) / 2;
-      const hudY = Math.max(rr + 6, (vy - archTop) - rr - 4);
-      const glowMap = {
-        antigravity: '#4285f4',
-        codex: '#22d3ee',
-        claude: '#ff7b47',
-        gemini: '#8ab4f8',
-        doubao: '#60a5fa',
-        cursor: '#a78bfa',
-      };
+      const hudY = approvalActive
+        ? Math.max(rr + 6, (vy - archTop) - rr - 4)
+        : Math.max(rr + 46, (vy - archTop) - rr - 6);
       busyApps.forEach((appKey, idx) => {
         const im = appIconImgs[appKey];
+        const hasImg = !!(im && im.complete && im.naturalWidth > 0);
+        const accent = getAgentBadgeColor(appKey);
         const ix = startX + idx * step;
         const iy = hudY + (approvalActive ? 0 : Math.sin(t * 0.004 + idx * 1.15) * 2.0);
         ctx.save();
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 0.94;
-        ctx.shadowColor = glowMap[appKey] || '#38bdf8';
+        ctx.shadowColor = accent;
         ctx.shadowBlur = 16;
-        if (appKey === 'antigravity') {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.fill();
-          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
-        } else if (appKey === 'gemini') {
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-          roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.fill();
-          ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+        if (hasImg) {
+          if (appKey === 'antigravity') {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+            roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+            ctx.fill();
+            ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+          } else if (appKey === 'gemini') {
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+            roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+            ctx.fill();
+            ctx.drawImage(im, ix - sz * 0.44, iy - sz * 0.44, sz * 0.88, sz * 0.88);
+          } else {
+            roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
+            ctx.clip();
+            ctx.drawImage(im, ix - sz * 0.54, iy - sz * 0.54, sz * 1.08, sz * 1.08);
+          }
         } else {
+          // 动态霓虹徽章兜底（CLI / 网页版 / 未提取到图标的国产或自定义 Agent）
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
           roundRect(ix - sz / 2, iy - sz / 2, sz, sz, rad);
-          ctx.clip();
-          ctx.drawImage(im, ix - sz * 0.54, iy - sz * 0.54, sz * 1.08, sz * 1.08);
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = accent;
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = accent;
+          const mono = getAgentMonogram(appKey);
+          const fontSize = mono.length > 1 ? Math.round(sz * 0.42) : Math.round(sz * 0.52);
+          ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(mono, ix, iy + 0.5);
         }
         ctx.restore();
 
@@ -4521,7 +6471,7 @@ function drawEyesLockscreen(t, alpha) {
         const qInfo = P.ai_quotas && P.ai_quotas[appKey];
         if (qInfo && typeof qInfo.rem_5h === 'number') {
           const pct = Math.max(0, Math.min(100, qInfo.rem_5h)) / 100;
-          const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : (glowMap[appKey] || '#22d3ee');
+          const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : accent;
           const rAlpha = pct < 0.10 ? (0.48 + 0.45 * Math.sin(t * 0.009)) : 0.88;
           ctx.save();
           ctx.globalCompositeOperation = 'source-over';
@@ -4717,6 +6667,48 @@ function drawEyesLockscreen(t, alpha) {
         ctx.fillStyle = padG;
         ctx.beginPath(); ctx.ellipse(px0, py0, 3.2, 6.4, -s * 0.28, 0, Math.PI * 2); ctx.fill();
       });
+
+      // 6. 眼镜下方精致香槟金边框 App 图标徽章（展示当前正在阅读/写作的 App）
+      const appLabel = String(fgApp.app || '').trim();
+      const iconKey = String(fgApp.icon_key || '').trim();
+      if (appLabel || iconKey) {
+        const iconSz = Math.round(Math.max(28, Math.min(36, H * 0.095)));
+        const badgeCx = gx;
+        const badgeCy = Math.min(H - iconSz * 0.65 - 12, ly + ry + iconSz * 0.72 + 12);
+        const bx0 = Math.round(badgeCx - iconSz * 0.5);
+        const by0 = Math.round(badgeCy - iconSz * 0.5);
+        const brad = Math.round(iconSz * 0.26);
+
+        ctx.save();
+        ctx.shadowColor = 'rgba(251, 191, 36, 0.28)';
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = 'rgba(18, 14, 8, 0.88)';
+        roundRect(bx0, by0, iconSz, iconSz, brad);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        const im = iconKey ? ensureAppIconImg(iconKey) : null;
+        if (im && im.complete && im.naturalWidth > 0) {
+          ctx.save();
+          roundRect(bx0 + 2, by0 + 2, iconSz - 4, iconSz - 4, Math.max(4, brad - 2));
+          ctx.clip();
+          ctx.drawImage(im, bx0 + 2, by0 + 2, iconSz - 4, iconSz - 4);
+          ctx.restore();
+        } else {
+          const mono = appLabel ? appLabel.slice(0, 2).toUpperCase() : 'RD';
+          ctx.fillStyle = '#f3d284';
+          ctx.font = `700 ${Math.round(iconSz * 0.38)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(mono, badgeCx, badgeCy + 0.5);
+        }
+
+        ctx.strokeStyle = 'rgba(230, 197, 117, 0.58)';
+        ctx.lineWidth = 1.4;
+        roundRect(bx0 + 0.5, by0 + 0.5, iconSz - 1, iconSz - 1, brad);
+        ctx.stroke();
+        ctx.restore();
+      }
 
     } else if (fgProp === 'gaming') {
       // 棚拍级哑光黑无线电竞手柄（双握把 + 呼吸灯带 + 动态微倾双摇杆 + 发光 ABXY）
@@ -5157,137 +7149,136 @@ function getPhotorealMoonCanvas(mr, moonPhase) {
   return off;
 }
 
-  // 2. 深夜过点（23:30~05:00）：极简纯黑星空 + 3D 真实月相月亮
-  if (lateNight && !away && !protesting && !pomoActive) {
+  // 2. 深夜打哈欠时飘出柔和 Zzz（星空与月亮已在眼睛底层绘制）
+  if (lateNight && !away && !protesting && !pomoActive && yawning) {
     ctx.save();
     ctx.shadowBlur = 0;
     ctx.shadowColor = 'transparent';
-    // 顶部细腻闪烁星点
-    const starCoords = [[0.26, 0.09, 1.4], [0.38, 0.15, 1.1], [0.52, 0.07, 1.6], [0.66, 0.11, 1.2], [0.79, 0.16, 1.5], [0.89, 0.10, 1.1], [0.85, 0.28, 1.3]];
-    starCoords.forEach(([sx, sy, sr], idx) => {
-      const tw = 0.20 + 0.45 * (0.5 + 0.5 * Math.sin(t * 0.0022 + idx * 1.7));
-      ctx.fillStyle = `rgba(226, 232, 240, ${tw.toFixed(2)})`;
-      const px = W * sx + driftX * 0.22;
-      const py = H * sy + driftY * 0.18;
-      ctx.beginPath(); ctx.arc(px, py, sr, 0, Math.PI * 2); ctx.fill();
-    });
-
-    // 左上角真实月相月亮（3D 球面光照 + 真实月海纹理）
-    const mr = Math.round(Math.max(28, Math.min(38, H * 0.096)));
-    const mx = Math.max(mr + 24, W * 0.13) + driftX * 0.25;
-    const my = Math.max(mr + 20, H * 0.21) + driftY * 0.18;
-    const synodic = 29.53058867;
-    const refNewMoon = Date.UTC(2000, 0, 6, 18, 14, 0);
-    const moonPhase = ((((Date.now() - refNewMoon) / 86400000) % synodic) + synodic) % synodic / synodic;
-    const illum = 0.5 * (1 - Math.cos(moonPhase * Math.PI * 2));
-
-    // 柔和银白月晕（随月相亮面比例自然强弱变化）
-    const glowA = 0.06 + 0.14 * illum;
-    const mGlow = ctx.createRadialGradient(mx, my, mr * 0.55, mx, my, mr * 2.3);
-    mGlow.addColorStop(0, `rgba(226, 232, 240, ${glowA.toFixed(3)})`);
-    mGlow.addColorStop(0.5, `rgba(186, 206, 235, ${(glowA * 0.35).toFixed(3)})`);
-    mGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = mGlow;
-    ctx.beginPath(); ctx.arc(mx, my, mr * 2.3, 0, Math.PI * 2); ctx.fill();
-
-    const moonC = getPhotorealMoonCanvas(mr, moonPhase);
-    ctx.drawImage(moonC, Math.round(mx - moonC.width / 2), Math.round(my - moonC.height / 2));
-
-    // 打哈欠时飘出柔和 Zzz
-    if (yawning) {
-      ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
-      ctx.font = '700 16px ui-monospace, monospace';
-      const zOff = ((t - (eyeYawnUntil - 2400)) / 2400) * 26;
-      ctx.fillText('z', cx + gap * 0.85, cy - eh * 0.45 - zOff);
-      ctx.font = '700 21px ui-monospace, monospace';
-      ctx.fillText('Z', cx + gap * 0.96, cy - eh * 0.62 - zOff * 1.2);
-    }
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
+    ctx.font = '700 16px ui-monospace, monospace';
+    const zOff = ((t - (eyeYawnUntil - 2400)) / 2400) * 26;
+    ctx.fillText('z', cx + gap * 0.85, cy - eh * 0.45 - zOff);
+    ctx.font = '700 21px ui-monospace, monospace';
+    ctx.fillText('Z', cx + gap * 0.96, cy - eh * 0.62 - zOff * 1.2);
     ctx.restore();
   }
   } // end if (!pomoActive)
   tickHourEasterEgg(t, W, H);
 
-  // 节气/节日极简纯黑小彩蛋（严格当天触发 + 清除猫眼阴影残留 + 清晰矢量造型）
-  const nowD = new Date();
-  const y2 = nowD.getFullYear() % 100;
-  const dongzhiDay = Math.floor(y2 * 0.2422 + 21.94) - Math.floor(y2 / 4);
-  const mNow = nowD.getMonth() + 1;
-  const dNow = nowD.getDate();
-  const holidayEgg = (mNow === 12 && dNow === dongzhiDay) ? 'dumpling'
-    : (mNow === 12 && dNow === 25) ? 'xmas'
-    : (mNow === 1 && dNow === 1) ? 'newyear'
-    : '';
-  if (holidayEgg && !away && !protesting) {
+  // 左下角精致节日惊喜图标（避开左上角月亮 + 眼睛定时好奇偷瞄 + 点开专属节日互动彩蛋）
+  drawHolidayBadge(t, away, protesting);
+
+  // 摸头飘浮爱心/音符粒子
+  if (desktopInt.sparks.length) {
     ctx.save();
-    ctx.shadowBlur = 0;
-    ctx.shadowColor = 'transparent';
-    ctx.globalAlpha = 0.72;
-    const ex0 = W * 0.11 + Math.sin(t * 0.0005) * 8;
-    const ey0 = H * 0.18 + Math.cos(t * 0.0007) * 5;
-    if (holidayEgg === 'dumpling') {
-      // 冬至热气腾腾的矢量小饺子（月牙肚 + 花边褶皱 + 袅袅热气）
-      ctx.strokeStyle = 'rgba(255, 247, 237, 0.45)';
-      ctx.lineWidth = 1.6;
-      ctx.lineCap = 'round';
-      for (let s = -1; s <= 1; s++) {
-        const sx = ex0 + s * 7;
-        const sy = ey0 - 12 - ((t * 0.012 + s * 5) % 8);
-        ctx.beginPath();
-        ctx.moveTo(sx, sy + 6);
-        ctx.quadraticCurveTo(sx + 2.5, sy + 3, sx, sy);
-        ctx.stroke();
+    ctx.font = '700 15px -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const baseSparkX = cx + eyeLookX + driftX;
+    const baseSparkY = cy + eyeLookY + driftY - eh * 0.62;
+    for (let i = desktopInt.sparks.length - 1; i >= 0; i--) {
+      const sp = desktopInt.sparks[i];
+      if (t >= sp.until) {
+        desktopInt.sparks.splice(i, 1);
+        continue;
       }
-      // 饺子圆润肚皮
-      const dg = ctx.createLinearGradient(ex0, ey0 - 8, ex0, ey0 + 10);
-      dg.addColorStop(0, '#fff7ed');
-      dg.addColorStop(1, '#fed7aa');
-      ctx.fillStyle = dg;
-      ctx.beginPath();
-      ctx.moveTo(ex0 - 16, ey0 + 4);
-      ctx.quadraticCurveTo(ex0, ey0 - 13, ex0 + 16, ey0 + 4);
-      ctx.quadraticCurveTo(ex0, ey0 + 13, ex0 - 16, ey0 + 4);
-      ctx.closePath();
-      ctx.fill();
-      // 饺子顶部波浪花边褶皱
-      ctx.strokeStyle = '#fdba74';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      for (let k = -2; k <= 2; k++) {
-        ctx.arc(ex0 + k * 5.2, ey0 - 2 + Math.abs(k) * 1.4, 2.6, Math.PI * 1.1, Math.PI * 1.9);
-      }
-      ctx.stroke();
-    } else if (holidayEgg === 'xmas') {
-      // 精致分层圣诞树 + 顶星
-      ctx.fillStyle = '#92400e';
-      ctx.fillRect(ex0 - 2.5, ey0 + 8, 5, 6);
-      ctx.fillStyle = '#10b981';
-      for (let lv = 0; lv < 3; lv++) {
-        const tw = 8 + lv * 5;
-        const ty = ey0 - 10 + lv * 6;
-        ctx.beginPath();
-        ctx.moveTo(ex0, ty - 6);
-        ctx.lineTo(ex0 - tw, ty + 4);
-        ctx.lineTo(ex0 + tw, ty + 4);
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.fillStyle = '#fbbf24';
-      ctx.beginPath(); ctx.arc(ex0, ey0 - 16, 3, 0, Math.PI * 2); ctx.fill();
-    } else if (holidayEgg === 'newyear') {
-      // 元旦暖金星芒
-      ctx.strokeStyle = '#ffe57f';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(ex0, ey0 - 11); ctx.lineTo(ex0, ey0 + 11);
-      ctx.moveTo(ex0 - 11, ey0); ctx.lineTo(ex0 + 11, ey0);
-      ctx.stroke();
-      ctx.fillStyle = '#fffbeb';
-      ctx.beginPath(); ctx.arc(ex0, ey0, 3, 0, Math.PI * 2); ctx.fill();
+      sp.oy += sp.vy;
+      sp.ox += sp.vx;
+      const life = Math.max(0, Math.min(1, (sp.until - t) / 950));
+      ctx.globalAlpha = life * 0.85;
+      ctx.fillStyle = baseCol;
+      ctx.shadowColor = baseCol;
+      ctx.shadowBlur = 10;
+      ctx.fillText(sp.ch, baseSparkX + sp.ox, baseSparkY + sp.oy);
     }
     ctx.restore();
   }
 
-  // 摸头飘浮爱心/音符粒子
+  // 6C: 闲暇发光萤火虫 + 捕捉星屑粒子
+  if (fireflies.length > 0 || fireflySparks.length > 0) {
+    ctx.save();
+    for (const f of fireflies) {
+      const fadeIn = Math.min(1, (t - f.bornAt) / 900);
+      const fadeOut = Math.min(1, (f.until - t) / 1100);
+      const pulse = 0.55 + 0.45 * Math.sin(t * 0.0065 + f.ph);
+      const a = Math.max(0, Math.min(1, fadeIn * fadeOut)) * pulse;
+      const halo = ctx.createRadialGradient(f.x, f.y, 1, f.x, f.y, 18);
+      halo.addColorStop(0, `rgba(254, 240, 138, ${(a * 0.95).toFixed(3)})`);
+      halo.addColorStop(0.4, `rgba(250, 204, 21, ${(a * 0.35).toFixed(3)})`);
+      halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fffbeb';
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    for (let i = fireflySparks.length - 1; i >= 0; i--) {
+      const sp = fireflySparks[i];
+      if (t >= sp.until) {
+        fireflySparks.splice(i, 1);
+        continue;
+      }
+      sp.x += sp.vx;
+      sp.y += sp.vy;
+      sp.vx *= 0.95;
+      sp.vy *= 0.95;
+      const life = Math.max(0, Math.min(1, (sp.until - t) / 720));
+      ctx.globalAlpha = life;
+      ctx.fillStyle = sp.col;
+      ctx.shadowColor = sp.col;
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.r * life, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 3A: 本机 CPU 高负载（>=85%）或热压力/GPU 过热时，右侧太阳穴滑落漫画汗滴
+  const thermalHot = sensingCfg.thermal_gpu && (
+    thermalGpu.thermal_level === 'serious' ||
+    thermalGpu.thermal_level === 'critical' ||
+    (typeof thermalGpu.gpu_temp_c === 'number' && thermalGpu.gpu_temp_c >= 79) ||
+    (typeof thermalGpu.gpu_util_pct === 'number' && thermalGpu.gpu_util_pct >= 88)
+  );
+  const localCpuHot = (sensingCfg.power_net || sensingCfg.thermal_gpu) && !window.XiaoJuBridge?.isStandalone?.()
+    && !away && !poked && !protesting && !approvalActive && !pomoActive
+    && (Number(D.local?.cpu || 0) >= 85 || thermalHot);
+  if (localCpuHot) {
+    ctx.save();
+    const dropAnchorX = cx + gap * 0.56 + ew * 0.68 + eyeLookX + driftX;
+    const dropAnchorY = cy - eh * 0.42 + eyeLookY + driftY;
+    [0, 0.52].forEach((offset, idx) => {
+      const ph = ((t * 0.00085) + offset) % 1;
+      const dy = ph * 34;
+      const dx = idx === 0 ? 0 : 12;
+      const fade = ph < 0.15 ? (ph / 0.15) : (ph > 0.72 ? (1 - ph) / 0.28 : 1);
+      const r = idx === 0 ? 6.2 : 4.6;
+      const x = dropAnchorX + dx;
+      const y = dropAnchorY + dy;
+      ctx.globalAlpha = Math.max(0, Math.min(1, fade)) * 0.88;
+      ctx.fillStyle = '#38bdf8';
+      ctx.shadowColor = '#38bdf8';
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(x, y - r * 1.65);
+      ctx.quadraticCurveTo(x + r * 1.15, y + r * 0.2, x, y + r);
+      ctx.quadraticCurveTo(x - r * 1.15, y + r * 0.2, x, y - r * 1.65);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.beginPath();
+      ctx.arc(x - r * 0.22, y + r * 0.15, r * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+
   for (let i = patParticles.length - 1; i >= 0; i--) {
     const pt = patParticles[i];
     if (t >= pt.until) { patParticles.splice(i, 1); continue; }
@@ -5805,10 +7796,20 @@ function drawPixelCatCamp(t, alpha) {
   if (alpha <= 0.01) return;
   ctx.save();
   ctx.globalAlpha = alpha;
+  // 统一虚拟设计画布 (850x393)，确保 Android App / 其他手机浏览器 / 桌面网页比例完全一致
+  const CAMP_W = 850, CAMP_H = 393;
+  const _realW = PORTRAIT_ROT ? PHYS_H : PHYS_W;
+  const _realH = PORTRAIT_ROT ? PHYS_W : PHYS_H;
+  const campScale = Math.min(_realW / CAMP_W, _realH / CAMP_H);
+  const campOffX = (_realW - CAMP_W * campScale) * 0.5;
+  const campOffY = (_realH - CAMP_H * campScale) * 0.5;
+  ctx.translate(campOffX, campOffY);
+  ctx.scale(campScale, campScale);
   // OLED 防烧屏像素微移（每分钟极缓慢在 ±6px 内循环漂移，肉眼无感但彻底防残影）
   const psX = Math.round(Math.sin(t * 0.000105) * 6);
   const psY = Math.round(Math.cos(t * 0.000083) * 5);
   ctx.translate(psX, psY);
+  const W = CAMP_W, H = CAMP_H;
 
   const info = nowInfo();
   const phase = info.phase;
@@ -5836,9 +7837,47 @@ function drawPixelCatCamp(t, alpha) {
         ctx.fillRect(Math.floor(shootingStar.x - k * 5), Math.floor(shootingStar.y - k * 1.7), 3, 3);
       }
     }
-    const mx = W * 0.08, my = H * 0.15;
-    ctx.fillStyle = '#ffe57f'; ctx.beginPath(); ctx.arc(mx, my, 17, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = '#000'; ctx.beginPath(); ctx.arc(mx + 8, my - 5, 15, 0, Math.PI * 2); ctx.fill();
+    const mx = Math.floor(W * 0.08), my = Math.floor(H * 0.15);
+    const synodic = 29.53058867;
+    const refNewMoon = Date.UTC(2000, 0, 6, 18, 14, 0);
+    const moonPhase = ((((Date.now() - refNewMoon) / 86400000) % synodic) + synodic) % synodic / synodic;
+    const illum = 0.5 * (1 - Math.cos(moonPhase * Math.PI * 2));
+    const mr = 17;
+    const glowA = 0.05 + 0.22 * illum;
+    const mGlow = ctx.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 2.6);
+    mGlow.addColorStop(0, `rgba(255,229,127,${glowA.toFixed(3)})`);
+    mGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = mGlow;
+    ctx.beginPath(); ctx.arc(mx, my, mr * 2.6, 0, Math.PI * 2); ctx.fill();
+
+    // 真实农历/天文月相像素月亮（北半球视角：上弦月右亮，满月全亮，下弦月左亮）
+    const pAngle = moonPhase * Math.PI * 2;
+    const lx = Math.sin(pAngle);
+    const lz = -Math.cos(pAngle);
+    const pu = Math.max(2, Math.floor(s * 0.5));
+    const steps = Math.ceil(mr / pu);
+    for (let gyi = -steps; gyi <= steps; gyi++) {
+      for (let gxi = -steps; gxi <= steps; gxi++) {
+        const dx = gxi * pu;
+        const dy = gyi * pu;
+        const dist2 = dx * dx + dy * dy;
+        if (dist2 > mr * mr) continue;
+        const nx = dx / mr;
+        const ny = dy / mr;
+        const nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
+        const dot = nx * lx + nz * lz;
+        if (dot > 0.03) {
+          // 柔和像素陨石坑纹理
+          const crater = ((gxi * 7 + gyi * 13) & 15) === 3 || ((gxi - 2) * (gxi - 2) + (gyi + 2) * (gyi + 2) <= 2);
+          ctx.fillStyle = dot < 0.22 ? '#e6c25a' : (crater ? '#f3d268' : '#ffe57f');
+          ctx.fillRect(mx + dx - Math.floor(pu / 2), my + dy - Math.floor(pu / 2), pu, pu);
+        } else if (dist2 > (mr - pu * 1.2) * (mr - pu * 1.2) && illum < 0.08) {
+          // 朔月/新月时保留极淡月轮地照轮廓
+          ctx.fillStyle = 'rgba(255,229,127,0.14)';
+          ctx.fillRect(mx + dx - Math.floor(pu / 2), my + dy - Math.floor(pu / 2), pu, pu);
+        }
+      }
+    }
   } else {
     const sunX = phase === 'dawn' ? W * 0.10 : (phase === 'dusk' ? W * 0.34 : W * 0.12);
     const sunY = phase === 'day' ? H * 0.16 : H * 0.24;
@@ -5945,7 +7984,15 @@ function drawPixelCatCamp(t, alpha) {
     ctx.fillStyle = '#ff6b4a'; ctx.font = '700 13px monospace'; ctx.textAlign = 'center';
     ctx.fillText('!', cx + s * 2, cy - s * 11.5);
   } else if (happy) { px(cx, cy - s*7, s, '#ff8a80'); px(cx + s*3, cy - s*7, s, '#ff8a80'); }
-  else if (!catBlink) { px(cx, cy - s*7, s, '#ffee58'); px(cx + s*3, cy - s*7, s, '#ffee58'); }
+  else if (!catBlink) {
+    const catEyeCol = (activeTheme && activeTheme.primary) || '#29e3ff';
+    ctx.save();
+    ctx.shadowColor = catEyeCol;
+    ctx.shadowBlur = Math.max(4, s * 1.4);
+    px(cx, cy - s*7, s, catEyeCol);
+    px(cx + s*3, cy - s*7, s, catEyeCol);
+    ctx.restore();
+  }
   px(cx + s*1.5, cy - s*6, s, '#ff8a80');
   px(cx + s*5, cy - s*2, s, darkCol);
   px(cx + s*6, cy - s*(3 + (tailStep === 1 ? 1 : 0)), s, darkCol);
@@ -5992,6 +8039,16 @@ function drawPixelCatCamp(t, alpha) {
   ctx.fillText(`LV.${D.pve.upDays}  ${happy ? 'MEOW ♥' : wLabel}`, 196, gy + 44);
   ctx.fillStyle = 'rgba(255,255,255,0.48)'; ctx.font = '400 12px monospace';
   ctx.fillText(`${info.date}`, 196, gy + 64);
+  const bCur = Number(petBond.current_level_xp) || 0;
+  const bNext = Math.max(1, Number(petBond.next_level_xp) || 60);
+  const bXp = Number(petBond.xp) || 0;
+  const bPct = bNext <= bCur ? 1 : Math.min(1, Math.max(0, (bXp - bCur) / (bNext - bCur)));
+  ctx.fillStyle = '#fb7185'; ctx.font = '700 11px monospace';
+  ctx.fillText(`♥ Lv.${petBond.level || 1} ${petBond.title || '初见'}  ${bXp}/${bNext} XP · 连伴${petBond.streak_days || 1}天 · 心情${petBond.mood ?? 70}`, 22, gy + 84);
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fillRect(22, gy + 90, 168, 3);
+  ctx.fillStyle = '#fbbf24';
+  ctx.fillRect(22, gy + 90, Math.max(3, Math.round(168 * bPct)), 3);
 
   // ===== 右侧两页 RPG 监控面板（默认恢复巅峰颜值布局：4条饱满彩色进度条 + 7大服务；点右侧看3主机全景）=====
   const rx = W * 0.49, rw = W * 0.47;
@@ -6008,120 +8065,269 @@ function drawPixelCatCamp(t, alpha) {
     for (let k = 12; k < rw; k += 12) ctx.fillRect(rx + k, by, 2, bh);
   }
 
-  if (panelPage === 0) {
-    // ----- PAGE 1（默认黄金颜值版）：4条饱满彩色RPG进度条 + 7大局域网服务业务详情 -----
+  const hasNodes = Array.isArray(D.nodes) && D.nodes.length > 0;
+  const isStandaloneMode = Boolean(window.XiaoJuNative && window.XiaoJuBridge?.getMode?.() === 'standalone');
+  const pages = [0];
+  if (hasNodes) pages.push(1);
+  if (!isStandaloneMode) pages.push(2);
+  const totalPages = pages.length;
+  const pageIdx = panelPage % totalPages;
+  const effPage = pages[pageIdx];
+  const pageIdxLabel = pageIdx + 1;
+
+  if (effPage === 0) {
+    // ----- PAGE 1：本机真实状态 + 局域网服务探活 -----
+    const loc = D.local || {};
+    const hostTitle = String(loc.name || '本机').toUpperCase();
     const allOk = D.netOk && D.pve.ok && D.svcOk;
     ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
-    ctx.fillText('★ HOMELAB STATUS', rx, 30);
+    ctx.fillText(`★ ${hostTitle} STATUS`, rx, 32);
     ctx.textAlign = 'right';
     ctx.fillStyle = allOk ? '#69f0ae' : '#ff5252';
-    ctx.fillText((allOk ? 'ALL CLEAR' : 'ALERT!') + '  1/3', rx + rw, 30);
+    ctx.fillText((allOk ? 'ALL CLEAR' : 'ALERT!') + (totalPages > 1 ? `  1/${totalPages}` : ''), rx + rw - 56, 32);
     ctx.textAlign = 'left';
 
-    const focusMs = (D.nets[D.nets.length - 1] && D.nets[D.nets.length - 1].ms) || 0;
-    rpgBar('CPU', `${D.pve.cpu}% · ${D.hwPve.cpu_ghz ?? '--'}GHz · 负载 ${(D.hwPve.load1 ?? 0).toFixed(2)}`, D.pve.cpu, '#4fc3f7', 56);
-    rpgBar('MEM', `${D.pve.mem}% · ${D.pve.memUsed}/${D.pve.memTot} GB`, D.pve.mem, '#ce93d8', 92);
-    rpgBar('TEMP', `CPU ${D.hwPve.cpu_temp ?? '--'}°C · NVMe ${D.hwPve.nvme_temp ?? '--'}°C · 板 ${D.hwPve.board_temp ?? '--'}°C`, D.hwPve.cpu_temp ?? 40, (D.hwPve.cpu_temp || 0) >= 70 ? '#ff5252' : '#69f0ae', 128);
-    rpgBar('NET', D.nets.map(n => `${n.name}${n.ok ? n.ms : 'X'}`).join(' · ') + ' ms', Math.min(100, Math.max(8, focusMs * 4)), D.netOk ? '#ffd740' : '#ff5252', 164);
+    const locCpu = loc.cpu ?? D.pve.cpu ?? 0;
+    const locMem = loc.mem ?? D.pve.mem ?? 0;
+    const locMemUsed = loc.memUsed ?? D.pve.memUsed ?? '--';
+    const locMemTot = loc.memTot ?? D.pve.memTot ?? '--';
+    const locDisk = loc.disk_pct ?? D.hwAi.disk_pct ?? 0;
+    const locFreeGb = loc.free_gb ?? D.hwAi.free_gb ?? '--';
+    const locLoad = loc.load1 ?? D.hwPve.load1 ?? 0;
+    const rxBps = loc.net_rx_bps ?? D.hwAi.net_rx_bps ?? 0;
+    const txBps = loc.net_tx_bps ?? D.hwAi.net_tx_bps ?? 0;
 
+    const barTop = H >= 360 ? 76 : (H >= 340 ? 66 : Math.min(54, Math.round(H * 0.16)));
+    const barGap = H >= 360 ? 35 : Math.max(24, Math.min(34, Math.round((H - barTop) * 0.11)));
+    rpgBar('CPU', `${locCpu}% · 负载 ${Number(locLoad).toFixed(2)}`, locCpu, '#4fc3f7', barTop);
+    rpgBar('MEM', `${locMem}% · ${locMemUsed}/${locMemTot} GB`, locMem, '#ce93d8', barTop + barGap);
+    rpgBar('DISK', `${locDisk}% · 可用 ${locFreeGb} GB`, locDisk, locDisk >= 90 ? '#ff5252' : '#69f0ae', barTop + barGap * 2);
+    rpgBar('NET', `↓${fmtSpd(rxBps)} ↑${fmtSpd(txBps)}`, Math.min(100, Math.max(8, Math.round((rxBps + txBps) / 102400))), D.netOk ? '#ffd740' : '#ff5252', barTop + barGap * 3);
+
+    const svcHdrY = barTop + barGap * 3 + Math.min(44, Math.max(28, Math.round(barGap * 1.24)));
     const upSvcs = D.services.filter(x => x.ok).length;
     ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
-    ctx.fillText(`♦ LAN SERVICES (${upSvcs}/${D.services.length})`, rx, 206);
+    ctx.fillText(`♦ LAN SERVICES (${upSvcs}/${D.services.length})`, rx, svcHdrY);
     if (D.alerts.length > 0) {
       ctx.textAlign = 'right'; ctx.fillStyle = '#ff5252'; ctx.font = '600 10px monospace';
-      ctx.fillText('⚠ ' + D.alerts[0], rx + rw, 206);
+      ctx.fillText('⚠ ' + D.alerts[0], rx + rw, svcHdrY);
       ctx.textAlign = 'left';
     }
 
-    const colW = rw * 0.50;
-    D.services.slice(0, 8).forEach((sv, i) => {
-      const col = i % 2, row = Math.floor(i / 2);
-      const x = rx + col * colW, y = 232 + row * 26;
-      ctx.fillStyle = sv.ok ? '#69f0ae' : '#ff5252';
-      ctx.fillRect(x, y - 8, 7, 7);
-      ctx.fillStyle = sv.ok ? '#fff' : '#ff8a80';
-      ctx.font = '500 12px monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(sv.name, x + 13, y);
-      ctx.textAlign = 'right';
-      ctx.fillStyle = sv.ok ? '#5ac8fa' : '#ff5252';
-      ctx.font = '400 10px monospace';
-      ctx.fillText(sv.ok ? sv.detail : 'DOWN', x + colW - 14, y);
-    });
+    const svcStartY = svcHdrY + (H >= 360 ? 22 : 20);
+    const rowH = H >= 360 ? 20 : (H >= 340 ? 19 : 17);
+    const footReserve = 42 + (D.vms.length > 0 ? 16 : 0);
+    const maxRows = Math.max(0, Math.floor((H - footReserve - svcStartY) / rowH));
+    const maxVisible = Math.max(2, maxRows * 2);
 
-    const vy = H - 16;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(255,255,255,0.42)';
-    ctx.font = '500 10px monospace';
-    const vmLine = D.vms.map(v => `${v.status === 'running' ? '●' : '○'}${v.name}${v.status === 'running' ? ' ' + v.cpu + '%' : ''}`).join('   ');
-    ctx.fillText(`PVE: ${vmLine}`, rx, vy);
-  } else if (panelPage === 1) {
-    // ----- PAGE 2: 3 台服务器全景 (PVE .254 + NAS .20 + AI .21) -----
+    if (D.services.length === 0) {
+      if (maxRows > 0) {
+        ctx.fillStyle = 'rgba(255,255,255,0.40)';
+        ctx.font = '500 11px monospace';
+        ctx.fillText('未配置外部服务探活（可在桌面端添加）', rx, svcStartY);
+      }
+    } else if (maxRows > 0) {
+      const colW = rw * 0.50;
+      D.services.slice(0, maxVisible).forEach((sv, i) => {
+        const col = i % 2, row = Math.floor(i / 2);
+        const x = rx + col * colW, y = svcStartY + row * rowH;
+        const detailTxt = sv.ok ? (sv.detail || `${sv.ms || 0}ms`) : 'DOWN';
+        ctx.fillStyle = sv.ok ? '#69f0ae' : '#ff5252';
+        ctx.fillRect(x, y - 7, 6, 6);
+        ctx.font = '400 10px monospace';
+        const detailW = ctx.measureText(detailTxt).width;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = sv.ok ? '#5ac8fa' : '#ff5252';
+        ctx.fillText(detailTxt, x + colW - 14, y);
+
+        const maxNameW = Math.max(40, colW - 11 - 14 - detailW - 8);
+        ctx.font = '500 11px monospace';
+        let label = String(sv.name || '');
+        if (ctx.measureText(label).width > maxNameW) {
+          while (label.length > 1 && ctx.measureText(label + '…').width > maxNameW) {
+            label = label.slice(0, -1);
+          }
+          label += '…';
+        }
+        ctx.fillStyle = sv.ok ? '#fff' : '#ff8a80';
+        ctx.textAlign = 'left';
+        ctx.fillText(label, x + 11, y);
+      });
+      if (D.services.length > maxVisible) {
+        ctx.textAlign = 'right';
+        ctx.fillStyle = 'rgba(255,255,255,0.42)';
+        ctx.font = '500 10px monospace';
+        ctx.fillText(`+${D.services.length - maxVisible} 项`, rx + rw, H - 10);
+      }
+    }
+
+    if (D.vms.length > 0) {
+      const vy = H - 16;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = 'rgba(255,255,255,0.42)';
+      ctx.font = '500 10px monospace';
+      const vmLine = D.vms.slice(0, 5).map(v => `${v.status === 'running' ? '●' : '○'}${v.name}${v.status === 'running' ? ' ' + v.cpu + '%' : ''}`).join('   ');
+      ctx.fillText(`VM: ${vmLine}`, rx, vy);
+    }
+  } else if (effPage === 1) {
+    // ----- PAGE 2: 动态外部节点列表（按数量自适应排版：1台4满条 / 2台2×2网格 / 3+台紧凑摘要） -----
+    const nodeCount = D.nodes.length;
     ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
-    ctx.fillText('★ CLUSTER HOSTS (3 NODES)', rx, 30);
+    ctx.fillText(`★ CLUSTER NODES (${nodeCount})`, rx, 32);
     ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(255,255,255,0.45)';
-    ctx.fillText('2/3 · 点此翻页', rx + rw, 30);
+    ctx.fillText(`2/${totalPages} · 点此翻页`, rx + rw - 56, 32);
     ctx.textAlign = 'left';
 
-    const halfW = rw * 0.48;
-    const rowGap = Math.max(82, Math.floor((H - 86) / 3));
-    function hostBlock(title, badge, badgeCol, cpu, mem, memTxt, line2, line2Col, y) {
-      ctx.fillStyle = '#fff'; ctx.font = '700 13px monospace';
-      ctx.textAlign = 'left'; ctx.fillText(title, rx, y);
-      ctx.textAlign = 'right'; ctx.fillStyle = badgeCol; ctx.font = '600 11px monospace';
-      ctx.fillText(badge, rx + rw, y);
+    if (nodeCount === 1) {
+      // 1 台节点：与首页一致的 4 条满宽 RPG 进度条（CPU / MEM / DISK / NET）
+      const nd = D.nodes[0];
+      const kindTag = String(nd.kind || 'node').toUpperCase();
+      const vmsArr = Array.isArray(nd.vms) ? nd.vms : [];
+      const runCnt = vmsArr.filter(v => v.status === 'running').length;
+      const badge = !nd.ok
+        ? 'OFFLINE'
+        : (nd.kind === 'pve' && vmsArr.length > 0 ? `${kindTag} · VM ${runCnt}/${vmsArr.length}` : `${kindTag} · ONLINE`);
+      ctx.fillStyle = '#fff'; ctx.font = '700 15px monospace';
+      ctx.textAlign = 'left'; ctx.fillText(String(nd.name || 'NODE'), rx, 78);
+      ctx.textAlign = 'right'; ctx.fillStyle = nd.ok ? '#69f0ae' : '#ff5252'; ctx.font = '600 11px monospace';
+      ctx.fillText(badge, rx + rw, 78);
       ctx.textAlign = 'left';
 
-      ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 11px monospace';
-      ctx.fillText(`CPU ${cpu}%`, rx, y + 18);
-      drawMiniBar(rx, y + 23, halfW - 6, 10, cpu, '#4fc3f7');
+      const cpu = nd.cpu ?? 0;
+      const mem = nd.mem ?? 0;
+      const memTxt = (nd.memUsed != null && nd.memTot != null) ? `${mem}% · ${nd.memUsed}/${nd.memTot} GB` : `${mem}%`;
+      const diskPct = nd.disk_pct ?? 0;
+      const diskTxt = nd.disk_pct != null ? `${diskPct}%${nd.free_gb != null ? ' · 可用 ' + nd.free_gb + ' GB' : ''}` : '--';
+      const nRx = nd.net_rx_bps || 0;
+      const nTx = nd.net_tx_bps || 0;
+      const netPct = Math.min(100, Math.max(nd.ok ? 6 : 0, Math.round((nRx + nTx) / 102400)));
+      const netTxt = (nd.net_rx_bps != null || nd.net_tx_bps != null)
+        ? `↓${fmtSpd(nRx)} ↑${fmtSpd(nTx)}`
+        : (nd.cpu_temp != null ? `温度 ${nd.cpu_temp}°C` : (nd.ok ? '在线上报中' : (nd.error || '离线')));
 
-      ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 11px monospace';
-      ctx.fillText(`MEM ${mem}% (${memTxt})`, rx + halfW + 6, y + 18);
-      drawMiniBar(rx + halfW + 6, y + 23, halfW - 6, 10, mem, mem >= 90 ? '#ff5252' : '#ce93d8');
+      const gap1 = 48;
+      rpgBar('CPU', `${cpu}%`, cpu, '#4fc3f7', 118);
+      rpgBar('MEM', memTxt, mem, mem >= 90 ? '#ff5252' : '#ce93d8', 118 + gap1);
+      rpgBar('DISK', diskTxt, diskPct, diskPct >= 90 ? '#ff5252' : '#69f0ae', 118 + gap1 * 2);
+      rpgBar('NET', netTxt, netPct, nd.ok ? '#ffd740' : '#ff5252', 118 + gap1 * 3);
 
-      ctx.fillStyle = line2Col || 'rgba(255,255,255,0.58)';
-      ctx.font = '400 11px monospace';
-      ctx.fillText(line2, rx, y + 50);
+      const footParts = [];
+      if (nd.cpu_temp != null) footParts.push(`温度 ${nd.cpu_temp}°C`);
+      if (!nd.ok && nd.error) footParts.push(String(nd.error).slice(0, 42));
+      ctx.textAlign = 'left';
+      ctx.fillStyle = nd.ok ? '#69f0ae' : '#ff5252';
+      ctx.font = '600 11px monospace';
+      ctx.fillText(footParts.length ? footParts.join('  ·  ') : (nd.ok ? '✓ 节点状态正常（每 5 秒上报）' : '⚠ 连接/上报异常'), rx, H - 22);
+    } else if (nodeCount <= 3) {
+      // 2~3 台节点：每台都完整展示 2×2 网格（CPU / MEM / DISK / NET 4条全显）
+      const halfW = rw * 0.48;
+      const is3 = nodeCount === 3;
+      const startY = is3 ? 72 : 76;
+      const blockGap = is3 ? 100 : 144;
+      const r1Lbl = is3 ? 18 : 24;
+      const r1Bar = is3 ? 23 : 30;
+      const r2Lbl = is3 ? 48 : 66;
+      const r2Bar = is3 ? 53 : 72;
+      const barH = is3 ? 8 : 10;
+      const lblFont = is3 ? '500 10px monospace' : '500 11px monospace';
+
+      D.nodes.forEach((nd, idx) => {
+        const y = startY + idx * blockGap;
+        const kindTag = String(nd.kind || 'node').toUpperCase();
+        const badge = !nd.ok ? 'OFFLINE' : `${kindTag} · ONLINE`;
+        ctx.fillStyle = '#fff'; ctx.font = is3 ? '700 12px monospace' : '700 13px monospace';
+        ctx.textAlign = 'left'; ctx.fillText(String(nd.name || 'NODE'), rx, y);
+        ctx.textAlign = 'right'; ctx.fillStyle = nd.ok ? '#69f0ae' : '#ff5252'; ctx.font = is3 ? '600 10px monospace' : '600 11px monospace';
+        ctx.fillText(badge, rx + rw, y);
+        ctx.textAlign = 'left';
+
+        const cpu = nd.cpu ?? 0;
+        const mem = nd.mem ?? 0;
+        const memSub = (nd.memUsed != null && nd.memTot != null) ? ` (${nd.memUsed}/${nd.memTot}G)` : '';
+        const disk = nd.disk_pct ?? 0;
+        const nRx = nd.net_rx_bps || 0;
+        const nTx = nd.net_tx_bps || 0;
+        const netPct = Math.min(100, Math.max(nd.ok ? 6 : 0, Math.round((nRx + nTx) / 102400)));
+
+        ctx.fillStyle = 'rgba(255,255,255,0.74)'; ctx.font = lblFont;
+        ctx.fillText(`CPU ${cpu}%${nd.cpu_temp != null ? ' · ' + nd.cpu_temp + '°C' : ''}`, rx, y + r1Lbl);
+        drawMiniBar(rx, y + r1Bar, halfW - 6, barH, cpu, '#4fc3f7');
+
+        ctx.fillStyle = 'rgba(255,255,255,0.74)'; ctx.font = lblFont;
+        ctx.fillText(`MEM ${mem}%${memSub}`, rx + halfW + 6, y + r1Lbl);
+        drawMiniBar(rx + halfW + 6, y + r1Bar, halfW - 6, barH, mem, mem >= 90 ? '#ff5252' : '#ce93d8');
+
+        ctx.fillStyle = 'rgba(255,255,255,0.74)'; ctx.font = lblFont;
+        ctx.fillText(`DISK ${nd.disk_pct != null ? disk + '%' : '--'}${nd.free_gb != null ? ' (' + nd.free_gb + 'G)' : ''}`, rx, y + r2Lbl);
+        drawMiniBar(rx, y + r2Bar, halfW - 6, barH, disk, disk >= 90 ? '#ff5252' : '#69f0ae');
+
+        ctx.fillStyle = 'rgba(255,255,255,0.74)'; ctx.font = lblFont;
+        const netLbl = (nd.net_rx_bps != null || nd.net_tx_bps != null) ? `NET ↓${fmtSpd(nRx)} ↑${fmtSpd(nTx)}` : (nd.cpu_temp != null ? `${nd.cpu_temp}°C` : 'NET --');
+        ctx.fillText(netLbl, rx + halfW + 6, y + r2Lbl);
+        drawMiniBar(rx + halfW + 6, y + r2Bar, halfW - 6, barH, netPct, nd.ok ? '#ffd740' : '#ff5252');
+      });
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = D.alerts.length > 0 ? '#ff5252' : '#69f0ae';
+      ctx.font = '600 11px monospace';
+      ctx.fillText(D.alerts.length > 0 ? ('⚠ ' + D.alerts.join(' · ')) : `✓ ${nodeCount} NODE(S) MONITORED`, rx, H - 16);
+    } else {
+      // 4+ 台节点：紧凑排版（最多 4 台，CPU + MEM 并排 + 磁盘/网速摘要）
+      const halfW = rw * 0.48;
+      const rowGap = 74;
+      function hostBlock(title, badge, badgeCol, cpu, mem, memTxt, line2, line2Col, y) {
+        ctx.fillStyle = '#fff'; ctx.font = '700 12px monospace';
+        ctx.textAlign = 'left'; ctx.fillText(title, rx, y);
+        ctx.textAlign = 'right'; ctx.fillStyle = badgeCol; ctx.font = '600 10px monospace';
+        ctx.fillText(badge, rx + rw, y);
+        ctx.textAlign = 'left';
+
+        ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 10px monospace';
+        ctx.fillText(`CPU ${cpu}%`, rx, y + 15);
+        drawMiniBar(rx, y + 19, halfW - 6, 8, cpu, '#4fc3f7');
+
+        ctx.fillStyle = 'rgba(255,255,255,0.68)'; ctx.font = '500 10px monospace';
+        ctx.fillText(`MEM ${mem}%${memTxt ? ' (' + memTxt + ')' : ''}`, rx + halfW + 6, y + 15);
+        drawMiniBar(rx + halfW + 6, y + 19, halfW - 6, 8, mem, mem >= 90 ? '#ff5252' : '#ce93d8');
+
+        ctx.fillStyle = line2Col || 'rgba(255,255,255,0.58)';
+        ctx.font = '400 10px monospace';
+        ctx.fillText(line2, rx, y + 42);
+      }
+
+      D.nodes.slice(0, 4).forEach((nd, idx) => {
+        const kindTag = String(nd.kind || 'node').toUpperCase();
+        const vmsArr = Array.isArray(nd.vms) ? nd.vms : [];
+        const runCnt = vmsArr.filter(v => v.status === 'running').length;
+        const badge = !nd.ok
+          ? 'OFFLINE'
+          : (nd.kind === 'pve' && vmsArr.length > 0 ? `${kindTag} · VM ${runCnt}/${vmsArr.length}` : `${kindTag} · ONLINE`);
+        const memTxt = (nd.memUsed != null && nd.memTot != null) ? `${nd.memUsed}/${nd.memTot}G` : '';
+        const parts = [];
+        if (nd.disk_pct != null) parts.push(`磁盘 ${nd.disk_pct}%${nd.free_gb != null ? '(' + nd.free_gb + 'G)' : ''}`);
+        if (nd.net_rx_bps != null || nd.net_tx_bps != null) parts.push(`↓${fmtSpd(nd.net_rx_bps || 0)} ↑${fmtSpd(nd.net_tx_bps || 0)}`);
+        if (nd.cpu_temp != null) parts.push(`${nd.cpu_temp}°C`);
+        if (!nd.ok && nd.error) parts.push(String(nd.error).slice(0, 28));
+        const line2 = parts.join(' · ') || (nd.ok ? '运行正常' : '连接失败');
+        hostBlock(
+          String(nd.name || 'NODE'),
+          badge,
+          nd.ok ? '#69f0ae' : '#ff5252',
+          nd.cpu ?? 0,
+          nd.mem ?? 0,
+          memTxt,
+          line2,
+          nd.ok ? 'rgba(255,255,255,0.62)' : '#ff8a80',
+          72 + rowGap * idx
+        );
+      });
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = D.alerts.length > 0 ? '#ff5252' : '#69f0ae';
+      ctx.font = '600 11px monospace';
+      ctx.fillText(D.alerts.length > 0 ? ('⚠ ' + D.alerts.join(' · ')) : `✓ ${nodeCount} NODE(S) MONITORED`, rx, H - 18);
     }
-
-    const pveHot = (D.hwPve.cpu_temp || 0) >= 70;
-    hostBlock(
-      'PVE  192.168.2.254',
-      `VM ${D.runVms}/${D.vms.length} · ${D.hwPve.cpu_ghz || '--'}GHz`,
-      D.pve.ok ? '#69f0ae' : '#ff5252',
-      D.pve.cpu, D.pve.mem, `${D.pve.memUsed}/${D.pve.memTot}G`,
-      `温度 CPU ${D.hwPve.cpu_temp ?? '--'}°C · NVMe ${D.hwPve.nvme_temp ?? '--'}°C · 板 ${D.hwPve.board_temp ?? '--'}°C · 剩 ${D.pve.freeGb}G`,
-      pveHot ? '#ff5252' : '#69f0ae',
-      60
-    );
-
-    const nasDiskWarn = (D.hwNas.disk_pct || 0) >= 90;
-    hostBlock(
-      'NAS  192.168.2.20',
-      `Docker ${D.hwNas.docker_up ?? '--'}/${D.hwNas.docker_tot ?? '--'}`,
-      nasDiskWarn ? '#ff5252' : '#69f0ae',
-      D.hwNas.cpu ?? 0, D.hwNas.mem_pct ?? 0, `${D.hwNas.mem_used ?? '--'}/${D.hwNas.mem_tot ?? '--'}G`,
-      `磁盘 ${D.hwNas.disk_pct ?? '--'}% (剩 ${D.hwNas.free_gb ?? '--'}G)  ·  网速 ↓${fmtSpd(D.hwNas.net_rx_bps)} ↑${fmtSpd(D.hwNas.net_tx_bps)}`,
-      nasDiskWarn ? '#ff5252' : 'rgba(255,255,255,0.62)',
-      60 + rowGap
-    );
-
-    hostBlock(
-      'AI   192.168.2.21',
-      `CPU ${D.hwAi.cpu_temp ?? '--'}°C · GPU ${D.hwAi.gpu_temp ?? '--'}°C`,
-      '#5ac8fa',
-      D.hwAi.cpu ?? 0, D.hwAi.mem_pct ?? 0, `${D.hwAi.mem_used ?? '--'}/${D.hwAi.mem_tot ?? '--'}G`,
-      `磁盘 ${D.hwAi.disk_pct ?? '--'}% (剩 ${D.hwAi.free_gb ?? '--'}G)  ·  网速 ↓${fmtSpd(D.hwAi.net_rx_bps)} ↑${fmtSpd(D.hwAi.net_tx_bps)}`,
-      'rgba(255,255,255,0.62)',
-      60 + rowGap * 2
-    );
-
-    ctx.textAlign = 'left';
-    ctx.fillStyle = D.alerts.length > 0 ? '#ff5252' : '#69f0ae';
-    ctx.font = '600 11px monospace';
-    ctx.fillText(D.alerts.length > 0 ? ('⚠ ' + D.alerts.join(' · ')) : '✓ ALL 3 HOSTS HEALTHY', rx, H - 16);
   } else {
     // ----- PAGE 3: AI SUBSCRIPTION QUOTAS (Codex / Claude / Antigravity) -----
     const aq = P.ai_quotas || {};
@@ -6129,34 +8335,71 @@ function drawPixelCatCamp(t, alpha) {
     const cl = aq.claude || {};
     const ag = aq.antigravity || {};
     ctx.fillStyle = '#ffe57f'; ctx.font = '700 12px monospace';
-    ctx.fillText('★ AI QUOTAS', rx, 30);
+    ctx.fillText('★ AI QUOTAS', rx, 32);
     ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(255,255,255,0.45)';
-    ctx.fillText('3/3 · 点此翻页', rx + rw, 30);
+    ctx.fillText(`${pageIdxLabel}/${totalPages} · 点此翻页`, rx + rw - 56, 32);
     ctx.textAlign = 'left';
 
     const qCol = (rem) => rem == null ? '#64748b' : rem < 10 ? '#ff5252' : rem < 25 ? '#fbbf24' : '#22d3ee';
     const cx5 = typeof cx.rem_5h === 'number' ? cx.rem_5h : null;
     const cx7 = typeof cx.rem_7d === 'number' ? cx.rem_7d : null;
-    rpgBar('CODEX 5H', cx5 != null ? `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置 (${cx.plan || 'plus'})` : '等待同步…', cx5 ?? 0, qCol(cx5), 62);
-    rpgBar('CODEX 7D', cx7 != null ? `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置` : '--', cx7 ?? 0, cx7 != null && cx7 < 20 ? '#fbbf24' : '#38bdf8', 104);
+    rpgBar('CODEX 5H', cx5 != null ? `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置 (${cx.plan || 'plus'})` : '等待同步…', cx5 ?? 0, qCol(cx5), 76);
+    rpgBar('CODEX 7D', cx7 != null ? `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置` : '--', cx7 ?? 0, cx7 != null && cx7 < 20 ? '#fbbf24' : '#38bdf8', 118);
 
     const cl5 = typeof cl.rem_5h === 'number' ? cl.rem_5h : null;
     const cl7 = typeof cl.rem_7d === 'number' ? cl.rem_7d : null;
-    rpgBar('CLAUDE 5H', cl5 != null ? `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}` : '等待同步…', cl5 ?? 0, cl5 != null && cl5 < 20 ? '#fbbf24' : '#ff7b47', 156);
-    rpgBar('CLAUDE 7D', cl7 != null ? `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}` : '--', cl7 ?? 0, '#fb923c', 198);
+    rpgBar('CLAUDE 5H', cl5 != null ? `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}` : '等待同步…', cl5 ?? 0, cl5 != null && cl5 < 20 ? '#fbbf24' : '#ff7b47', 174);
+    rpgBar('CLAUDE 7D', cl7 != null ? `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}` : '--', cl7 ?? 0, '#fb923c', 216);
 
     const ag5 = typeof ag.rem_5h === 'number' ? ag.rem_5h : null;
     const ag7 = typeof ag.rem_7d === 'number' ? ag.rem_7d : null;
     if (ag5 != null || ag7 != null) {
-      rpgBar('AGY 5H', ag5 != null ? `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次` : '--', ag5 ?? 0, ag5 != null && ag5 < 20 ? '#fbbf24' : '#4285f4', 244);
-      rpgBar('AGY 7D', ag7 != null ? `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟` : '--', ag7 ?? 0, '#60a5fa', 284);
+      rpgBar('AGY 5H', ag5 != null ? `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次` : '--', ag5 ?? 0, ag5 != null && ag5 < 20 ? '#fbbf24' : '#4285f4', 272);
+      rpgBar('AGY 7D', ag7 != null ? `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟` : '--', ag7 ?? 0, '#60a5fa', 314);
     } else {
       ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
-      ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 248);
+      ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 274);
       ctx.fillStyle = '#93c5fd'; ctx.font = '600 13px monospace';
-      ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 272);
+      ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 298);
     }
+  }
+
+  // L4 营地底部深度感知摘要行（放在第 1 页本机硬件与状态页底部，与 AI QUOTAS 无关）
+  const campFootParts = [];
+  if (pageIdxLabel === 1) {
+    if (typeof thermalGpu.gpu_util_pct === 'number') {
+      const gMem = typeof thermalGpu.gpu_mem_used_mb === 'number'
+        ? ` ${(thermalGpu.gpu_mem_used_mb / 1024).toFixed(1)}G`
+        : '';
+      const gTmp = typeof thermalGpu.gpu_temp_c === 'number' ? ` ${Math.round(thermalGpu.gpu_temp_c)}°C` : '';
+      campFootParts.push(`GPU ${thermalGpu.gpu_util_pct}%${gMem}${gTmp}`);
+    } else if (thermalGpu.thermal_level && thermalGpu.thermal_level !== 'nominal') {
+      campFootParts.push(`热压力 ${thermalGpu.thermal_level}`);
+    }
+    if (sensingCfg.dev_context && devContext.branch) {
+      campFootParts.push(devContext.dirty_count > 0 ? `${devContext.branch} *${devContext.dirty_count}` : devContext.branch);
+    }
+    const codingMin = Math.round(((fgStatsToday.categories?.coding || 0)) / 60);
+    const readingMin = Math.round(((fgStatsToday.categories?.reading || 0)) / 60);
+    if (codingMin > 0 || readingMin > 0) {
+      const fStr = codingMin > 0 ? `编码 ${codingMin}m` : '';
+      const rStr = readingMin > 0 ? `阅读 ${readingMin}m` : '';
+      campFootParts.push([fStr, rStr].filter(Boolean).join('/'));
+    }
+    if (calendarNext.has_next && calendarNext.minutes_until >= 0 && calendarNext.minutes_until <= 180) {
+      campFootParts.push(`下场 ${calendarNext.minutes_until}m · ${calendarNext.title.slice(0, 10)}`);
+    } else if (powerNet.has_battery && !powerNet.charging && typeof powerNet.battery_rem_min === 'number' && powerNet.battery_rem_min > 0) {
+      const h = Math.floor(powerNet.battery_rem_min / 60);
+      const m = powerNet.battery_rem_min % 60;
+      campFootParts.push(`续航 ${h > 0 ? h + 'h' : ''}${m}m`);
+    }
+  }
+  if (campFootParts.length > 0) {
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
+    ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(campFootParts.join('  ·  '), rx, 372);
   }
 
   ctx.restore();
@@ -6165,12 +8408,14 @@ function drawPixelCatCamp(t, alpha) {
 // ===== 100% 统一画风的方块像素猫（与营地里坐在篝火旁的红围巾像素猫完全是同一只！）=====
 // 在 scale = 1.0 时，它的像素眼位置正好包裹锁屏大眼睛；缩小到 0.22 时就是营地里的那只像素猫！
 function drawContinuousCat(cx, cy, scale, bodyAlpha, t, running, pullingEdgeX) {
-  const ew = Math.min(W * 0.175, 152);
-  const eh = Math.min(H * 0.42, 168);
+  const { ew, eh } = getBaseEyeSize(false);
   const gap = ew * 1.48;
   const severe = !D.netOk || !D.pve.ok || !D.svcOk;
   const warn = D.alerts.length > 0;
-  const baseCol = severe ? '#ff3b30' : (warn ? '#ff9f0a' : '#29e3ff');
+  const themePrimary = (activeTheme && activeTheme.primary) || '#29e3ff';
+  const themeDeep = (activeTheme && activeTheme.deep) || '#0077cc';
+  const baseCol = severe ? '#ff3b30' : (warn ? '#ff9f0a' : themePrimary);
+  const endCol = severe ? '#b91c1c' : (warn ? '#b45309' : themeDeep);
 
   // 像素块基准单位 u：让猫头的 6×4 像素网格正好包住两只大眼睛（间距 gap）
   const u = Math.round(gap * 0.36);
@@ -6237,16 +8482,16 @@ function drawContinuousCat(cx, cy, scale, bodyAlpha, t, running, pullingEdgeX) {
     const ey = -0.1 * u * bodyAlpha;
     const g = ctx.createLinearGradient(ex, ey - curEh / 2, ex, ey + curEh / 2);
     g.addColorStop(0, '#ffffff');
-    g.addColorStop(0.2, bodyAlpha > 0.6 ? '#ffee58' : baseCol);
-    g.addColorStop(1, bodyAlpha > 0.6 ? '#ffb300' : '#0077cc');
+    g.addColorStop(0.2, baseCol);
+    g.addColorStop(1, endCol);
     ctx.fillStyle = g;
-    ctx.shadowColor = bodyAlpha > 0.6 ? '#ffee58' : baseCol;
+    ctx.shadowColor = baseCol;
     ctx.shadowBlur = 24 * scale;
     roundRect(ex - curEw / 2, ey - curEh / 2, curEw, curEh, curRad);
     ctx.fill();
     ctx.shadowBlur = 0;
 
-    // 眼内大瞳孔（显形后逐渐淡出成像素暖黄大眼，跑动时朝右看、拉幕布时朝左看）
+    // 眼内大瞳孔（显形后逐渐淡出成主题色像素大眼，跑动时朝右看、拉幕布时朝左看）
     const pupAlpha = Math.max(0, 1 - bodyAlpha * 0.75);
     if (pupAlpha > 0.05) {
       ctx.save();
@@ -6286,7 +8531,12 @@ function drawHydrateAlert(t) {
   ctx.fillStyle = bodyCol; ctx.fillRect(cx - s, cy - s*9, s*6, s*4);
   ctx.fillRect(cx - s, cy - s*10, s, s); ctx.fillRect(cx + s*4, cy - s*10, s, s);
   ctx.fillStyle = earIn; ctx.fillRect(cx, cy - s*9, s, s); ctx.fillRect(cx + s*3, cy - s*9, s, s);
-  ctx.fillStyle = '#ffee58'; ctx.fillRect(cx, cy - s*7, s, s); ctx.fillRect(cx + s*3, cy - s*7, s, s);
+  const hydrateEyeCol = (activeTheme && activeTheme.primary) || '#29e3ff';
+  ctx.save();
+  ctx.shadowColor = hydrateEyeCol;
+  ctx.shadowBlur = Math.max(4, s * 1.4);
+  ctx.fillStyle = hydrateEyeCol; ctx.fillRect(cx, cy - s*7, s, s); ctx.fillRect(cx + s*3, cy - s*7, s, s);
+  ctx.restore();
   ctx.fillStyle = '#ff8a80'; ctx.fillRect(cx + s*1.5, cy - s*6, s, s);
   ctx.fillStyle = darkCol; ctx.fillRect(cx + s*5, cy - s*2, s, s);
   ctx.fillRect(cx + s*6, cy - s*(3 + (tailStep === 1 ? 1 : 0)), s, s);
@@ -6325,6 +8575,13 @@ function drawApprovalStage(t) {
   drawEyesLockscreen(t, 1);
 
   const appKey = String(ap.app || 'claude').toLowerCase();
+  const risk = String(ap.risk || 'medium').toLowerCase();
+  const queueLen = Number(ap.queue_len) || 1;
+  const customOpts = Array.isArray(ap.options)
+    ? ap.options.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 4)
+    : [];
+  const isMulti = customOpts.length >= 2;
+
   const ar = lastArBounds || {
     x: W * 0.32,
     y: H * 0.24,
@@ -6335,89 +8592,193 @@ function drawApprovalStage(t) {
   };
 
   ctx.save();
-  // 2. 在 AR 眼镜左右两边放置两个大方块（左：拒绝，右：放行）
   const outerPad = Math.max(12, Math.round(W * 0.026));
-  const innerGap = Math.max(12, Math.round(W * 0.024));
-  const availLeft = Math.max(64, ar.x - outerPad - innerGap);
-  const availRight = Math.max(64, W - (ar.x + ar.w) - outerPad - innerGap);
-  const availSide = Math.min(availLeft, availRight);
-  const btnW = Math.round(Math.min(availSide, Math.max(88, H * 0.54)));
-  const btnH = Math.round(Math.min(Math.max(ar.h * 0.98, H * 0.46), H * 0.64));
-  const btnY = Math.round(Math.max(14, Math.min(H - btnH - 42, ar.gy - btnH / 2)));
 
-  const denyBtn = {
-    x: Math.round(ar.x - innerGap - btnW),
-    y: btnY,
-    w: btnW,
-    h: btnH,
-    decision: 'deny',
-  };
-  const allowBtn = {
-    x: Math.round(ar.x + ar.w + innerGap),
-    y: btnY,
-    w: btnW,
-    h: btnH,
-    decision: 'allow',
-  };
-  approvalBtns = [denyBtn, allowBtn];
+  // 高危操作脉冲红光边缘警示
+  if (risk === 'high') {
+    const pulse = 0.26 + 0.22 * (0.5 + 0.5 * Math.sin(t * 0.008));
+    ctx.strokeStyle = `rgba(255, 59, 92, ${pulse.toFixed(3)})`;
+    ctx.lineWidth = 6;
+    roundRect(3, 3, W - 6, H - 6, 18);
+    ctx.stroke();
+  }
 
-  const cardRad = Math.max(16, Math.min(24, Math.round(Math.min(btnW, btnH) * 0.18)));
-  const iconSz = Math.max(24, Math.min(44, Math.round(Math.min(btnW, btnH) * 0.30)));
-  const labelSz = Math.max(14, Math.min(22, Math.round(Math.min(btnW, btnH) * 0.15)));
-  const subSz = Math.max(10, Math.min(12, Math.round(labelSz * 0.62)));
-
-  // 左侧大方块：拒绝
-  ctx.fillStyle = 'rgba(255, 59, 92, 0.16)';
-  ctx.strokeStyle = 'rgba(255, 59, 92, 0.88)';
-  ctx.lineWidth = 2.5;
-  roundRect(denyBtn.x, denyBtn.y, denyBtn.w, denyBtn.h, cardRad);
+  // 顶部风险等级微徽章 + 排队角标
+  const riskMeta = risk === 'high'
+    ? { label: '⚠ 高危操作', bg: 'rgba(255, 59, 92, 0.22)', bd: 'rgba(255, 59, 92, 0.85)', fg: '#ff8da1' }
+    : risk === 'low'
+      ? { label: '✓ 低风险', bg: 'rgba(52, 211, 153, 0.18)', bd: 'rgba(52, 211, 153, 0.72)', fg: '#6ee7b7' }
+      : { label: isMulti ? '✦ 方案拍板' : '⚡ 需确认', bg: 'rgba(255, 159, 10, 0.20)', bd: 'rgba(255, 159, 10, 0.78)', fg: '#ffd080' };
+  const pillText = queueLen > 1 ? `${riskMeta.label} · 1/${queueLen}` : riskMeta.label;
+  ctx.font = '700 12px -apple-system, "PingFang SC", sans-serif';
+  const pw = Math.ceil(ctx.measureText(pillText).width) + 22;
+  const ph = 24;
+  const px = Math.round((W - pw) / 2);
+  const py = 10;
+  ctx.fillStyle = riskMeta.bg;
+  ctx.strokeStyle = riskMeta.bd;
+  ctx.lineWidth = 1.4;
+  roundRect(px, py, pw, ph, 12);
   ctx.fill();
   ctx.stroke();
-
+  ctx.fillStyle = riskMeta.fg;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#ff6b81';
-  ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
-  ctx.fillText('✕', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.37);
-  ctx.fillStyle = '#ffd6dc';
-  ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
-  ctx.fillText('拒绝', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.66);
-  ctx.fillStyle = 'rgba(255, 130, 148, 0.72)';
-  ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
-  ctx.fillText('DENY', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.82);
+  ctx.fillText(pillText, W * 0.5, py + ph / 2);
 
-  // 右侧大方块：放行
-  ctx.fillStyle = 'rgba(52, 211, 153, 0.18)';
-  ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)';
-  ctx.lineWidth = 2.5;
-  roundRect(allowBtn.x, allowBtn.y, allowBtn.w, allowBtn.h, cardRad);
-  ctx.fill();
-  ctx.stroke();
+  if (isMulti) {
+    // 多选项方案拍板布局（2–4 个大触控卡片 + 右上角取消按钮）
+    const optColors = [
+      { bg: 'rgba(41, 227, 255, 0.16)', bd: 'rgba(41, 227, 255, 0.86)', fg: '#d9faff', tag: '#29e3ff' },
+      { bg: 'rgba(52, 211, 153, 0.16)', bd: 'rgba(52, 211, 153, 0.86)', fg: '#d1fae5', tag: '#34d399' },
+      { bg: 'rgba(192, 132, 252, 0.16)', bd: 'rgba(192, 132, 252, 0.86)', fg: '#f3e8ff', tag: '#c084fc' },
+      { bg: 'rgba(255, 159, 10, 0.16)', bd: 'rgba(255, 159, 10, 0.86)', fg: '#ffedd5', tag: '#ff9f0a' },
+    ];
+    const letters = ['A', 'B', 'C', 'D'];
+    approvalBtns = [];
 
-  ctx.fillStyle = '#34d399';
-  ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
-  ctx.fillText('✓', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.37);
-  ctx.fillStyle = '#d1fae5';
-  ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
-  ctx.fillText('放行', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.66);
-  ctx.fillStyle = 'rgba(110, 231, 183, 0.75)';
-  ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
-  ctx.fillText('ALLOW', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.82);
+    // 右上角取消按钮
+    const cancelBtn = { x: W - outerPad - 58, y: 10, w: 58, h: 24, decision: 'deny' };
+    ctx.fillStyle = 'rgba(255, 59, 92, 0.14)';
+    ctx.strokeStyle = 'rgba(255, 59, 92, 0.65)';
+    ctx.lineWidth = 1.2;
+    roundRect(cancelBtn.x, cancelBtn.y, cancelBtn.w, cancelBtn.h, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ff8da1';
+    ctx.font = '600 11px -apple-system, "PingFang SC", sans-serif';
+    ctx.fillText('✕ 取消', cancelBtn.x + cancelBtn.w / 2, cancelBtn.y + cancelBtn.h / 2);
+    approvalBtns.push(cancelBtn);
 
-  // 3. 底部单行紧凑权限详情（不遮挡 AR 眼镜与左右大方块）
+    const n = customOpts.length;
+    const gap = 10;
+    const totalW = W - outerPad * 2;
+    const cardW = Math.floor((totalW - gap * (n - 1)) / n);
+    const cardH = Math.round(Math.min(Math.max(H * 0.27, 68), 104));
+    const cardY = H - cardH - 34;
+
+    for (let i = 0; i < n; i++) {
+      const c = optColors[i % optColors.length];
+      const bx = outerPad + i * (cardW + gap);
+      const btn = { x: bx, y: cardY, w: cardW, h: cardH, decision: customOpts[i] };
+      approvalBtns.push(btn);
+
+      ctx.fillStyle = c.bg;
+      ctx.strokeStyle = c.bd;
+      ctx.lineWidth = 2;
+      roundRect(bx, cardY, cardW, cardH, 16);
+      ctx.fill();
+      ctx.stroke();
+
+      // 选项序号标
+      ctx.fillStyle = c.tag;
+      ctx.font = '800 14px ui-monospace, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(letters[i], bx + cardW / 2, cardY + 20);
+
+      // 选项文字（最多 2 行紧凑排布）
+      ctx.fillStyle = c.fg;
+      const fontSz = cardW < 150 ? 12 : 14;
+      ctx.font = `600 ${fontSz}px -apple-system, "PingFang SC", sans-serif`;
+      const rawOpt = customOpts[i];
+      const maxLineW = cardW - 18;
+      if (ctx.measureText(rawOpt).width <= maxLineW) {
+        ctx.fillText(rawOpt, bx + cardW / 2, cardY + cardH * 0.62);
+      } else {
+        let cut = Math.max(4, Math.floor(rawOpt.length / 2));
+        while (cut > 3 && ctx.measureText(rawOpt.slice(0, cut)).width > maxLineW) cut--;
+        let l1 = rawOpt.slice(0, cut);
+        let l2 = rawOpt.slice(cut);
+        while (l2.length > 3 && ctx.measureText(l2).width > maxLineW) l2 = l2.slice(0, -2) + '…';
+        ctx.fillText(l1, bx + cardW / 2, cardY + cardH * 0.50);
+        ctx.fillText(l2, bx + cardW / 2, cardY + cardH * 0.74);
+      }
+    }
+  } else {
+    // 2. 经典二元审批：在 AR 眼镜左右两边放置两个大方块（左：拒绝，右：放行）
+    const innerGap = Math.max(12, Math.round(W * 0.024));
+    const availLeft = Math.max(64, ar.x - outerPad - innerGap);
+    const availRight = Math.max(64, W - (ar.x + ar.w) - outerPad - innerGap);
+    const availSide = Math.min(availLeft, availRight);
+    const btnW = Math.round(Math.min(availSide, Math.max(88, H * 0.54)));
+    const btnH = Math.round(Math.min(Math.max(ar.h * 0.98, H * 0.46), H * 0.64));
+    const btnY = Math.round(Math.max(38, Math.min(H - btnH - 42, ar.gy - btnH / 2)));
+
+    const denyBtn = {
+      x: Math.round(ar.x - innerGap - btnW),
+      y: btnY,
+      w: btnW,
+      h: btnH,
+      decision: 'deny',
+    };
+    const allowBtn = {
+      x: Math.round(ar.x + ar.w + innerGap),
+      y: btnY,
+      w: btnW,
+      h: btnH,
+      decision: 'allow',
+    };
+    approvalBtns = [denyBtn, allowBtn];
+
+    const cardRad = Math.max(16, Math.min(24, Math.round(Math.min(btnW, btnH) * 0.18)));
+    const iconSz = Math.max(24, Math.min(44, Math.round(Math.min(btnW, btnH) * 0.30)));
+    const labelSz = Math.max(14, Math.min(22, Math.round(Math.min(btnW, btnH) * 0.15)));
+    const subSz = Math.max(10, Math.min(12, Math.round(labelSz * 0.62)));
+
+    // 左侧大方块：拒绝
+    ctx.fillStyle = risk === 'high' ? 'rgba(255, 59, 92, 0.24)' : 'rgba(255, 59, 92, 0.16)';
+    ctx.strokeStyle = 'rgba(255, 59, 92, 0.90)';
+    ctx.lineWidth = risk === 'high' ? 3 : 2.5;
+    roundRect(denyBtn.x, denyBtn.y, denyBtn.w, denyBtn.h, cardRad);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ff6b81';
+    ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
+    ctx.fillText('✕', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.37);
+    ctx.fillStyle = '#ffd6dc';
+    ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
+    ctx.fillText('拒绝', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.66);
+    ctx.fillStyle = 'rgba(255, 130, 148, 0.72)';
+    ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
+    ctx.fillText('DENY', denyBtn.x + denyBtn.w / 2, denyBtn.y + denyBtn.h * 0.82);
+
+    // 右侧大方块：放行
+    ctx.fillStyle = risk === 'high' ? 'rgba(255, 159, 10, 0.16)' : 'rgba(52, 211, 153, 0.18)';
+    ctx.strokeStyle = risk === 'high' ? 'rgba(255, 159, 10, 0.88)' : 'rgba(52, 211, 153, 0.92)';
+    ctx.lineWidth = 2.5;
+    roundRect(allowBtn.x, allowBtn.y, allowBtn.w, allowBtn.h, cardRad);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = risk === 'high' ? '#ff9f0a' : '#34d399';
+    ctx.font = `700 ${iconSz}px -apple-system, sans-serif`;
+    ctx.fillText('✓', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.37);
+    ctx.fillStyle = risk === 'high' ? '#ffedd5' : '#d1fae5';
+    ctx.font = `700 ${labelSz}px -apple-system, "PingFang SC", sans-serif`;
+    ctx.fillText(risk === 'high' ? '仍放行' : '放行', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.66);
+    ctx.fillStyle = risk === 'high' ? 'rgba(255, 180, 70, 0.78)' : 'rgba(110, 231, 183, 0.75)';
+    ctx.font = `600 ${subSz}px ui-monospace, Menlo, monospace`;
+    ctx.fillText('ALLOW', allowBtn.x + allowBtn.w / 2, allowBtn.y + allowBtn.h * 0.82);
+  }
+
+  // 3. 底部单行紧凑权限详情
   const titleTxt = String(ap.title || ap.tool || '请求权限确认').trim();
   const detailTxt = String(ap.detail || ap.summary || '').trim();
   const combined = detailTxt && detailTxt !== titleTxt
     ? `${appKey.toUpperCase()} · ${titleTxt} — ${detailTxt}`
     : `${appKey.toUpperCase()} · ${titleTxt}`;
-  const barY = Math.min(H - 18, Math.max(btnY + btnH + 20, ar.y + ar.h + 20));
+  const barY = H - 16;
   const maxW = W - outerPad * 2;
   ctx.font = '500 13px -apple-system, "PingFang SC", ui-monospace, sans-serif';
   let shown = combined;
   while (shown.length > 8 && ctx.measureText(shown).width > maxW) {
     shown = shown.slice(0, -2) + '…';
   }
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+  ctx.fillStyle = risk === 'high' ? 'rgba(255, 196, 204, 0.90)' : 'rgba(255, 255, 255, 0.74)';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(shown, W * 0.5, barY);
@@ -6426,9 +8787,283 @@ function drawApprovalStage(t) {
   return true;
 }
 
+function drawDashboardCardOverlay(t) {
+  const c = P.dashboard_card;
+  if (!c || !c.id) { dashboardCardRect = null; return; }
+  const age = (Date.now() / 1000) - (Number(c.ts) || 0);
+  if (c.ttl && age > c.ttl + 2) {
+    P.dashboard_card = null;
+    dashboardCardRect = null;
+    return;
+  }
+  const palette = {
+    info: { bd: 'rgba(41, 227, 255, 0.82)', fg: '#29e3ff', icon: '◈' },
+    success: { bd: 'rgba(52, 211, 153, 0.85)', fg: '#34d399', icon: '✓' },
+    warn: { bd: 'rgba(255, 159, 10, 0.88)', fg: '#ff9f0a', icon: '⚠' },
+    error: { bd: 'rgba(255, 59, 92, 0.90)', fg: '#ff5272', icon: '✕' },
+  };
+  const st = palette[c.level] || palette.info;
+  const hasProg = typeof c.progress === 'number' && Number.isFinite(c.progress);
+  const cw = Math.min(W - 36, 440);
+  const ch = hasProg ? 92 : 76;
+  const cx = Math.round((W - cw) / 2);
+  const cy = H - ch - 14;
+  dashboardCardRect = { x: cx, y: cy, w: cw, h: ch };
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(8, 12, 20, 0.92)';
+  ctx.strokeStyle = st.bd;
+  ctx.lineWidth = 1.8;
+  ctx.shadowColor = st.fg;
+  ctx.shadowBlur = 12;
+  roundRect(cx, cy, cw, ch, 16);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  const appKey = String(c.app || '').trim().toLowerCase();
+  const appImg = appIconImgs[appKey];
+  const hasAppIcon = !!(appImg && appImg.complete && appImg.naturalWidth > 0);
+  const textLeft = hasAppIcon ? (cx + 56) : (cx + 16);
+
+  if (hasAppIcon) {
+    const ix = cx + 14;
+    const iy = cy + (hasProg ? 16 : 22);
+    const isz = 32;
+    ctx.save();
+    ctx.beginPath();
+    roundRect(ix, iy, isz, isz, 8);
+    ctx.clip();
+    ctx.drawImage(appImg, ix, iy, isz, isz);
+    ctx.restore();
+    ctx.strokeStyle = st.bd;
+    ctx.lineWidth = 1.2;
+    roundRect(ix, iy, isz, isz, 8);
+    ctx.stroke();
+  }
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = st.fg;
+  ctx.font = '700 14px -apple-system, "PingFang SC", sans-serif';
+  const titlePrefix = hasAppIcon ? '' : `${st.icon} `;
+  ctx.fillText(`${titlePrefix}${String(c.title || '仪表盘').slice(0, 26)}`, textLeft, cy + 22);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(255,255,255,0.42)';
+  ctx.font = '500 11px ui-monospace, Menlo, monospace';
+  const tag = hasProg ? `${Math.round(c.progress)}% · 轻点关闭` : `${String(c.app || 'MCP').toUpperCase()} · 轻点关闭`;
+  ctx.fillText(tag, cx + cw - 14, cy + 22);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.88)';
+  ctx.font = '400 12px -apple-system, "PingFang SC", sans-serif';
+  let bodyTxt = String(c.body || '').trim();
+  const maxBodyW = cw - (textLeft - cx) - 16;
+  while (bodyTxt.length > 6 && ctx.measureText(bodyTxt).width > maxBodyW) {
+    bodyTxt = bodyTxt.slice(0, -2) + '…';
+  }
+  ctx.fillText(bodyTxt, textLeft, cy + 48);
+
+  if (hasProg) {
+    const bx = cx + 16, by = cy + ch - 18, bw = cw - 32, bh = 6;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    roundRect(bx, by, bw, bh, 3);
+    ctx.fill();
+    const pct = Math.max(0, Math.min(100, c.progress)) / 100;
+    ctx.fillStyle = st.fg;
+    roundRect(bx, by, Math.max(6, Math.round(bw * pct)), bh, 3);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawNodeAlertOverlay(t) {
+  const curList = Array.isArray(D.alerts) ? D.alerts : [];
+  const curSig = curList.join('|');
+  const dismissed = dismissedAlertSig && curSig === dismissedAlertSig;
+  const hasAlerts = !dismissed && curList.length > 0;
+  if (!hasAlerts && t > nodeAlertBanner.until) {
+    nodeAlertRect = null;
+    return;
+  }
+  const txt = (t <= nodeAlertBanner.until && nodeAlertBanner.text)
+    ? nodeAlertBanner.text
+    : (hasAlerts ? curList.slice(0, 2).join(' · ') : '');
+  if (!txt) {
+    nodeAlertRect = null;
+    return;
+  }
+
+  const pulse = 0.72 + 0.28 * Math.sin(t * 0.008);
+  ctx.save();
+  // 冒烟小蒸汽（猫眼上方轻微飘动）
+  for (let i = 0; i < 3; i++) {
+    const phase = ((t * 0.0009 + i * 0.33) % 1);
+    const sx = W * 0.5 + (i - 1) * 34 + Math.sin(phase * 6 + i) * 6;
+    const sy = H * 0.22 - phase * 26;
+    ctx.fillStyle = `rgba(255, 110, 96, ${((1 - phase) * 0.42).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.5 + phase * 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 顶部紧凑告警胶囊（轻点即可关闭）
+  ctx.font = '700 12px -apple-system, "PingFang SC", sans-serif';
+  const label = `⚠ 节点告警 · ${txt}  ✕`;
+  let shown = label;
+  const maxW = W - 40;
+  while (shown.length > 10 && ctx.measureText(shown).width > maxW - 24) {
+    shown = shown.slice(0, -4) + '… ✕';
+  }
+  const pw = Math.min(maxW, Math.ceil(ctx.measureText(shown).width) + 26);
+  const ph = 28;
+  const px = Math.round((W - pw) / 2);
+  const py = 10;
+  nodeAlertRect = { x: px - 8, y: py - 6, w: pw + 16, h: ph + 12 };
+  ctx.fillStyle = `rgba(127, 29, 29, ${(0.72 * pulse).toFixed(3)})`;
+  ctx.strokeStyle = `rgba(255, 82, 82, ${(0.92 * pulse).toFixed(3)})`;
+  ctx.lineWidth = 1.5;
+  roundRect(px, py, pw, ph, 14);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fecaca';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(shown, W * 0.5, py + ph / 2);
+  ctx.restore();
+}
+
+function drawActiveDispatchPill(t) {
+  const d = P.active_dispatch;
+  if (!d || !d.id) return;
+  const appKey = String(d.app || d.agent || 'claude').trim().toLowerCase();
+  const appLabel = appKey === 'claude' ? 'Claude' : (appKey === 'codex' ? 'Codex' : 'Antigravity');
+  const elapsedSec = Math.max(0, Math.floor((Date.now() / 1000) - Number(d.started_at || 0)));
+  const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+  const ss = String(elapsedSec % 60).padStart(2, '0');
+  const headText = `${appLabel} · ${mm}:${ss}`;
+  const rawProg = String(d.progress || d.prompt || '正在执行...').trim() || '正在执行...';
+
+  ctx.save();
+  ctx.font = '600 10.5px ui-monospace, Menlo, -apple-system, sans-serif';
+  const headW = ctx.measureText(headText).width;
+  ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  const progW = Math.min(260, ctx.measureText(rawProg).width);
+  ctx.restore();
+
+  const maxPw = Math.min(W - 32, 372);
+  const pw = Math.min(maxPw, Math.max(196, Math.ceil(Math.max(headW, progW) + 84)));
+  const ph = 38;
+
+  enqueueStatusPill(
+    pw,
+    ph,
+    (px, py, w, h) => {
+      const breathe = 0.72 + 0.28 * Math.sin(t * 0.004);
+      const accent = (activeTheme && activeTheme.primary) ? activeTheme.primary : '#29e3ff';
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(8, 12, 20, 0.90)';
+      roundRect(px, py, w, h, h * 0.5);
+      ctx.fill();
+
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.45 + 0.25 * breathe;
+      ctx.lineWidth = 1.25;
+      roundRect(px, py, w, h, h * 0.5);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // Left icon + spinning activity ring
+      const cx = px + 19;
+      const cy = py + h * 0.5;
+      const appImg = appIconImgs[appKey];
+      if (appImg && appImg.complete && appImg.naturalWidth > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, 9.5, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(appImg, cx - 9.5, cy - 9.5, 19, 19);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const spin = (t * 0.0045) % (Math.PI * 2);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 12, spin, spin + Math.PI * 1.15);
+      ctx.stroke();
+
+      // Middle text: agent + elapsed on top, live progress below
+      const textX = px + 38;
+      const closeCx = px + w - 19;
+      const maxTextW = Math.max(60, (closeCx - 16) - textX);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = '600 10px ui-monospace, Menlo, -apple-system, sans-serif';
+      ctx.fillStyle = accent;
+      ctx.globalAlpha = 0.92;
+      ctx.fillText(headText, textX, py + 12.5);
+
+      ctx.globalAlpha = 1;
+      ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.94)';
+      let prog = rawProg;
+      while (prog.length > 4 && ctx.measureText(prog).width > maxTextW) {
+        prog = prog.slice(0, -2) + '…';
+      }
+      ctx.fillText(prog, textX, py + 26.5);
+
+      // Right circular × cancel button
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.10)';
+      ctx.beginPath();
+      ctx.arc(closeCx, cy, 10.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+      ctx.lineWidth = 1.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(closeCx - 3.6, cy - 3.6);
+      ctx.lineTo(closeCx + 3.6, cy + 3.6);
+      ctx.moveTo(closeCx + 3.6, cy - 3.6);
+      ctx.lineTo(closeCx - 3.6, cy + 3.6);
+      ctx.stroke();
+
+      ctx.restore();
+    },
+    (px, py, w, h) => {
+      dispatchPillRect = { x: px, y: py, w, h };
+      dispatchCloseRect = { x: px + w - 40, y: py - 6, w: 46, h: h + 12 };
+    }
+  );
+}
+
 // ===== 主循环（硬优先级舞台调度 + OLED 防烧屏微像素漂移 + 夜间自动压暗）=====
 // 优先级：1.锁屏休眠 > 2.审批弹窗 > 3.深睡/喝水 > 4.语音对话 > 5.任务完成双闪 > 6.ON AIR 会议 > 7.番茄钟 > 8.影音舞台 > 9.前台道具/待机
 function loop(t) {
+  if (window.innerWidth > 0 && window.innerHeight > 0 && (window.innerWidth !== PHYS_W || window.innerHeight !== PHYS_H)) {
+    resize();
+  }
+  if (W <= 0 || H <= 0) {
+    requestAnimationFrame(loop);
+    return;
+  }
+  let scheduledNext = false;
+  const scheduleNext = (delayMs = 0) => {
+    if (scheduledNext) return;
+    scheduledNext = true;
+    if (delayMs > 0) {
+      setTimeout(() => requestAnimationFrame(loop), delayMs);
+    } else {
+      requestAnimationFrame(loop);
+    }
+  };
+  try {
   ctx.clearRect(0, 0, W, H);
   const [shiftX, shiftY] = getBurnInShift();
   ctx.save();
@@ -6436,16 +9071,21 @@ function loop(t) {
 
   resetPillDock();
   followupBtn = null;
-  const finishFrame = (withNightDim) => {
+  dispatchPillRect = null;
+  dispatchCloseRect = null;
+  const finishFrame = (withNightDim, sleepThrottle = false) => {
     if (withNightDim) drawFullscreenDimOverlay();
     flushPillDock();
     ctx.restore();
-    requestAnimationFrame(loop);
+    const delayMs = typeof sleepThrottle === 'number' ? sleepThrottle : (sleepThrottle ? 250 : 0);
+    scheduleNext(delayMs);
   };
 
   // 1. 系统锁屏即时联动（最高优先级）：0.45 秒优雅闭眼渐黑 → 100% 纯黑 OLED 全灭休眠
+  // 若用户刚打开 App 或刚触碰手机屏幕，保持亮屏可操作，绝不强行黑屏
+  const localUserActive = t < localWakeUntil;
   const hasPreviewLockBypass = forceCrt || forceOnAir || forceFgRaw || forcePomo || forceDictation || forceVolRaw || forceFocus || forcePowerNet || forcePeripheral;
-  if ((P.screen_locked || motionFaceDown) && !hasPreviewLockBypass) {
+  if ((motionFaceDown || (P.screen_locked && !localUserActive)) && !hasPreviewLockBypass) {
     const el = motionFaceDown ? 9999 : (lockSleepStartAt > 0 ? (t - lockSleepStartAt) : 9999);
     if (el < 450) {
       const k = Math.max(0, Math.min(1, el / 450));
@@ -6455,10 +9095,11 @@ function loop(t) {
       ctx.fillStyle = `rgba(0, 0, 0, ${(k * 0.92).toFixed(3)})`;
       ctx.fillRect(-6, -6, W + 12, H + 12);
       ctx.restore();
+      finishFrame(false, false);
     } else {
       scene = 'eyes';
+      finishFrame(false, true);
     }
-    finishFrame(false);
     return;
   }
 
@@ -6468,23 +9109,23 @@ function loop(t) {
     return;
   }
 
-  // 3a. 离开超过 10 分钟：100% 纯黑 OLED 像素全灭休息，人回来瞬间免解锁亮屏
-  if (P.deep_sleep && !isPomoActive() && !isVideoStageActive() && !isOnAirStageActive() && !isDictationActive() && !forceFgRaw && !forceFocus && !forcePowerNet && !forcePeripheral) {
+  // 3a. 离开超过 10 分钟：仅在手机本身也无人操作时才 100% 纯黑 OLED 休眠；打开 App 或触碰屏幕立刻唤醒
+  if (P.deep_sleep && !localUserActive && !isPomoActive() && !isVideoStageActive() && !isOnAirStageActive() && !isDictationActive() && !forceFgRaw && !forceFocus && !forcePowerNet && !forcePeripheral) {
     scene = 'eyes';
-    finishFrame(false);
+    finishFrame(false, true);
     return;
   }
 
-  // 3b. 连续久坐满 1 小时：像素小猫端水杯提醒喝水休息
-  if (hydrateActive) {
-    drawHydrateAlert(t);
+  // 3b. 小橘子语音对话专属纯黑舞台（优先级高于喝水提醒，对话中绝不被打断）
+  if (isVoiceStageActive(t)) {
+    drawVoiceStage(t);
     finishFrame(true);
     return;
   }
 
-  // 4. 小橘子语音对话专属纯黑舞台
-  if (isVoiceStageActive(t)) {
-    drawVoiceStage(t);
+  // 4. 连续久坐满 1 小时：像素小猫端水杯提醒喝水休息
+  if (hydrateActive) {
+    drawHydrateAlert(t);
     finishFrame(true);
     return;
   }
@@ -6498,6 +9139,7 @@ function loop(t) {
   // 6. 会议 / 通话中录音棚 ON AIR 勿扰舞台
   if (isOnAirStageActive()) {
     drawOnAirStage(t);
+    drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
     finishFrame(true);
     return;
@@ -6510,6 +9152,7 @@ function loop(t) {
   if (!pomoActiveNow && isVideoStageActive()) {
     drawCrtVideoStage(t);
     drawDictationPill(t);
+    drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
     finishFrame(true);
     return;
@@ -6519,60 +9162,49 @@ function loop(t) {
   if (!pomoActiveNow && isMusicStageActive()) {
     drawMusicStage(t);
     drawDictationPill(t);
+    drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
     finishFrame(true);
     return;
   }
 
   // 8c. 独立模式专属舞台（环境音律动灯 / 深夜护眼床头 StandBy 时钟）
-  if (!pomoActiveNow && typeof window.drawStandaloneStage === 'function' && window.drawStandaloneStage(ctx, W, H, t)) {
+  const standaloneStageKind = !pomoActiveNow && typeof window.drawStandaloneStage === 'function'
+    ? window.drawStandaloneStage(ctx, W, H, t)
+    : false;
+  if (standaloneStageKind) {
     drawPowerNetOverlays(t);
-    finishFrame(true);
+    // 床头时钟降频至 ~10fps（较 60fps 省电约 83% 且秒针/翻页仍顺滑）
+    finishFrame(true, standaloneStageKind === 'clock' ? 100 : false);
     return;
   }
 
   followupBtn = null;
   function drawFollowupPill() {
-    const fh = P.followup_hint;
-    if (!fh || !fh.active) return;
-    const pw = Math.min(W - 48, 390), ph = 34;
-    const px = (W - pw) / 2, py = H - ph - 12;
-    followupBtn = { x: px, y: py, w: pw, h: ph };
-    ctx.save();
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-    ctx.strokeStyle = activeTheme.primary;
-    ctx.lineWidth = 1.6;
-    ctx.shadowColor = activeTheme.primary;
-    ctx.shadowBlur = 10;
-    roundRect(px, py, pw, ph, 17);
-    ctx.fill(); ctx.stroke();
-    ctx.shadowBlur = 0;
-    ctx.font = '600 12px -apple-system, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#e2e8f0';
-    const txt = String(fh.summary || '后台任务已完成').slice(0, 22);
-    ctx.fillText('💬 ' + txt, px + 14, py + 21);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = activeTheme.soft;
-    ctx.fillText('点此追问 ▸', px + pw - 14, py + 21);
-    ctx.restore();
+    // 追问胶囊已简化移除：自然继续开口即追问，不再弹出冗余底部按钮
+    return;
   }
   if (scene === 'eyes') {
     drawEyesLockscreen(t, 1);
-    drawFollowupPill();
+    drawNodeAlertOverlay(t);
+    drawDashboardCardOverlay(t);
+    drawActiveDispatchPill(t);
+    if (!P.dashboard_card) drawFollowupPill();
+    drawHolidayEasterEggOverlay(t);
     const busyNow = !!((P.agent_busy && P.agent_busy.active) || (D.pve.cpu || 0) >= 70 || (D.hwAi.cpu || 0) >= 70);
-    const fgQuiet = fgApp.is_fullscreen || (fgApp.category && fgApp.category !== 'normal') || focusMode.active;
+    const fgQuiet = fgApp.is_fullscreen || (fgApp.category && fgApp.category !== 'normal') || focusMode.active || holidayOverlay.active;
     // 人在桌前时，定时自动上演完整“眼睛显形猫 → 缩小 → 跑去右边 → 拉出监控”一镜到底！（番茄钟、戴 VR 干活、全屏或前台专注期间不打扰）
-    if (P.present && !camStream && !isPomoActive() && !busyNow && !fgQuiet && t > nextAutoShowAt) {
+    if (P.present && !camStream && !isPomoActive() && !busyNow && !fgQuiet && !isVoiceStageActive(t) && t > nextAutoShowAt) {
       triggerOpenSequence(true);
     }
   } else if (scene === 'camp') {
     drawPixelCatCamp(t, 1);
+    drawActiveDispatchPill(t);
     drawFollowupPill();
     if ((t - lastInteract) > IDLE_LOCK_MS) {
       triggerCloseSequence();
     } else if ((t - lastPageFlip) > PAGE_CYCLE_MS) {
-      panelPage = (panelPage + 1) % 3;
+      panelPage = (panelPage + 1) % getCampPageCount();
       lastPageFlip = t;
     }
   } else if (scene === 'opening' || scene === 'closing') {
@@ -6637,15 +9269,35 @@ function loop(t) {
   drawFocusModePill(t);
   drawPowerNetOverlays(t);
   drawPeripheralToast(t);
+  drawAmbientMicroLayer(t);
+  drawAmbientNoticePill(t);
   drawDictationPill(t);
   drawVolumeHudOverlay(t);
   flushPillDock();
   ctx.restore();
-  requestAnimationFrame(loop);
+  scheduleNext(0);
+  } catch (err) {
+    try { console.error('[OLED loop error]', err); } catch (_) {}
+    try { applyCanvasTransform(); } catch (_) {}
+    scheduleNext(120);
+  }
 }
+window.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    ptr.down = false;
+    eyeDragMode = '';
+  } else {
+    motionFaceDown = false;
+    bumpLocalWake(60000);
+    resize();
+  }
+});
+window.addEventListener('focus', () => {
+  motionFaceDown = false;
+  bumpLocalWake(60000);
+});
 requestAnimationFrame(loop);
 </script>
-<script src="./bridge.js"></script>
 <script src="./standalone.js"></script>
 </body>
 </html>

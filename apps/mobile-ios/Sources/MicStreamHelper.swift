@@ -7,11 +7,16 @@ final class MicStreamHelper {
     private let engine = AVAudioEngine()
     private let uploadQueue = DispatchQueue(label: "com.xiaoju.desk.micstream")
     private let desktopUrlProvider: () -> String
+    private let tokenProvider: () -> String
     private var running = false
     private var accumulator = Data()
 
-    init(desktopUrlProvider: @escaping () -> String) {
+    init(
+        desktopUrlProvider: @escaping () -> String,
+        tokenProvider: @escaping () -> String = { "" }
+    ) {
         self.desktopUrlProvider = desktopUrlProvider
+        self.tokenProvider = tokenProvider
     }
 
     @discardableResult
@@ -23,7 +28,11 @@ final class MicStreamHelper {
 
         let session = AVAudioSession.sharedInstance()
         guard session.recordPermission == .granted else {
-            session.requestRecordPermission { _ in }
+            session.requestRecordPermission { [weak self] granted in
+                if granted {
+                    DispatchQueue.main.async { _ = self?.start() }
+                }
+            }
             return false
         }
 
@@ -36,6 +45,9 @@ final class MicStreamHelper {
 
         let input = engine.inputNode
         let hwFormat = input.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            return false
+        }
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 16000,
@@ -45,7 +57,10 @@ final class MicStreamHelper {
             return false
         }
 
-        accumulator.removeAll(keepingCapacity: true)
+        uploadQueue.async {
+            self.accumulator.removeAll(keepingCapacity: true)
+        }
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
             let ratio = 16000.0 / hwFormat.sampleRate
@@ -68,6 +83,7 @@ final class MicStreamHelper {
                 let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
                 let chunk = Data(bytes: ptr, count: byteCount)
                 self.uploadQueue.async {
+                    guard self.running else { return }
                     self.accumulator.append(chunk)
                     if self.accumulator.count >= 6400 {
                         let payload = self.accumulator
@@ -90,9 +106,13 @@ final class MicStreamHelper {
 
     func stop() {
         guard running else { return }
+        running = false
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        running = false
+        uploadQueue.async {
+            self.accumulator.removeAll(keepingCapacity: true)
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func postChunk(_ data: Data) {
@@ -101,6 +121,10 @@ final class MicStreamHelper {
         var req = URLRequest(url: url, timeoutInterval: 2.0)
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let tok = tokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty {
+            req.setValue(tok, forHTTPHeaderField: "X-XiaoJu-Token")
+        }
         req.httpBody = data
         URLSession.shared.dataTask(with: req).resume()
     }

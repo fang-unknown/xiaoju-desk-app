@@ -4,6 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MARKER: &str = "xiaoju-desk-app";
+const HOOK_BIN_MARKER: &str = "xiaoju-desk-hook";
+
+fn contains_xiaoju_marker(s: &str) -> bool {
+    s.contains(MARKER) || s.contains(HOOK_BIN_MARKER)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HookStatus {
@@ -18,10 +23,25 @@ pub struct HookStatus {
 }
 
 fn current_exe_str() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "xiaoju-desk-app".to_string())
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let hook_name = if cfg!(target_os = "windows") {
+                "xiaoju-desk-hook.exe"
+            } else {
+                "xiaoju-desk-hook"
+            };
+            let sibling = dir.join(hook_name);
+            if sibling.is_file() {
+                if let Some(s) = sibling.to_str() {
+                    return s.to_string();
+                }
+            }
+        }
+        if let Some(s) = exe.to_str() {
+            return s.to_string();
+        }
+    }
+    "xiaoju-desk-app".to_string()
 }
 
 fn backup_once(path: &Path) {
@@ -35,7 +55,7 @@ fn backup_once(path: &Path) {
 }
 
 fn hook_entry_contains_marker(val: &Value) -> bool {
-    val.to_string().contains(MARKER)
+    contains_xiaoju_marker(&val.to_string())
 }
 
 pub fn merge_claude_settings(raw: &str, exe_path: &str) -> Result<String, String> {
@@ -118,7 +138,7 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
     let claude_dir = home.join(".claude");
     let claude_cfg = claude_dir.join("settings.json");
     let claude_content = fs::read_to_string(&claude_cfg).unwrap_or_default();
-    let claude_installed = claude_content.contains(MARKER);
+    let claude_installed = contains_xiaoju_marker(&claude_content);
     let claude_status = HookStatus {
         tool: "claude".into(),
         label: "Claude Code".into(),
@@ -145,11 +165,8 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
     let codex_dir = home.join(".codex");
     let codex_cfg = codex_dir.join("config.toml");
     let codex_content = fs::read_to_string(&codex_cfg).unwrap_or_default();
-    let codex_installed = codex_content.contains(MARKER);
-    let codex_has_custom_notify = codex_content.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("notify") && t.contains('=') && !t.contains(MARKER)
-    });
+    let codex_installed = contains_xiaoju_marker(&codex_content);
+    let codex_has_custom_notify = has_top_level_custom_codex_notify(&codex_content);
     let codex_status = HookStatus {
         tool: "codex".into(),
         label: "Codex".into(),
@@ -199,7 +216,7 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
 
     // 4. Gemini (Gemini CLI / Gemini Desktop App)
     let gemini_tmp = home.join(".gemini").join("tmp");
-    let gemini_app = std::path::Path::new("/Applications/Gemini.app").exists();
+    let gemini_app = cfg!(target_os = "macos") && std::path::Path::new("/Applications/Gemini.app").exists();
     let gemini_detected = gemini_tmp.is_dir() || gemini_app || home.join(".gemini").is_dir();
     let gemini_status = HookStatus {
         tool: "gemini".into(),
@@ -219,7 +236,59 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
         },
     };
 
-    vec![claude_status, codex_status, agy_status, gemini_status]
+    let mut list = vec![claude_status, codex_status, agy_status, gemini_status];
+
+    // Append all other auto-discovered local agents (domestic & global IDE/desktop/CLI)
+    for ag in crate::agent_registry::get_discovered_agents_cached() {
+        if matches!(
+            ag.key.as_str(),
+            "claude" | "codex" | "antigravity" | "gemini"
+        ) {
+            continue;
+        }
+        let cfg_path = ag
+            .app_bundle
+            .clone()
+            .or_else(|| ag.watch_paths.first().map(|w| w.path.display().to_string()))
+            .or_else(|| ag.cli_path.clone())
+            .unwrap_or_default();
+        let detail = if !ag.watch_paths.is_empty() {
+            "自动发现 · 无侵入活跃监听（AR 眼镜同步）".into()
+        } else if ag.app_bundle.is_some() {
+            "自动发现 · 桌面应用通知监听（AR 眼镜同步）".into()
+        } else {
+            "自动发现 · 支持 MCP / 通用事件上报".into()
+        };
+        list.push(HookStatus {
+            tool: ag.key,
+            label: ag.label,
+            detected: true,
+            installed: true,
+            mode: "passive".into(),
+            config_path: cfg_path,
+            detail,
+        });
+    }
+
+    list
+}
+
+fn has_top_level_custom_codex_notify(raw: &str) -> bool {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') {
+            break;
+        }
+        if let Some((key, _)) = t.split_once('=') {
+            if key.trim() == "notify" && !contains_xiaoju_marker(t) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn install_hook(tool: &str) -> Result<String, String> {
@@ -243,18 +312,32 @@ pub fn install_hook(tool: &str) -> Result<String, String> {
                 return Err("未找到 ~/.codex/config.toml".into());
             }
             let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
-            if raw.contains(MARKER) {
+            if contains_xiaoju_marker(&raw) {
                 return Ok("Codex 已接入".into());
             }
-            if raw.lines().any(|l| {
-                let t = l.trim();
-                t.starts_with("notify") && t.contains('=')
-            }) {
+            if has_top_level_custom_codex_notify(&raw) {
                 return Ok("已启用无侵入监听（保留现有 notify 配置）".into());
             }
             backup_once(&cfg);
-            let line = format!("\nnotify = [\"{}\", \"hook\", \"codex-done\"]\n", exe);
-            fs::write(&cfg, format!("{}{}", raw.trim_end(), line)).map_err(|e| e.to_string())?;
+            // Must be placed at root level BEFORE the first [table] header,
+            // and JSON-escaped so Windows backslashes remain valid TOML.
+            let exe_lit = serde_json::to_string(&exe).unwrap_or_else(|_| format!("\"{}\"", exe));
+            let notify_line = format!("notify = [{}, \"hook\", \"codex-done\"]", exe_lit);
+            let mut out_lines: Vec<String> = Vec::new();
+            let mut inserted = false;
+            for l in raw.lines() {
+                if !inserted && l.trim_start().starts_with('[') {
+                    out_lines.push(notify_line.clone());
+                    out_lines.push(String::new());
+                    inserted = true;
+                }
+                out_lines.push(l.to_string());
+            }
+            if !inserted {
+                out_lines.push(notify_line);
+            }
+            let updated = format!("{}\n", out_lines.join("\n").trim_end());
+            fs::write(&cfg, updated).map_err(|e| e.to_string())?;
             Ok("已无损接入 Codex（原配置已备份）".into())
         }
         _ => Ok("该工具已通过无侵入文件监听自动支持".into()),
@@ -282,7 +365,7 @@ pub fn uninstall_hook(tool: &str) -> Result<String, String> {
             let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
             let filtered: Vec<&str> = raw
                 .lines()
-                .filter(|l| !(l.trim().starts_with("notify") && l.contains(MARKER)))
+                .filter(|l| !(l.trim().starts_with("notify") && contains_xiaoju_marker(l)))
                 .collect();
             fs::write(&cfg, format!("{}\n", filtered.join("\n"))).map_err(|e| e.to_string())?;
             Ok("已移除 XiaoJu 的 Codex notify 配置".into())

@@ -7,8 +7,11 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -18,9 +21,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MicStreamHelper(
     private val context: Context,
     private val desktopUrlProvider: () -> String,
+    private val tokenProvider: () -> String = { "" },
 ) {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
+    private val http = SharedHttp.client.newBuilder()
+        .connectTimeout(2, TimeUnit.SECONDS)
+        .readTimeout(2, TimeUnit.SECONDS)
+        .writeTimeout(2, TimeUnit.SECONDS)
+        .build()
+    private val pcmMediaType = "application/octet-stream".toMediaType()
 
     fun start(): Boolean {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
@@ -98,22 +108,15 @@ class MicStreamHelper(
     }
 
     private fun postPcmChunk(endpoint: String, data: ByteArray, length: Int) {
-        var conn: HttpURLConnection? = null
         try {
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 2000
-                readTimeout = 2000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setFixedLengthStreamingMode(length)
+            val rb = Request.Builder()
+                .url(endpoint)
+                .post(data.toRequestBody(pcmMediaType, 0, length))
+            val tok = tokenProvider().trim()
+            if (tok.isNotEmpty()) {
+                rb.header("X-XiaoJu-Token", tok)
             }
-            conn.outputStream.use { os ->
-                os.write(data, 0, length)
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            stream?.use { it.readBytes() }
+            http.newCall(rb.build()).execute().use { it.body?.close() }
         } catch (_: Exception) {
         }
     }

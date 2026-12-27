@@ -13,7 +13,20 @@ final class TelemetryClient {
     private let keyEndpoint = "xiaoju.telemetry.endpoint"
     private let keyLastPingDay = "xiaoju.telemetry.last_ping_day"
 
-    private(set) var cachedUpdateJSON: String = ""
+    private let cacheLock = NSLock()
+    private var _cachedUpdateJSON: String = ""
+    var cachedUpdateJSON: String {
+        get {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            return _cachedUpdateJSON
+        }
+        set {
+            cacheLock.lock()
+            _cachedUpdateJSON = newValue
+            cacheLock.unlock()
+        }
+    }
 
     private init() {
         if defaults.object(forKey: keyEnabled) == nil {

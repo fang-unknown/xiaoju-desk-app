@@ -102,20 +102,20 @@ pub async fn transcribe_wav_offline(wav_bytes: &[u8]) -> Result<String, String> 
     ));
     fs::write(&tmp_wav, wav_bytes).map_err(|e| format!("写入临时 WAV 失败: {}", e))?;
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new(&cli)
-            .args([
-                &format!("--sense-voice-model={}", model_path.display()),
-                &format!("--tokens={}", tokens_path.display()),
-                "--num-threads=2",
-                &tmp_wav.display().to_string(),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-    )
-    .await;
+    let mut cmd = Command::new(&cli);
+    cmd.args([
+        &format!("--sense-voice-model={}", model_path.display()),
+        &format!("--tokens={}", tokens_path.display()),
+        "--num-threads=2",
+        &tmp_wav.display().to_string(),
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output()).await;
     let _ = fs::remove_file(&tmp_wav);
 
     let output = out
@@ -146,12 +146,7 @@ pub async fn transcribe_and_dispatch(state: AppState, wav_bytes: Vec<u8>) {
     match transcribe_wav_offline(&wav_bytes).await {
         Ok(raw_text) => {
             let (has_wake, command) = strip_wake_word(&raw_text, &cfg.wake_word);
-            let pending_approval = state
-                .inner
-                .read()
-                .ok()
-                .and_then(|g| g.pending_approval.as_ref().map(|_| true))
-                .unwrap_or(false);
+            let pending_approval = state.current_approval().is_some();
 
             if has_wake || in_followup || pending_approval {
                 let final_prompt = if command.is_empty() { raw_text } else { command };

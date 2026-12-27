@@ -99,6 +99,19 @@ fn global_audio_buf() -> &'static Mutex<AudioStreamBuffer> {
 }
 
 pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
+    // Always update live mic level from incoming remote PCM, independent of whether offline voice models are installed.
+    if bytes.len() >= 2 {
+        let count = bytes.len() / 2;
+        let mut sum_sq = 0.0f64;
+        for pair in bytes.chunks_exact(2) {
+            let s = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / (count as f64)).sqrt() as f32;
+        let level = (rms * 8.0).clamp(0.0, 1.0);
+        state.set_mic_level(level);
+    }
+
     // Prefer routing directly into the native Sherpa-ONNX KWS + SenseVoice engine
     // so the Android app works seamlessly as a wireless wake-word microphone.
     if crate::voice::native_engine::push_remote_pcm_le(bytes) {

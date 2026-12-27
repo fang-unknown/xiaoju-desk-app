@@ -15,33 +15,105 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
-            args: ""
-          - platform: macos-latest
-            args: ""
+          - name: windows-x64
+            platform: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            args: "--target x86_64-pc-windows-msvc"
+          - name: macos-aarch64
+            platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin"
+          - name: macos-x86_64
+            platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin"
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Fetch sherpa-onnx native runtime (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: |
+          set -e
+          VER="v1.12.35"
+          ARCHIVE="sherpa-onnx-${VER}-osx-universal2-shared-no-tts-lib.tar.bz2"
+          curl -fL --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/${VER}/${ARCHIVE}" -o /tmp/sherpa.tar.bz2
+          mkdir -p /tmp/sherpa-extract apps/desktop/src-tauri/libs
+          tar -xjf /tmp/sherpa.tar.bz2 -C /tmp/sherpa-extract
+          ROOT=$(find /tmp/sherpa-extract -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          cp -av "${ROOT}"/lib/*.dylib apps/desktop/src-tauri/libs/
+          if [ -f "${ROOT}/include/sherpa-onnx/c-api/c-api.h" ]; then
+            cp -f "${ROOT}/include/sherpa-onnx/c-api/c-api.h" apps/desktop/src-tauri/native/sherpa/c-api.h
+          fi
+          ls -la apps/desktop/src-tauri/libs/
+
+      - name: Fetch sherpa-onnx native runtime & build hook helper (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v1.12.35"
+          $archive = "sherpa-onnx-$ver-win-x64-shared-MD-Release-no-tts-lib.tar.bz2"
+          $url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/$ver/$archive"
+          $tmpArchive = Join-Path $env:RUNNER_TEMP "sherpa.tar.bz2"
+          $tmpExtract = Join-Path $env:RUNNER_TEMP "sherpa-extract"
+          curl.exe -fL --retry 3 $url -o $tmpArchive
+          New-Item -ItemType Directory -Force -Path $tmpExtract, "apps/desktop/src-tauri/libs", "apps/desktop/src-tauri/helpers" | Out-Null
+          & C:\Windows\System32\tar.exe -xjf $tmpArchive -C $tmpExtract
+          $root = (Get-ChildItem -Directory $tmpExtract | Select-Object -First 1).FullName
+          Get-ChildItem -Path (Join-Path $root "lib") -Filter "*.lib" -ErrorAction SilentlyContinue | Copy-Item -Destination "apps/desktop/src-tauri/libs/" -Force
+          Get-ChildItem -Path (Join-Path $root "lib") -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "apps/desktop/src-tauri/libs/" -Force
+          Get-ChildItem -Path (Join-Path $root "bin") -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "apps/desktop/src-tauri/libs/" -Force
+          $hdr = Join-Path $root "include\sherpa-onnx\c-api\c-api.h"
+          if (Test-Path $hdr) {
+            Copy-Item $hdr "apps/desktop/src-tauri/native/sherpa/c-api.h" -Force
+          }
+          cargo build --release --target ${{ matrix.rust_target }} --manifest-path apps/desktop/src-tauri/Cargo.toml --bin xiaoju-desk-hook
+          Copy-Item "target/${{ matrix.rust_target }}/release/xiaoju-desk-hook.exe" "apps/desktop/src-tauri/helpers/xiaoju-desk-hook.exe" -Force
+          Get-ChildItem "apps/desktop/src-tauri/libs/"
 
       - name: Prepare macOS CI signing & frameworks config
         if: matrix.platform == 'macos-latest'
         run: |
           python3 -c '
-          import json, os
+          import glob, json, os
           p = "apps/desktop/src-tauri/tauri.conf.json"
           cfg = json.load(open(p))
           mac = cfg.setdefault("bundle", {}).setdefault("macOS", {})
           mac.pop("signingIdentity", None)
-          if not os.path.exists("apps/desktop/src-tauri/libs/libsherpa-onnx-c-api.dylib"):
+          dylibs = sorted(glob.glob("apps/desktop/src-tauri/libs/*.dylib"))
+          if dylibs:
+              mac["frameworks"] = ["libs/" + os.path.basename(f) for f in dylibs]
+          else:
               mac.pop("frameworks", None)
           json.dump(cfg, open(p, "w"), indent=2)
           '
+
+      - name: Prepare Windows CI resources config
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $p = "apps/desktop/src-tauri/tauri.conf.json"
+          $cfg = Get-Content $p -Raw | ConvertFrom-Json
+          $res = @{}
+          foreach ($f in Get-ChildItem "apps/desktop/src-tauri/libs" -Filter "*.dll" -ErrorAction SilentlyContinue) {
+            $res["libs/$($f.Name)"] = $f.Name
+          }
+          if (Test-Path "apps/desktop/src-tauri/helpers/xiaoju-desk-hook.exe") {
+            $res["helpers/xiaoju-desk-hook.exe"] = "xiaoju-desk-hook.exe"
+          }
+          $cfg.bundle.resources = $res
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $p -Encoding UTF8
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
@@ -52,10 +124,56 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "XiaoJu Desk ${{ github.ref_name }}"
-          releaseBody: "XiaoJu Desk 桌面端（Windows / macOS）与 Android 手机端发行版。"
+          releaseBody: "XiaoJu Desk 桌面端（Windows x64 安装版/便携版、macOS Apple Silicon / Intel）与 Android 手机端发行版。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Upload macOS DMG artifact
+        if: matrix.platform == 'macos-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoju-desk-${{ matrix.name }}-dmg
+          path: target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
+
+      - name: Upload Windows Installer artifact
+        if: matrix.platform == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoju-desk-windows-x64-installer
+          path: |
+            target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.rust_target }}/release/bundle/msi/*.msi
+
+      - name: Package Windows Portable ZIP
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") { $tag = "dev" }
+          $stage = Join-Path $env:RUNNER_TEMP "xiaoju-win-portable"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.rust_target }}/release/xiaoju-desk-app.exe" (Join-Path $stage "XiaoJu Desk.exe") -Force
+          Copy-Item "apps/desktop/src-tauri/helpers/xiaoju-desk-hook.exe" (Join-Path $stage "xiaoju-desk-hook.exe") -Force
+          Get-ChildItem "apps/desktop/src-tauri/libs" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
+          $zipPath = "XiaoJu-Desk-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+          Get-Item $zipPath
+
+      - name: Upload Windows Portable ZIP artifact
+        if: matrix.platform == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoju-desk-windows-x64-portable
+          path: XiaoJu-Desk-*-windows-x64-portable.zip
+
+      - name: Attach Windows Portable ZIP to GitHub Release (on tag)
+        if: matrix.platform == 'windows-latest' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: XiaoJu-Desk-*-windows-x64-portable.zip
+          draft: true
 
   build-android:
     runs-on: ubuntu-latest
@@ -73,6 +191,13 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Fetch sherpa-onnx Android AAR
+        run: |
+          mkdir -p apps/mobile-android/app/libs
+          curl -fL --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar" \
+            -o apps/mobile-android/app/libs/sherpa-onnx-2.0.4.aar
+          ls -lh apps/mobile-android/app/libs/sherpa-onnx-2.0.4.aar
+
       - name: Decode release keystore (optional)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -86,6 +211,7 @@ jobs:
         working-directory: apps/mobile-android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           XIAOJU_UPDATE_ENDPOINT: ${{ secrets.XIAOJU_UPDATE_ENDPOINT }}

@@ -69,7 +69,7 @@
 html, body {
   height: 100%;
   overflow: hidden;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   font-size: 13px;
   line-height: 1.45;
   color: var(--text);
@@ -1089,4 +1089,94 @@ html, body {
   font-variant-numeric: tabular-nums;
   min-width: 58px;
   text-align: right;
+}
+
+.camp-node-row {
+  transition: background-color 0.14s ease;
+}
+
+.camp-node-row:hover {
+  background-color: rgba(128, 128, 128, 0.06);
+}
+
+.camp-node-row .camp-row-actions {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.camp-node-row:hover .camp-row-actions,
+.camp-node-row:focus-within .camp-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.clock-style-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--sep);
+}
+
+.clock-style-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 9px;
+  border-radius: 12px;
+  border: 1.5px solid var(--control-border);
+  background: var(--control-subtle);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+
+.clock-style-card:hover {
+  border-color: rgba(0, 122, 255, 0.5);
+}
+
+.clock-style-card:active {
+  transform: scale(0.985);
+}
+
+.clock-style-card.active {
+  border-color: var(--accent, #007aff);
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.22);
+}
+
+.clock-style-card canvas {
+  width: 100%;
+  max-width: 196px;
+  aspect-ratio: 280 / 168;
+  border-radius: 8px;
+  background: #050608;
+  display: block;
+}
+
+.clock-style-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.clock-style-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent, #007aff);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.clock-style-card.active .clock-style-check {
+  display: flex;
 }

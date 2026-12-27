@@ -14,6 +14,10 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
         val updateEndpoint = (project.findProperty("XIAOJU_UPDATE_ENDPOINT") as String?)
             ?: System.getenv("XIAOJU_UPDATE_ENDPOINT")
             ?: ""
@@ -61,9 +65,16 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += setOf("**/libsherpa-onnx-cxx-api.so")
+        }
+    }
 }
 
-val syncOledAssets by tasks.registering(Copy::class) {
+val syncOledAssets by tasks.registering(Sync::class) {
     from(rootProject.file("../oled-display"))
     into(layout.projectDirectory.dir("src/main/assets/oled-display"))
 }
@@ -76,4 +87,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.zxing:core:3.5.3")
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 }

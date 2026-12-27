@@ -27,7 +27,10 @@ final class OledSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let target = root.appendingPathComponent(relPath).standardizedFileURL
-        guard target.path.hasPrefix(root.standardizedFileURL.path),
+        let rootPrefix = root.standardizedFileURL.path.hasSuffix("/")
+            ? root.standardizedFileURL.path
+            : root.standardizedFileURL.path + "/"
+        guard target.path.hasPrefix(rootPrefix),
               let data = try? Data(contentsOf: target) else {
             let resp = HTTPURLResponse(
                 url: url,

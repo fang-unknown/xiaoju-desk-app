@@ -162,9 +162,36 @@ pub fn list_models() -> Vec<VoiceModelInfo> {
         .collect()
 }
 
+pub fn is_vad_model_ready() -> bool {
+    let root = models_root_dir();
+    MODEL_SPECS
+        .iter()
+        .find(|s| s.id == "vad-silero")
+        .map(|spec| is_model_installed_in(&root.join(spec.id), spec.required_files))
+        .unwrap_or(false)
+}
+
+/// Automatically download the lightweight 2MB Silero VAD model in the background if missing,
+/// so every machine upgrades from RMS gate to neural VAD without manual clicks.
+pub fn ensure_vad_model_background(state: AppState) {
+    if is_vad_model_ready() {
+        return;
+    }
+    static TRIGGERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if TRIGGERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let use_cn = crate::config::load_config().voice.use_cn_mirror;
+    let _ = spawn_download_model(state, "vad-silero".to_string(), use_cn);
+}
+
 pub fn are_core_models_ready() -> bool {
     let models = list_models();
     let has_kws = models.iter().any(|m| m.kind == "kws" && m.installed);
+    let voice_cfg = crate::config::load_config().voice;
+    if voice_cfg.asr_mode.trim() == "online" {
+        return has_kws;
+    }
     let has_asr = models.iter().any(|m| m.kind == "asr" && m.installed);
     has_kws && has_asr
 }
@@ -246,7 +273,8 @@ pub fn spawn_download_model(
         for (idx, url) in urls.iter().enumerate() {
             set_progress(&id_str, true, if idx == 0 { 15 } else { 35 }, None);
             let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-            let status = Command::new(curl_bin)
+            let mut curl_cmd = Command::new(curl_bin);
+            curl_cmd
                 .args([
                     "-fL",
                     "--connect-timeout",
@@ -258,9 +286,12 @@ pub fn spawn_download_model(
                     url,
                 ])
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .await;
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                curl_cmd.creation_flags(0x08000000);
+            }
+            let status = curl_cmd.output().await;
 
             match status {
                 Ok(out) if out.status.success() && download_target.is_file() => {
@@ -293,20 +324,57 @@ pub fn spawn_download_model(
 
         if archive_ext == "tar.bz2" {
             set_progress(&id_str, true, 80, None);
-            let tar_bin = if cfg!(target_os = "windows") { "tar.exe" } else { "/usr/bin/tar" };
-            let untar = Command::new(tar_bin)
-                .args([
-                    "-xjf",
-                    &download_target.display().to_string(),
-                    "-C",
-                    &target_dir.display().to_string(),
-                ])
-                .output()
-                .await;
+            let tar_bin: PathBuf = {
+                #[cfg(target_os = "windows")]
+                {
+                    let sys_tar = PathBuf::from(r"C:\Windows\System32\tar.exe");
+                    if sys_tar.is_file() {
+                        sys_tar
+                    } else {
+                        PathBuf::from("tar.exe")
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    PathBuf::from("/usr/bin/tar")
+                }
+            };
+            let mut tar_cmd = Command::new(&tar_bin);
+            tar_cmd.args([
+                "-xjf",
+                &download_target.display().to_string(),
+                "-C",
+                &target_dir.display().to_string(),
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                tar_cmd.creation_flags(0x08000000);
+            }
+            let untar = tar_cmd.output().await;
             let _ = fs::remove_file(&download_target);
-            if let Err(e) = untar {
-                set_progress(&id_str, false, 0, Some(format!("解压失败: {}", e)));
-                return;
+            match untar {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let err_txt = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    set_progress(
+                        &id_str,
+                        false,
+                        0,
+                        Some(format!(
+                            "解压失败: {}",
+                            if err_txt.is_empty() {
+                                format!("退出码 {:?}", o.status.code())
+                            } else {
+                                err_txt
+                            }
+                        )),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    set_progress(&id_str, false, 0, Some(format!("解压失败: {}", e)));
+                    return;
+                }
             }
         }
 

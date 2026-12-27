@@ -1,10 +1,31 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::state::{now_secs, AppState};
+
+fn is_noisy_cache_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "Cache"
+            | "Code Cache"
+            | "GPUCache"
+            | "DawnCache"
+            | "DawnGraphiteCache"
+            | "DawnWebGPUCache"
+            | "ShaderCache"
+            | "GrShaderCache"
+            | "CachedData"
+            | "Crashpad"
+            | "node_modules"
+            | ".git"
+            | "blob_storage"
+            | "Service Worker"
+            | "WebStorage"
+    )
+}
 
 fn newest_mtime_in(root: &Path, exts: &[&str], depth: usize) -> Option<(f64, PathBuf)> {
     if depth == 0 || !root.is_dir() {
@@ -18,6 +39,11 @@ fn newest_mtime_in(root: &Path, exts: &[&str], depth: usize) -> Option<(f64, Pat
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if let Some(dname) = path.file_name().and_then(|n| n.to_str()) {
+                if is_noisy_cache_dir(dname) {
+                    continue;
+                }
+            }
             if let Some(cand) = newest_mtime_in(&path, exts, depth - 1) {
                 if best.as_ref().map(|b| cand.0 > b.0).unwrap_or(true) {
                     best = Some(cand);
@@ -104,7 +130,7 @@ fn parse_agent_jsonl_line(app: &str, line: &str) -> Vec<(String, String)> {
                                 .and_then(|s| s.as_str())
                         })
                         .map(|s| {
-                            if s.contains('/') && !s.contains(' ') {
+                            if (s.contains('/') || s.contains('\\')) && !s.contains(' ') {
                                 basename_of(s).to_string()
                             } else {
                                 compact_text(s, 32)
@@ -149,7 +175,7 @@ fn parse_agent_jsonl_line(app: &str, line: &str) -> Vec<(String, String)> {
                             .or_else(|| item.pointer("/input/path"))
                             .and_then(|x| x.as_str())
                             .map(|s| {
-                                if s.contains('/') && !s.contains(' ') {
+                                if (s.contains('/') || s.contains('\\')) && !s.contains(' ') {
                                     basename_of(s).to_string()
                                 } else {
                                     compact_text(s, 30)
@@ -318,13 +344,22 @@ pub fn spawn_busy_watcher(state: AppState) {
         ));
 
         let mut offsets: HashMap<PathBuf, u64> = HashMap::new();
+        let mut last_seen_mtime: HashMap<String, f64> = HashMap::new();
         let mut interval = tokio::time::interval(Duration::from_millis(800));
+        let mut tick_count: u64 = 0;
+        let mut extra_agents = crate::agent_registry::get_discovered_agents_cached();
         loop {
             interval.tick().await;
+            tick_count = tick_count.wrapping_add(1);
             let now = now_secs();
             for (app, root, exts, depth) in &specs {
                 if let Some((mt, path)) = newest_mtime_in(root, exts, *depth) {
-                    if (now - mt) <= 8.0 {
+                    let prev_mt = last_seen_mtime.get(*app).copied().unwrap_or(0.0);
+                    let mtime_advanced = mt > prev_mt + 0.05;
+                    if mtime_advanced {
+                        last_seen_mtime.insert((*app).to_string(), mt);
+                    }
+                    if mtime_advanced && (now - mt) <= 8.0 {
                         state.set_app_busy(app, true, 10.0);
                     }
                     if *app != "gemini" {
@@ -337,40 +372,90 @@ pub fn spawn_busy_watcher(state: AppState) {
                     }
                 }
             }
+
+            // Refresh discovered domestic/global agents periodically (~60s) and watch their activity (~1.6s)
+            if tick_count % 75 == 0 {
+                extra_agents = crate::agent_registry::get_discovered_agents_cached();
+            }
+            if tick_count % 2 == 0 {
+                for ag in &extra_agents {
+                    // Core 4 already handled above with dedicated parsers
+                    if matches!(
+                        ag.key.as_str(),
+                        "codex" | "claude" | "antigravity" | "gemini"
+                    ) {
+                        continue;
+                    }
+                    for wt in &ag.watch_paths {
+                        let ext_refs: Vec<&str> = wt.exts.iter().map(|s| s.as_str()).collect();
+                        if let Some((mt, _)) = newest_mtime_in(&wt.path, &ext_refs, wt.depth) {
+                            if (now - mt) <= 8.0 {
+                                state.set_app_busy(&ag.key, true, 10.0);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
+}
+
+fn read_file_tail_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        f.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start).min(max_bytes) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn read_codex_quota(home: &Path) -> Option<serde_json::Value> {
     let root = home.join(".codex").join("sessions");
     let (_, latest_file) = newest_mtime_in(&root, &[".jsonl"], 5)?;
-    let content = fs::read_to_string(latest_file).ok()?;
-    for line in content.lines().rev() {
-        if !line.contains("rate_limits") {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            let rl = v
-                .pointer("/payload/rate_limits")
-                .or_else(|| v.pointer("/rate_limits"));
-            if let Some(rl) = rl {
-                // Skip auxiliary empty buckets like `premium` where primary/secondary are null
-                if let Some(lid) = rl.get("limit_id").and_then(|x| x.as_str()) {
-                    if lid != "codex" {
-                        continue;
+    // Read only the tail (256 KB, fallback 4 MB) so multi-hundred-MB session files never spike RAM.
+    for window in [256 * 1024u64, 4 * 1024 * 1024u64] {
+        let Some(content) = read_file_tail_string(&latest_file, window) else {
+            return None;
+        };
+        for line in content.lines().rev() {
+            if !line.contains("rate_limits") {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                let rl = v
+                    .pointer("/payload/rate_limits")
+                    .or_else(|| v.pointer("/rate_limits"));
+                if let Some(rl) = rl {
+                    // Skip auxiliary empty buckets like `premium` where primary/secondary are null
+                    if let Some(lid) = rl.get("limit_id").and_then(|x| x.as_str()) {
+                        if lid != "codex" {
+                            continue;
+                        }
                     }
+                    let Some(used_5h) = rl.pointer("/primary/used_percent").and_then(|x| x.as_f64()) else {
+                        continue;
+                    };
+                    let used_7d = rl
+                        .pointer("/secondary/used_percent")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0);
+                    let reset_5h = rl.pointer("/primary/resets_at").and_then(|x| x.as_f64());
+                    let reset_7d = rl.pointer("/secondary/resets_at").and_then(|x| x.as_f64());
+                    let mut m = serde_json::Map::new();
+                    m.insert("rem_5h".into(), serde_json::json!((100.0 - used_5h).clamp(0.0, 100.0).round()));
+                    m.insert("rem_7d".into(), serde_json::json!((100.0 - used_7d).clamp(0.0, 100.0).round()));
+                    if let Some(r) = reset_5h {
+                        m.insert("reset_5h".into(), serde_json::json!(r));
+                    }
+                    if let Some(r) = reset_7d {
+                        m.insert("reset_7d".into(), serde_json::json!(r));
+                    }
+                    return Some(serde_json::Value::Object(m));
                 }
-                let Some(used_5h) = rl.pointer("/primary/used_percent").and_then(|x| x.as_f64()) else {
-                    continue;
-                };
-                let used_7d = rl
-                    .pointer("/secondary/used_percent")
-                    .and_then(|x| x.as_f64())
-                    .unwrap_or(0.0);
-                return Some(serde_json::json!({
-                    "rem_5h": (100.0 - used_5h).clamp(0.0, 100.0).round(),
-                    "rem_7d": (100.0 - used_7d).clamp(0.0, 100.0).round()
-                }));
             }
         }
     }
@@ -378,29 +463,7 @@ fn read_codex_quota(home: &Path) -> Option<serde_json::Value> {
 }
 
 fn local_today_ymd() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(out) = std::process::Command::new("/bin/date").arg("+%Y-%m-%d").output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if s.len() == 10 {
-                    return s;
-                }
-            }
-        }
-    }
-    let days = (now_secs() / 86400.0).floor() as i64;
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", year, m, d)
+    crate::daily_report::today_date_key()
 }
 
 fn parse_iso8601_utc_secs(s: &str) -> Option<f64> {
@@ -466,19 +529,20 @@ fn read_claude_quota(home: &Path, now: f64) -> Option<serde_json::Value> {
     let mut tok_7d: u64 = 0;
     let mut turns_5h: u64 = 0;
     let mut turns_7d: u64 = 0;
+    let mut oldest_5h_ts: Option<f64> = None;
 
     for (mtime, fp) in files {
         if mtime < cut_7d {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&fp) else {
+        let Ok(file) = fs::File::open(&fp) else {
             continue;
         };
-        for line in content.lines() {
+        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
             if !line.contains("\"usage\"") {
                 continue;
             }
-            let Ok(obj) = serde_json::from_str::<serde_json::Value>(line) else {
+            let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
             let ts = obj
@@ -508,6 +572,10 @@ fn read_claude_quota(home: &Path, now: f64) -> Option<serde_json::Value> {
             if ts >= cut_5h {
                 tok_5h = tok_5h.saturating_add(weighted);
                 turns_5h += 1;
+                oldest_5h_ts = Some(match oldest_5h_ts {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
             }
         }
     }
@@ -544,7 +612,7 @@ fn read_claude_quota(home: &Path, now: f64) -> Option<serde_json::Value> {
     let used_5h = ((tok_5h as f64 / budget_5h) * 100.0).clamp(0.0, 100.0);
     let used_7d = ((tok_7d as f64 / budget_7d) * 100.0).clamp(0.0, 100.0);
 
-    Some(serde_json::json!({
+    let mut out = serde_json::json!({
         "ok": true,
         "estimated": true,
         "rem_5h": ((100.0 - used_5h) * 10.0).round() / 10.0,
@@ -553,7 +621,11 @@ fn read_claude_quota(home: &Path, now: f64) -> Option<serde_json::Value> {
         "turns_7d": turns_7d,
         "tokens_5h_k": ((tok_5h as f64 / 100.0).round()) / 10.0,
         "cost_today": (cost_today * 100.0).round() / 100.0
-    }))
+    });
+    if let (Some(ts), Some(obj)) = (oldest_5h_ts, out.as_object_mut()) {
+        obj.insert("reset_5h".into(), serde_json::json!(ts + 5.0 * 3600.0));
+    }
+    Some(out)
 }
 
 fn read_antigravity_quota(
@@ -565,7 +637,12 @@ fn read_antigravity_quota(
     map.insert("ok".into(), serde_json::json!(true));
 
     let today = local_today_ymd();
-    if let Ok(raw) = fs::read_to_string("/tmp/xiaoju_agy_daily_stats.json") {
+    let stats_path = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp/xiaoju_agy_daily_stats.json")
+    } else {
+        std::env::temp_dir().join("xiaoju_agy_daily_stats.json")
+    };
+    if let Ok(raw) = fs::read_to_string(&stats_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
             if v.get("date").and_then(|x| x.as_str()) == Some(today.as_str()) {
                 let runs = v.get("runs").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -579,12 +656,53 @@ fn read_antigravity_quota(
     }
 
     if cache.1.is_none() || (now - cache.0) >= 120.0 {
-        let agy_bin = home.join(".local").join("bin").join("agy");
-        if agy_bin.is_file() {
-            if let Ok(out) = std::process::Command::new(&agy_bin)
-                .args(["usage", "--json"])
-                .output()
+        let agy_bin: Option<PathBuf> = {
+            #[cfg(target_os = "windows")]
             {
+                let mut cands = vec![
+                    home.join(".local").join("bin").join("agy.exe"),
+                    home.join(".local").join("bin").join("agy.cmd"),
+                ];
+                if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+                    let la = PathBuf::from(&local_appdata);
+                    cands.push(la.join("agy").join("bin").join("agy.exe"));
+                    cands.push(la.join("agy").join("bin").join("agy.cmd"));
+                    cands.push(la.join("Programs").join("Antigravity").join("bin").join("agy.exe"));
+                    cands.push(la.join("Programs").join("Antigravity").join("bin").join("agy.cmd"));
+                }
+                if let Ok(pf) = std::env::var("ProgramFiles") {
+                    let p = PathBuf::from(&pf).join("Antigravity").join("bin");
+                    cands.push(p.join("agy.exe"));
+                    cands.push(p.join("agy.cmd"));
+                }
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let npm = PathBuf::from(appdata).join("npm");
+                    cands.push(npm.join("agy.exe"));
+                    cands.push(npm.join("agy.cmd"));
+                }
+                if let Ok(path_var) = std::env::var("PATH") {
+                    for dir in std::env::split_paths(&path_var) {
+                        cands.push(dir.join("agy.exe"));
+                        cands.push(dir.join("agy.cmd"));
+                    }
+                }
+                cands.into_iter().find(|p| p.is_file())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let p = home.join(".local").join("bin").join("agy");
+                if p.is_file() { Some(p) } else { None }
+            }
+        };
+        if let Some(agy_bin) = agy_bin {
+            let mut cmd = std::process::Command::new(&agy_bin);
+            cmd.args(["usage", "--json"]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            if let Ok(out) = cmd.output() {
                 if out.status.success() {
                     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                         let mut cli_obj = serde_json::Map::new();
@@ -593,13 +711,29 @@ fn read_antigravity_quota(
                                 if let Some(buckets) = grp.get("buckets").and_then(|x| x.as_array()) {
                                     for b in buckets {
                                         let bid = b.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                        let reset_ts = b
+                                            .get("reset_time")
+                                            .and_then(|x| x.as_str())
+                                            .and_then(parse_iso8601_utc_secs);
                                         if let Some(frac) = b.get("remaining_fraction").and_then(|x| x.as_f64()) {
                                             let rem = ((frac * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0;
                                             match bid {
-                                                "gemini-5h" => { cli_obj.insert("rem_5h".into(), serde_json::json!(rem)); }
-                                                "gemini-weekly" => { cli_obj.insert("rem_7d".into(), serde_json::json!(rem)); }
-                                                "3p-5h" => { cli_obj.insert("rem_5h_3p".into(), serde_json::json!(rem)); }
-                                                "3p-weekly" => { cli_obj.insert("rem_7d_3p".into(), serde_json::json!(rem)); }
+                                                "gemini-5h" => {
+                                                    cli_obj.insert("rem_5h".into(), serde_json::json!(rem));
+                                                    if let Some(r) = reset_ts { cli_obj.insert("reset_5h".into(), serde_json::json!(r)); }
+                                                }
+                                                "gemini-weekly" => {
+                                                    cli_obj.insert("rem_7d".into(), serde_json::json!(rem));
+                                                    if let Some(r) = reset_ts { cli_obj.insert("reset_7d".into(), serde_json::json!(r)); }
+                                                }
+                                                "3p-5h" => {
+                                                    cli_obj.insert("rem_5h_3p".into(), serde_json::json!(rem));
+                                                    if let Some(r) = reset_ts { cli_obj.insert("reset_5h_3p".into(), serde_json::json!(r)); }
+                                                }
+                                                "3p-weekly" => {
+                                                    cli_obj.insert("rem_7d_3p".into(), serde_json::json!(rem));
+                                                    if let Some(r) = reset_ts { cli_obj.insert("reset_7d_3p".into(), serde_json::json!(r)); }
+                                                }
                                                 _ => {}
                                             }
                                         }
@@ -630,6 +764,144 @@ fn read_antigravity_quota(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DepletedQuotaEntry {
+    agent: String,
+    agent_label: String,
+    bucket_label: String,
+    resets_at: Option<f64>,
+    depleted_at: f64,
+}
+
+#[derive(Debug, Clone)]
+struct QuotaRecoveryAlert {
+    agent: String,
+    agent_label: String,
+    bucket_label: String,
+}
+
+fn quota_alerts_store_path() -> Option<std::path::PathBuf> {
+    Some(dirs::home_dir()?.join(".xiaoju-desk").join("quota_alerts.json"))
+}
+
+fn load_depleted_quotas() -> std::collections::HashMap<String, DepletedQuotaEntry> {
+    let Some(path) = quota_alerts_store_path() else {
+        return std::collections::HashMap::new();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_depleted_quotas(map: &std::collections::HashMap<String, DepletedQuotaEntry>) {
+    let Some(path) = quota_alerts_store_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(map) {
+        let _ = fs::write(path, raw);
+    }
+}
+
+fn evaluate_quota_recoveries(
+    quotas: &serde_json::Map<String, serde_json::Value>,
+    now: f64,
+    depleted: &mut std::collections::HashMap<String, DepletedQuotaEntry>,
+) -> (Vec<QuotaRecoveryAlert>, bool) {
+    let specs: &[(&str, &str, &str, &str, &str)] = &[
+        ("codex", "Codex", "5H", "rem_5h", "reset_5h"),
+        ("codex", "Codex", "7D", "rem_7d", "reset_7d"),
+        ("claude", "Claude", "5H", "rem_5h", "reset_5h"),
+        ("antigravity", "Antigravity", "Gemini 5H", "rem_5h", "reset_5h"),
+        ("antigravity", "Antigravity", "Gemini 7D", "rem_7d", "reset_7d"),
+        ("antigravity", "Antigravity", "3P 5H", "rem_5h_3p", "reset_5h_3p"),
+        ("antigravity", "Antigravity", "3P 7D", "rem_7d_3p", "reset_7d_3p"),
+    ];
+    let mut alerts = Vec::new();
+    let mut dirty = false;
+
+    for &(agent, agent_label, bucket_label, rem_key, reset_key) in specs {
+        let key = format!("{}:{}", agent, rem_key);
+        let q_obj = quotas.get(agent).and_then(|v| v.as_object());
+        let rem = q_obj.and_then(|o| o.get(rem_key)).and_then(|v| v.as_f64());
+        let reset_ts = q_obj.and_then(|o| o.get(reset_key)).and_then(|v| v.as_f64());
+
+        if let Some(prev) = depleted.get(&key).cloned() {
+            let recovered_by_pct = rem.map(|r| r >= 95.0).unwrap_or(false);
+            let recovered_by_time = prev
+                .resets_at
+                .map(|ts| now >= ts + 10.0)
+                .unwrap_or(false);
+            if recovered_by_pct || recovered_by_time {
+                alerts.push(QuotaRecoveryAlert {
+                    agent: prev.agent,
+                    agent_label: prev.agent_label,
+                    bucket_label: prev.bucket_label,
+                });
+                depleted.remove(&key);
+                dirty = true;
+            } else if let Some(new_r) = reset_ts {
+                // Keep freshest future reset timestamp if it was missing before
+                if prev.resets_at.is_none() && new_r > now {
+                    if let Some(slot) = depleted.get_mut(&key) {
+                        slot.resets_at = Some(new_r);
+                        dirty = true;
+                    }
+                }
+            }
+        } else if let Some(r) = rem {
+            if r <= 5.0 {
+                // Only record future reset timestamps so stale past logs don't fire immediately
+                let valid_reset = reset_ts.filter(|&ts| ts > now);
+                if valid_reset.is_some() || agent != "codex" {
+                    depleted.insert(
+                        key,
+                        DepletedQuotaEntry {
+                            agent: agent.into(),
+                            agent_label: agent_label.into(),
+                            bucket_label: bucket_label.into(),
+                            resets_at: valid_reset,
+                            depleted_at: now,
+                        },
+                    );
+                    dirty = true;
+                }
+            }
+        }
+    }
+
+    // Prune orphaned entries older than 8 days
+    let before_len = depleted.len();
+    depleted.retain(|_, v| (now - v.depleted_at) < 8.0 * 86400.0);
+    if depleted.len() != before_len {
+        dirty = true;
+    }
+
+    (alerts, dirty)
+}
+
+fn send_desktop_quota_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(body),
+            esc(title)
+        );
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win_native::show_balloon_notification(title, body);
+    }
+}
+
 pub fn spawn_quota_watcher(state: AppState) {
     tokio::spawn(async move {
         let home = match dirs::home_dir() {
@@ -637,6 +909,7 @@ pub fn spawn_quota_watcher(state: AppState) {
             None => return,
         };
         let mut agy_cache: (f64, Option<serde_json::Value>) = (0.0, None);
+        let mut depleted = load_depleted_quotas();
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
@@ -651,6 +924,29 @@ pub fn spawn_quota_watcher(state: AppState) {
             if let Some(agy) = read_antigravity_quota(&home, now, &mut agy_cache) {
                 obj.insert("antigravity".into(), agy);
             }
+
+            let (recoveries, dirty) = evaluate_quota_recoveries(&obj, now, &mut depleted);
+            if dirty {
+                save_depleted_quotas(&depleted);
+            }
+            for rec in recoveries {
+                let title = format!("{} {} 额度已恢复", rec.agent_label, rec.bucket_label);
+                let body = "额度已满血恢复至 100%，可以继续使用".to_string();
+                state.set_dashboard_card(Some(xiaoju_core::DashboardCard {
+                    id: format!("quota-rec-{}-{}", rec.agent, now as u64),
+                    title: title.clone(),
+                    body: body.clone(),
+                    level: "success".into(),
+                    progress: Some(100),
+                    app: rec.agent.clone(),
+                    ttl: 30.0,
+                    ts: now,
+                }));
+                let t_bg = title.clone();
+                let b_bg = body.clone();
+                tokio::task::spawn_blocking(move || send_desktop_quota_notification(&t_bg, &b_bg));
+            }
+
             if let Ok(mut guard) = state.inner.write() {
                 guard.ai_quotas = serde_json::Value::Object(obj);
             }
@@ -722,15 +1018,18 @@ pub fn spawn_mac_notify_watcher(state: AppState) {
                         if seen_uuids.len() > 200 {
                             seen_uuids.clear();
                         }
-                        let Some((app, title, summary)) = match_hookless_notify_app(bundle_id) else {
+                        let matched = match_hookless_notify_app(bundle_id)
+                            .map(|(a, t, s)| (a.to_string(), t.to_string(), s.to_string()))
+                            .or_else(|| crate::agent_registry::match_discovered_notify_app(bundle_id));
+                        let Some((app, title, summary)) = matched else {
                             continue;
                         };
                         let now = now_secs();
-                        if now - *last_app_ts.get(app).unwrap_or(&0.0) < 4.0 {
+                        if now - *last_app_ts.get(&app).unwrap_or(&0.0) < 4.0 {
                             continue;
                         }
-                        last_app_ts.insert(app.to_string(), now);
-                        state.push_task_flash(app, title, true, summary);
+                        last_app_ts.insert(app.clone(), now);
+                        state.push_task_flash(&app, &title, true, &summary);
                     }
                 }
                 let _ = child.wait().await;
@@ -743,3 +1042,55 @@ pub fn spawn_mac_notify_watcher(state: AppState) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn spawn_mac_notify_watcher(_state: AppState) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_quota_recovery_state_machine() {
+        let mut depleted = std::collections::HashMap::new();
+        let now = 1_700_000_000.0;
+
+        // 1. Codex 5H hits 0% with future reset timestamp -> marked depleted, no alert yet
+        let mut q1 = serde_json::Map::new();
+        q1.insert(
+            "codex".into(),
+            serde_json::json!({ "rem_5h": 0.0, "reset_5h": now + 3600.0 }),
+        );
+        let (a1, dirty1) = evaluate_quota_recoveries(&q1, now, &mut depleted);
+        assert!(a1.is_empty());
+        assert!(dirty1);
+        assert!(depleted.contains_key("codex:rem_5h"));
+
+        // 2. Partial rise (e.g. 50%) before reset time -> should NOT trigger (must be >= 95% or past resets_at)
+        let mut q2 = serde_json::Map::new();
+        q2.insert(
+            "codex".into(),
+            serde_json::json!({ "rem_5h": 50.0, "reset_5h": now + 3600.0 }),
+        );
+        let (a2, _) = evaluate_quota_recoveries(&q2, now + 1800.0, &mut depleted);
+        assert!(a2.is_empty());
+
+        // 3. Past resets_at + 10s even while stale log still reads 0% -> triggers once and clears
+        let (a3, dirty3) = evaluate_quota_recoveries(&q1, now + 3615.0, &mut depleted);
+        assert_eq!(a3.len(), 1);
+        assert_eq!(a3[0].agent, "codex");
+        assert!(dirty3);
+        assert!(!depleted.contains_key("codex:rem_5h"));
+
+        // 4. Antigravity 5H hits 0%, then jumps to 100% -> triggers immediately
+        let mut q4 = serde_json::Map::new();
+        q4.insert(
+            "antigravity".into(),
+            serde_json::json!({ "rem_5h": 0.0, "reset_5h": now + 7200.0 }),
+        );
+        let (a4, _) = evaluate_quota_recoveries(&q4, now, &mut depleted);
+        assert!(a4.is_empty());
+        let mut q5 = serde_json::Map::new();
+        q5.insert("antigravity".into(), serde_json::json!({ "rem_5h": 100.0 }));
+        let (a5, _) = evaluate_quota_recoveries(&q5, now + 60.0, &mut depleted);
+        assert_eq!(a5.len(), 1);
+        assert_eq!(a5[0].agent, "antigravity");
+    }
+}

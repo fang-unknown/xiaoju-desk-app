@@ -47,44 +47,42 @@ fn live_beat_json_path() -> PathBuf {
 const NOWPLAYING_SWIFT_SRC: &str = include_str!("../native/macos/nowplaying_watch.swift");
 #[cfg(target_os = "macos")]
 const SYSBEAT_SWIFT_SRC: &str = include_str!("../native/macos/sysbeat_watch.swift");
-#[cfg(target_os = "windows")]
-const NOWPLAYING_PS1_SRC: &str = include_str!("../native/windows/nowplaying_watch.ps1");
-#[cfg(target_os = "windows")]
-const SYSBEAT_PS1_SRC: &str = include_str!("../native/windows/sysbeat_watch.ps1");
 
+#[cfg(target_os = "macos")]
 static NOWPLAYING_SPAWNED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static SYSBEAT_SPAWNED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Default, Deserialize)]
-struct RawNowPlaying {
+#[derive(Debug, Default, Clone, Deserialize)]
+pub(crate) struct RawNowPlaying {
     #[serde(default)]
-    is_playing: bool,
+    pub(crate) is_playing: bool,
     #[serde(default)]
-    title: String,
+    pub(crate) title: String,
     #[serde(default)]
-    artist: String,
+    pub(crate) artist: String,
     #[serde(default)]
-    album: String,
+    pub(crate) album: String,
     #[serde(default)]
-    duration: f64,
+    pub(crate) duration: f64,
     #[serde(default)]
-    elapsed: f64,
+    pub(crate) elapsed: f64,
     #[serde(default)]
-    rate: f64,
+    pub(crate) rate: f64,
     #[serde(default)]
-    ts: f64,
+    pub(crate) ts: f64,
     #[serde(default)]
-    art_hash: String,
+    pub(crate) art_hash: String,
     #[serde(default)]
-    client_bundle: String,
+    pub(crate) client_bundle: String,
     #[serde(default)]
-    client_name: String,
+    pub(crate) client_name: String,
     #[serde(default)]
-    media_type: String,
+    pub(crate) media_type: String,
     #[serde(default)]
-    window_title: String,
+    pub(crate) window_title: String,
     #[serde(default)]
-    updated_at: f64,
+    pub(crate) updated_at: f64,
 }
 
 /// Zero-dependency image header parser (PNG / JPEG / WebP) to distinguish
@@ -185,6 +183,254 @@ fn detect_video_platform_from_text(haystack: &str) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn is_browser_client(client_bundle: &str, client_name: &str) -> bool {
+    let client = format!(
+        "{} {}",
+        client_bundle.to_lowercase(),
+        client_name.to_lowercase()
+    );
+    [
+        "chrome",
+        "safari",
+        "edge",
+        "firefox",
+        "arc",
+        "brave",
+        "opera",
+        "vivaldi",
+        "chromium",
+        "webkit",
+    ]
+    .iter()
+    .any(|k| client.contains(k))
+}
+
+pub(crate) fn browser_owner_matches_client(
+    owner: &str,
+    client_bundle: &str,
+    client_name: &str,
+) -> bool {
+    let o = owner.trim().to_lowercase();
+    if o.is_empty() {
+        return false;
+    }
+    let client = format!(
+        "{} {}",
+        client_bundle.to_lowercase(),
+        client_name.to_lowercase()
+    );
+    let families: &[&[&str]] = &[
+        &["chrome", "chromium"],
+        &["safari", "webkit"],
+        &["edge", "msedge"],
+        &["firefox"],
+        &["arc"],
+        &["brave"],
+        &["opera"],
+        &["vivaldi"],
+    ];
+    for fam in families {
+        let client_in_fam = fam.iter().any(|k| client.contains(k));
+        let owner_in_fam = fam.iter().any(|k| o.contains(k));
+        if client_in_fam && owner_in_fam {
+            return true;
+        }
+    }
+    let cn = client_name.trim().to_lowercase();
+    !cn.is_empty() && (o.contains(&cn) || cn.contains(&o))
+}
+
+/// Choose the most accurate browser window title for the currently playing media.
+/// Priority:
+/// 1. Window title containing the media title prefix AND a recognized platform hint.
+/// 2. Window title containing the media title prefix.
+/// 3. If no window matches the media title, fall back ONLY when there is a single
+///    unambiguous video platform across the browser's open windows.
+pub(crate) fn pick_best_browser_window_title(candidates: &[String], media_title: &str) -> String {
+    let non_empty: Vec<&str> = candidates
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+
+    let needle: String = media_title
+        .trim()
+        .to_lowercase()
+        .chars()
+        .take(24)
+        .collect();
+    let has_needle = needle.chars().count() >= 3;
+
+    if has_needle {
+        if let Some(best) = non_empty.iter().find(|t| {
+            let low = t.to_lowercase();
+            low.contains(&needle) && detect_video_platform_from_text(&low).is_some()
+        }) {
+            return (*best).to_string();
+        }
+        if let Some(best) = non_empty
+            .iter()
+            .find(|t| t.to_lowercase().contains(&needle))
+        {
+            return (*best).to_string();
+        }
+    }
+
+    let mut matched_plat: Option<(&str, &str)> = None;
+    for t in &non_empty {
+        let low = t.to_lowercase();
+        if let Some(plat) = detect_video_platform_from_text(&low) {
+            match matched_plat {
+                None => matched_plat = Some((plat, *t)),
+                Some((prev_plat, _)) if prev_plat == plat => {}
+                Some(_) => return String::new(),
+            }
+        }
+    }
+    matched_plat.map(|(_, t)| t.to_string()).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_browser_window_title(client_bundle: &str, client_name: &str, media_title: &str) -> String {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    // kCGWindowListExcludeDesktopElements (1 << 4) covers both on-screen and background/other-Space windows.
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    let mut candidates: Vec<String> = Vec::new();
+    unsafe {
+        let arr = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_EXCLUDE_DESKTOP, 0);
+        if arr.is_null() {
+            return String::new();
+        }
+        let k_owner = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowOwnerName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let k_name = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+
+        let count = CFArrayGetCount(arr);
+        let mut owner_buf = [0i8; 256];
+        let mut name_buf = [0i8; 1024];
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr, i);
+            if dict.is_null() {
+                continue;
+            }
+            let owner_ref = CFDictionaryGetValue(dict, k_owner);
+            if owner_ref.is_null()
+                || !CFStringGetCString(
+                    owner_ref,
+                    owner_buf.as_mut_ptr() as *mut c_char,
+                    owner_buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            {
+                continue;
+            }
+            let owner = CStr::from_ptr(owner_buf.as_ptr() as *const c_char).to_string_lossy();
+            if !browser_owner_matches_client(&owner, client_bundle, client_name) {
+                continue;
+            }
+            let name_ref = CFDictionaryGetValue(dict, k_name);
+            if name_ref.is_null()
+                || !CFStringGetCString(
+                    name_ref,
+                    name_buf.as_mut_ptr() as *mut c_char,
+                    name_buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            {
+                continue;
+            }
+            let wname = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if !wname.is_empty() {
+                candidates.push(wname);
+            }
+        }
+
+        if !k_owner.is_null() {
+            CFRelease(k_owner);
+        }
+        if !k_name.is_null() {
+            CFRelease(k_name);
+        }
+        CFRelease(arr);
+    }
+
+    pick_best_browser_window_title(&candidates, media_title)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_browser_window_title(_client_bundle: &str, _client_name: &str, _media_title: &str) -> String {
+    String::new()
+}
+
+fn resolve_media_classification(
+    raw: &RawNowPlaying,
+    art_dims: Option<(u32, u32)>,
+    cached: &mut Option<(String, &'static str, &'static str)>,
+) -> (&'static str, &'static str) {
+    let (mut kind, mut plat) = classify_media(raw, art_dims);
+    let identity = format!("{}|{}|{}", raw.client_name, raw.artist, raw.title);
+
+    if let Some((prev_id, prev_kind, prev_plat)) = cached.as_ref() {
+        if *prev_id == identity
+            && kind == "video"
+            && (plat.is_empty() || plat == "video")
+            && *prev_kind == "video"
+            && !prev_plat.is_empty()
+            && *prev_plat != "video"
+        {
+            kind = *prev_kind;
+            plat = *prev_plat;
+        }
+    }
+
+    if kind == "video" && !plat.is_empty() && plat != "video" {
+        *cached = Some((identity, kind, plat));
+    } else if cached.as_ref().map(|(id, _, _)| id != &identity).unwrap_or(false) {
+        *cached = None;
+    }
+
+    (kind, plat)
+}
+
 /// Classify currently playing media into `(media_kind, video_platform)`.
 /// `media_kind`: `"music"` | `"video"`
 /// `video_platform`: `"bilibili"` | `"youtube"` | `"douyin"` | `"iqiyi"` | `"tencent"` |
@@ -281,20 +527,7 @@ fn classify_media(raw: &RawNowPlaying, art_dims: Option<(u32, u32)>) -> (&'stati
         return ("video", "video");
     }
 
-    let is_browser = [
-        "chrome",
-        "safari",
-        "edge",
-        "firefox",
-        "arc",
-        "brave",
-        "opera",
-        "vivaldi",
-        "chromium",
-        "webkit",
-    ]
-    .iter()
-    .any(|k| client.contains(k));
+    let is_browser = is_browser_client(&raw.client_bundle, &raw.client_name);
 
     if is_browser {
         if let Some((w, h)) = art_dims {
@@ -407,23 +640,18 @@ fn url_encode(input: &str) -> String {
 }
 
 fn curl_get_json(url: &str, extra_headers: &[(&str, &str)]) -> Option<serde_json::Value> {
-    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-    let mut cmd = std::process::Command::new(curl_bin);
-    cmd.arg("-sS")
-        .arg("-L")
-        .arg("--max-time")
-        .arg("6")
-        .arg("-A")
-        .arg("XiaoJuDesk/0.1 (macOS)");
+    let mut rb = crate::http_client::blocking_client()
+        .get(url)
+        .timeout(Duration::from_secs(6))
+        .header(reqwest::header::USER_AGENT, "XiaoJuDesk/0.1");
     for (k, v) in extra_headers {
-        cmd.arg("-H").arg(format!("{}: {}", k, v));
+        rb = rb.header(*k, *v);
     }
-    cmd.arg(url);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
+    let resp = rb.send().ok()?;
+    if !resp.status().is_success() {
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    resp.json::<serde_json::Value>().ok()
 }
 
 fn extract_lrclib_synced(val: &serde_json::Value) -> Option<String> {
@@ -523,11 +751,14 @@ fn fetch_lyrics_metrolist_local_db(title: &str) -> Option<String> {
         "SELECT COALESCE(NULLIF(l.userLyrics,''), l.lyrics) FROM song s JOIN lyrics l ON l.id = s.id WHERE LOWER(s.title) = LOWER('{t}') OR LOWER(COALESCE(s.customTitle,'')) = LOWER('{t}') LIMIT 1;",
         t = clean
     );
-    let out = std::process::Command::new("sqlite3")
-        .arg(db.to_string_lossy().as_ref())
-        .arg(&sql)
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("sqlite3");
+    cmd.arg(db.to_string_lossy().as_ref()).arg(&sql);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -571,6 +802,102 @@ fn fetch_lyrics_qqmusic(artist: &str, title: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn fetch_online_track_meta_blocking(artist: &str, title: &str) -> (Option<f64>, Option<Vec<u8>>) {
+    let query = format!("{} {}", title.trim(), artist.trim());
+    if query.trim().is_empty() {
+        return (None, None);
+    }
+    let mut dur_opt: Option<f64> = None;
+    let mut cover_url: Option<String> = None;
+
+    // 1. QQMusic search (fast & reliable in CN; returns interval + albummid)
+    let qq_url = format!(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=1&n=3&w={}&format=json",
+        url_encode(query.trim())
+    );
+    if let Some(val) = curl_get_json(&qq_url, &[("Referer", "https://y.qq.com/")]) {
+        if let Some(item) = val.pointer("/data/song/list/0") {
+            if let Some(sec) = item.get("interval").and_then(|v| v.as_f64()) {
+                if sec > 10.0 {
+                    dur_opt = Some(sec);
+                }
+            }
+            if let Some(albummid) = item.get("albummid").and_then(|v| v.as_str()) {
+                if !albummid.is_empty() {
+                    cover_url = Some(format!(
+                        "https://y.gtimg.cn/music/photo_new/T002R300x300M000{}.jpg",
+                        albummid
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. NetEase fallback for duration / album cover
+    if dur_opt.is_none() || cover_url.is_none() {
+        let ne_url = format!(
+            "https://music.163.com/api/search/get/web?s={}&type=1&limit=3",
+            url_encode(query.trim())
+        );
+        if let Some(val) = curl_get_json(&ne_url, &[("Referer", "https://music.163.com/")]) {
+            if let Some(song) = val.pointer("/result/songs/0") {
+                if dur_opt.is_none() {
+                    if let Some(ms) = song.get("duration").and_then(|v| v.as_f64()) {
+                        if ms > 10_000.0 {
+                            dur_opt = Some(ms / 1000.0);
+                        }
+                    }
+                }
+                if cover_url.is_none() {
+                    if let Some(pic) = song
+                        .pointer("/album/picUrl")
+                        .or_else(|| song.pointer("/al/picUrl"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if pic.starts_with("http") {
+                            cover_url = Some(format!("{}?param=300y300", pic.replace("http://", "https://")));
+                        }
+                    } else if let Some(song_id) = song.get("id").and_then(|v| v.as_i64()) {
+                        let detail_url = format!(
+                            "https://music.163.com/api/song/detail/?ids=%5B{}%5D",
+                            song_id
+                        );
+                        if let Some(det) = curl_get_json(&detail_url, &[("Referer", "https://music.163.com/")]) {
+                            if let Some(pic) = det
+                                .pointer("/songs/0/album/picUrl")
+                                .or_else(|| det.pointer("/songs/0/album/blurPicUrl"))
+                                .and_then(|v| v.as_str())
+                            {
+                                if pic.starts_with("http") {
+                                    cover_url = Some(format!(
+                                        "{}?param=300y300",
+                                        pic.replace("http://", "https://")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cover_bytes = cover_url.and_then(|u| {
+        crate::http_client::blocking_client()
+            .get(&u)
+            .timeout(Duration::from_secs(5))
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.bytes().ok())
+            .map(|b| b.to_vec())
+            .filter(|b| b.len() > 256 && b.len() < 5_242_880)
+    });
+
+    (dur_opt, cover_bytes)
 }
 
 fn fetch_online_lyrics_blocking(artist: &str, title: &str, duration: f64) -> Option<String> {
@@ -690,8 +1017,682 @@ pub fn parse_macos_volume_settings(raw: &str) -> Option<(u8, bool)> {
     vol.map(|v| (v, muted))
 }
 
+/// Parse macOS `osascript -e 'get volume settings'` output for input volume (0..=100).
+pub fn parse_macos_input_volume(raw: &str) -> Option<u8> {
+    for part in raw.split(',') {
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("input volume") {
+            if let Ok(n) = v.trim().parse::<u16>() {
+                return Some(n.min(100) as u8);
+            }
+        }
+    }
+    None
+}
+
+static LAST_NONZERO_INPUT_VOL: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(75);
+
+#[cfg(target_os = "macos")]
+pub fn read_system_mic_muted() -> Option<bool> {
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "get volume settings"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let iv = parse_macos_input_volume(&s)?;
+    if iv > 0 {
+        LAST_NONZERO_INPUT_VOL.store(iv, std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(iv == 0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_system_mic_mute_os(muted: Option<bool>, toggle: bool) -> Option<bool> {
+    let cur_muted = read_system_mic_muted().unwrap_or(false);
+    let next_muted = if toggle {
+        !cur_muted
+    } else {
+        muted.unwrap_or(cur_muted)
+    };
+    let target_vol = if next_muted {
+        0
+    } else {
+        let saved = LAST_NONZERO_INPUT_VOL.load(std::sync::atomic::Ordering::Relaxed);
+        if saved > 0 { saved } else { 75 }
+    };
+    let script = format!("set volume input volume {}", target_vol);
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    read_system_mic_muted().or(Some(next_muted))
+}
+
+#[cfg(target_os = "windows")]
+mod win_audio_com {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xBCDE0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+        data1: 0xA95664D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const IID_IAUDIO_ENDPOINT_VOLUME: Guid = Guid {
+        data1: 0x5CDF2C82,
+        data2: 0x841E,
+        data3: 0x4546,
+        data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
+    };
+    const GUID_NULL: Guid = Guid {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+
+    const CLSCTX_ALL: u32 = 23;
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[inline]
+    unsafe fn vtable_entry(obj: *mut c_void, idx: usize) -> *const c_void {
+        let vtbl = *(obj as *const *const *const c_void);
+        *vtbl.add(idx)
+    }
+
+    #[inline]
+    unsafe fn com_release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(vtable_entry(obj, 2));
+            f(obj);
+        }
+    }
+
+    /// Execute `op(endpoint_volume_ptr)` on the default Windows audio endpoint.
+    /// `data_flow`: 0 = eRender (speakers), 1 = eCapture (microphone).
+    /// `role`: 0 = eConsole, 1 = eMultimedia.
+    fn with_endpoint_volume<T, F>(data_flow: i32, role: i32, op: F) -> Option<T>
+    where
+        F: FnOnce(*mut c_void) -> Option<T>,
+    {
+        unsafe {
+            let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+            let need_uninit = hr_init == 0 || hr_init == 1;
+            if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+                return None;
+            }
+
+            let mut enumerator: *mut c_void = std::ptr::null_mut();
+            let hr_enum = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enumerator,
+            );
+            if hr_enum < 0 || enumerator.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(vtable_entry(enumerator, 4));
+            let mut device: *mut c_void = std::ptr::null_mut();
+            let hr_dev = get_default(enumerator, data_flow, role, &mut device);
+            com_release(enumerator);
+            if hr_dev < 0 || device.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+
+            let activate: unsafe extern "system" fn(
+                *mut c_void,
+                *const Guid,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(vtable_entry(device, 3));
+            let mut ep: *mut c_void = std::ptr::null_mut();
+            let hr_ep = activate(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                std::ptr::null_mut(),
+                &mut ep,
+            );
+            com_release(device);
+            if hr_ep < 0 || ep.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+
+            let res = op(ep);
+            com_release(ep);
+            if need_uninit {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
+    pub fn get_default_output_device_name() -> Option<String> {
+        // PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
+        #[repr(C)]
+        struct PropertyKey {
+            fmtid: Guid,
+            pid: u32,
+        }
+        #[repr(C)]
+        struct PropVariant {
+            vt: u16,
+            reserved1: u16,
+            reserved2: u16,
+            reserved3: u16,
+            ptr_val: *mut u16,
+            pad: usize,
+        }
+        #[link(name = "ole32")]
+        extern "system" {
+            fn PropVariantClear(pvar: *mut PropVariant) -> i32;
+        }
+        const PKEY_FRIENDLY_NAME: PropertyKey = PropertyKey {
+            fmtid: Guid {
+                data1: 0xa45c254e,
+                data2: 0xdf1c,
+                data3: 0x4efd,
+                data4: [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0],
+            },
+            pid: 14,
+        };
+        const VT_LPWSTR: u16 = 31;
+        const STGM_READ: u32 = 0;
+
+        unsafe {
+            let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+            let need_uninit = hr_init == 0 || hr_init == 1;
+            let mut enumerator: *mut c_void = std::ptr::null_mut();
+            let hr_enum = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enumerator,
+            );
+            if hr_enum < 0 || enumerator.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(vtable_entry(enumerator, 4));
+            let mut device: *mut c_void = std::ptr::null_mut();
+            let hr_dev = get_default(enumerator, 0, 1, &mut device);
+            com_release(enumerator);
+            if hr_dev < 0 || device.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+            // IMMDevice::OpenPropertyStore is vtable index 4
+            let open_store: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(vtable_entry(device, 4));
+            let mut store: *mut c_void = std::ptr::null_mut();
+            let hr_st = open_store(device, STGM_READ, &mut store);
+            com_release(device);
+            if hr_st < 0 || store.is_null() {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+            // IPropertyStore::GetValue is vtable index 5
+            let get_val: unsafe extern "system" fn(
+                *mut c_void,
+                *const PropertyKey,
+                *mut PropVariant,
+            ) -> i32 = std::mem::transmute(vtable_entry(store, 5));
+            let mut pv = PropVariant {
+                vt: 0,
+                reserved1: 0,
+                reserved2: 0,
+                reserved3: 0,
+                ptr_val: std::ptr::null_mut(),
+                pad: 0,
+            };
+            let hr_v = get_val(store, &PKEY_FRIENDLY_NAME, &mut pv);
+            com_release(store);
+            let mut result = None;
+            if hr_v >= 0 && pv.vt == VT_LPWSTR && !pv.ptr_val.is_null() {
+                let mut len = 0usize;
+                while *pv.ptr_val.add(len) != 0 && len < 256 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(pv.ptr_val, len);
+                let name = String::from_utf16_lossy(slice).trim().to_string();
+                if !name.is_empty() {
+                    result = Some(name);
+                }
+            }
+            let _ = PropVariantClear(&mut pv);
+            if need_uninit {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    pub fn get_volume_and_mute(data_flow: i32) -> Option<(u8, bool)> {
+        with_endpoint_volume(data_flow, 1, |ep| unsafe {
+            let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 9));
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 15));
+            let mut lv: f32 = 0.0;
+            let mut muted: i32 = 0;
+            if get_vol(ep, &mut lv) < 0 || get_mute(ep, &mut muted) < 0 {
+                return None;
+            }
+            let pct = (lv.clamp(0.0, 1.0) * 100.0).round() as u8;
+            Some((pct, muted != 0))
+        })
+    }
+
+    pub fn get_mute(data_flow: i32) -> Option<bool> {
+        with_endpoint_volume(data_flow, 1, |ep| unsafe {
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 15));
+            let mut muted: i32 = 0;
+            if get_mute(ep, &mut muted) < 0 {
+                return None;
+            }
+            Some(muted != 0)
+        })
+    }
+
+    pub fn set_mute(data_flow: i32, muted: bool) -> Option<bool> {
+        with_endpoint_volume(data_flow, 1, |ep| unsafe {
+            let set_m: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 14));
+            let get_m: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 15));
+            if set_m(ep, if muted { 1 } else { 0 }, &GUID_NULL) < 0 {
+                return None;
+            }
+            let mut cur: i32 = if muted { 1 } else { 0 };
+            let _ = get_m(ep, &mut cur);
+            Some(cur != 0)
+        })
+    }
+
+    pub fn set_volume_and_mute(
+        data_flow: i32,
+        volume: Option<u8>,
+        muted: Option<bool>,
+    ) -> Option<(u8, bool)> {
+        with_endpoint_volume(data_flow, 1, |ep| unsafe {
+            let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 7));
+            let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 9));
+            let set_m: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 14));
+            let get_m: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(vtable_entry(ep, 15));
+
+            if let Some(v) = volume {
+                let scalar = (v.min(100) as f32) / 100.0;
+                let _ = set_vol(ep, scalar, &GUID_NULL);
+                if v > 0 && muted.is_none() {
+                    let _ = set_m(ep, 0, &GUID_NULL);
+                }
+            }
+            if let Some(m) = muted {
+                let _ = set_m(ep, if m { 1 } else { 0 }, &GUID_NULL);
+            }
+            let mut lv: f32 = 0.0;
+            let mut cur_m: i32 = 0;
+            if get_vol(ep, &mut lv) < 0 || get_m(ep, &mut cur_m) < 0 {
+                return None;
+            }
+            let pct = (lv.clamp(0.0, 1.0) * 100.0).round() as u8;
+            Some((pct, cur_m != 0))
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_system_mic_muted() -> Option<bool> {
+    win_audio_com::get_mute(1)
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_system_mic_mute_os(muted: Option<bool>, toggle: bool) -> Option<bool> {
+    let cur = read_system_mic_muted().unwrap_or(false);
+    let next = if toggle { !cur } else { muted.unwrap_or(cur) };
+    win_audio_com::set_mute(1, next).or(Some(next))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn read_system_mic_muted() -> Option<bool> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn set_system_mic_mute_os(_muted: Option<bool>, _toggle: bool) -> Option<bool> {
+    None
+}
+
+pub fn classify_audio_output_kind(name: &str) -> &'static str {
+    let low = name.trim().to_lowercase();
+    if low.is_empty() {
+        return "speaker";
+    }
+    if low.contains("airpods")
+        || low.contains("headphone")
+        || low.contains("headset")
+        || low.contains("earbud")
+        || low.contains("buds")
+        || low.contains("beats")
+        || low.contains("wh-1000")
+        || low.contains("wf-1000")
+        || low.contains("bose")
+        || low.contains("耳机")
+        || low.contains("耳麦")
+    {
+        return "headphones";
+    }
+    if low.contains("hdmi") || low.contains("display") || low.contains("monitor") || low.contains("dell") || low.contains("lg ") || low.contains("studio display") {
+        return "hdmi";
+    }
+    if low.contains("bluetooth") || low.contains("bt ") || low.contains("marshall") || low.contains("homepod") {
+        return "bt";
+    }
+    "speaker"
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_default_output_device_name() -> Option<String> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    let glob = u32::from_be_bytes(*b"glob");
+
+    let addr_dev = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"dOut"),
+        scope: glob,
+        element: 0,
+    };
+    let mut dev_id: u32 = 0;
+    let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+    let st = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr_dev,
+            0,
+            std::ptr::null(),
+            &mut sz,
+            &mut dev_id as *mut u32 as *mut c_void,
+        )
+    };
+    if st != 0 || dev_id == 0 {
+        return None;
+    }
+
+    let addr_name = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"lnam"),
+        scope: glob,
+        element: 0,
+    };
+    let mut cf_str: *const c_void = std::ptr::null();
+    let mut nsz: u32 = std::mem::size_of::<*const c_void>() as u32;
+    let st2 = unsafe {
+        AudioObjectGetPropertyData(
+            dev_id,
+            &addr_name,
+            0,
+            std::ptr::null(),
+            &mut nsz,
+            &mut cf_str as *mut *const c_void as *mut c_void,
+        )
+    };
+    if st2 != 0 || cf_str.is_null() {
+        return None;
+    }
+    let mut buf = [0i8; 256];
+    let ok = unsafe {
+        CFStringGetCString(
+            cf_str,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    unsafe { CFRelease(cf_str) };
+    if ok {
+        let name = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_default_output_device_name() -> Option<String> {
+    win_audio_com::get_default_output_device_name()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn read_default_output_device_name() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_coreaudio_volume() -> Option<(u8, bool)> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectHasProperty(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+        ) -> u8;
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    let glob = u32::from_be_bytes(*b"glob");
+    let outp = u32::from_be_bytes(*b"outp");
+
+    let addr_dev = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"dOut"),
+        scope: glob,
+        element: 0,
+    };
+    let mut dev_id: u32 = 0;
+    let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+    if unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr_dev,
+            0,
+            std::ptr::null(),
+            &mut sz,
+            &mut dev_id as *mut u32 as *mut c_void,
+        )
+    } != 0
+        || dev_id == 0
+    {
+        return None;
+    }
+
+    // Try VirtualMainVolume ('vmvc'), then VolumeScalar ('volm') on element 0 or 1
+    let mut vol_scalar: Option<f32> = None;
+    for (sel, elem) in [(*b"vmvc", 0u32), (*b"volm", 0u32), (*b"volm", 1u32)] {
+        let addr = AudioObjectPropertyAddress {
+            selector: u32::from_be_bytes(sel),
+            scope: outp,
+            element: elem,
+        };
+        if unsafe { AudioObjectHasProperty(dev_id, &addr) } == 0 {
+            continue;
+        }
+        let mut v: f32 = 0.0;
+        let mut vsz: u32 = std::mem::size_of::<f32>() as u32;
+        if unsafe {
+            AudioObjectGetPropertyData(
+                dev_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut vsz,
+                &mut v as *mut f32 as *mut c_void,
+            )
+        } == 0
+        {
+            vol_scalar = Some(v.clamp(0.0, 1.0));
+            break;
+        }
+    }
+    let vol_pct = (vol_scalar? * 100.0).round() as u8;
+
+    let mut muted = false;
+    for elem in [0u32, 1u32] {
+        let addr_m = AudioObjectPropertyAddress {
+            selector: u32::from_be_bytes(*b"mute"),
+            scope: outp,
+            element: elem,
+        };
+        if unsafe { AudioObjectHasProperty(dev_id, &addr_m) } == 0 {
+            continue;
+        }
+        let mut m: u32 = 0;
+        let mut msz: u32 = std::mem::size_of::<u32>() as u32;
+        if unsafe {
+            AudioObjectGetPropertyData(
+                dev_id,
+                &addr_m,
+                0,
+                std::ptr::null(),
+                &mut msz,
+                &mut m as *mut u32 as *mut c_void,
+            )
+        } == 0
+        {
+            muted = m != 0;
+            break;
+        }
+    }
+
+    Some((vol_pct, muted))
+}
+
 #[cfg(target_os = "macos")]
 pub fn read_system_volume() -> Option<(u8, bool)> {
+    if let Some(res) = read_macos_coreaudio_volume() {
+        return Some(res);
+    }
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", "get volume settings"])
         .output()
@@ -705,50 +1706,7 @@ pub fn read_system_volume() -> Option<(u8, bool)> {
 
 #[cfg(target_os = "windows")]
 pub fn read_system_volume() -> Option<(u8, bool)> {
-    use std::os::windows::process::CommandExt;
-    let ps = r#"
-Add-Type -TypeDefinition '
-using System;
-using System.Runtime.InteropServices;
-[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IAudioEndpointVolume {
-    int f(); int g(); int h(); int i();
-    int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
-    int j();
-    int GetMasterVolumeLevelScalar(out float pfLevel);
-    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
-    int GetMute(out bool pbMute);
-}
-[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDevice { int Activate(ref Guid id, int clsCtx, int activationParams, out IAudioEndpointVolume aev); }
-[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDeviceEnumerator { int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint); }
-[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorComObject {}
-public static class WinVol {
-    public static string Get() {
-        var en = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-        IMMDevice dev; en.GetDefaultAudioEndpoint(0, 1, out dev);
-        var iid = typeof(IAudioEndpointVolume).GUID;
-        IAudioEndpointVolume ep; dev.Activate(ref iid, 23, 0, out ep);
-        float lv; bool m; ep.GetMasterVolumeLevelScalar(out lv); ep.GetMute(out m);
-        return ((int)Math.Round(lv * 100)) + "," + (m ? "1" : "0");
-    }
-}
-' -ErrorAction SilentlyContinue
-[WinVol]::Get()
-"#;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let (v_str, m_str) = txt.split_once(',')?;
-    let v = v_str.trim().parse::<u16>().ok()?.min(100) as u8;
-    Some((v, m_str.trim() == "1"))
+    win_audio_com::get_volume_and_mute(0)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -805,6 +1763,25 @@ pub fn set_system_volume_os(
     muted: Option<bool>,
     toggle_mute: bool,
 ) -> Option<(u8, bool)> {
+    let (cur_v, cur_m) = read_system_volume().unwrap_or((50, false));
+    let target_vol = if let Some(v) = volume {
+        Some(v.min(100))
+    } else if let Some(d) = delta {
+        Some((cur_v as i16 + d).clamp(0, 100) as u8)
+    } else {
+        None
+    };
+    let target_mute = if toggle_mute {
+        Some(!cur_m)
+    } else {
+        muted
+    };
+    if target_vol.is_some() || target_mute.is_some() {
+        if let Some(res) = win_audio_com::set_volume_and_mute(0, target_vol, target_mute) {
+            return Some(res);
+        }
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
@@ -827,7 +1804,6 @@ pub fn set_system_volume_os(
         }
         return read_system_volume();
     }
-    let _ = (volume, muted);
     read_system_volume()
 }
 
@@ -853,7 +1829,14 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
         || low.contains("replayd")
         || low.contains("audiomxd")
         || low.contains("scrcpy")
-        || low.contains("blackhole_sink")
+        || low.contains("blackhole")
+        || low.contains("eqmac")
+        || low.contains("soundsource")
+        || low.contains("loopback")
+        || low.contains("backgroundmusic")
+        || low.contains("soundflower")
+        || low.contains("voicemeeter")
+        || low.contains("vb-cable")
     {
         return None;
     }
@@ -882,7 +1865,8 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
 
     // 2. Meeting / voice-call / streaming apps -> "meeting" (ON AIR DND stage)
     let meeting_rules: &[(&[&str], &str)] = &[
-        (&["wemeet", "tencentmeeting", "腾讯会议"], "腾讯会议"),
+        (&["wemeet", "tencentmeeting", "tencent.meeting", "tencent.voov", "voovmeeting", "腾讯会议"], "腾讯会议"),
+        (&["wework", "企业微信"], "企业微信"),
         (&["cpthost", "zoom.us", "zoom"], "Zoom"),
         (&["feishu", "lark", "飞书"], "飞书会议"),
         (&["dingtalk", "钉钉"], "钉钉会议"),
@@ -904,9 +1888,8 @@ pub fn classify_mic_app(raw: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Native macOS WeType (微信输入法) voice-input floating window detector.
-/// Mirrors legacy dictation_watch.swift without needing an external helper binary:
-/// checks on-screen windows owned by WeType/微信输入法 when either the window title
-/// indicates voice mode or no keyboard keyDown happened in the last 0.85s.
+/// Only triggers when an on-screen WeType window's title explicitly indicates voice dictation;
+/// real-time microphone usage is primarily detected via CoreAudio `macos_active_input_process()`.
 #[cfg(target_os = "macos")]
 fn macos_wetype_voice_active() -> bool {
     use std::ffi::{c_char, c_void, CStr};
@@ -914,7 +1897,6 @@ fn macos_wetype_voice_active() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
-        fn CGEventSourceSecondsSinceLastEventType(source_state_id: i32, event_type: u32) -> f64;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -936,11 +1918,9 @@ fn macos_wetype_voice_active() -> bool {
     }
 
     const K_CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
-    const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     unsafe {
-        let since_key = CGEventSourceSecondsSinceLastEventType(0, K_CG_EVENT_KEY_DOWN);
         let arr = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_ON_SCREEN_ONLY, 0);
         if arr.is_null() {
             return false;
@@ -1000,7 +1980,6 @@ fn macos_wetype_voice_active() -> bool {
                 if wname.contains("语音")
                     || wname.contains("voice")
                     || wname.contains("dictat")
-                    || since_key > 0.85
                 {
                     active = true;
                     break;
@@ -1017,6 +1996,106 @@ fn macos_wetype_voice_active() -> bool {
         CFRelease(arr);
         active
     }
+}
+
+/// Query macOS CoreMediaIO to detect whether any hardware/virtual camera is actively streaming.
+/// Uses public `CoreMediaIO.framework` (macOS 10.7+), requires zero camera permission.
+#[cfg(target_os = "macos")]
+fn macos_any_camera_in_use() -> bool {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CmioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+    #[link(name = "CoreMediaIO", kind = "framework")]
+    extern "C" {
+        fn CMIOObjectGetPropertyDataSize(
+            object_id: u32,
+            address: *const CmioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: *mut u32,
+        ) -> i32;
+        fn CMIOObjectGetPropertyData(
+            object_id: u32,
+            address: *const CmioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: u32,
+            data_used: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+
+    const K_CMIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    let glob = u32::from_be_bytes(*b"glob");
+    let addr_devs = CmioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"dev#"),
+        scope: glob,
+        element: 0,
+    };
+    let mut size: u32 = 0;
+    if unsafe {
+        CMIOObjectGetPropertyDataSize(
+            K_CMIO_OBJECT_SYSTEM_OBJECT,
+            &addr_devs,
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    } != 0
+        || size == 0
+    {
+        return false;
+    }
+    let count = (size as usize) / std::mem::size_of::<u32>();
+    if count == 0 || count > 64 {
+        return false;
+    }
+    let mut devs = vec![0u32; count];
+    let mut used: u32 = 0;
+    if unsafe {
+        CMIOObjectGetPropertyData(
+            K_CMIO_OBJECT_SYSTEM_OBJECT,
+            &addr_devs,
+            0,
+            std::ptr::null(),
+            size,
+            &mut used,
+            devs.as_mut_ptr() as *mut c_void,
+        )
+    } != 0
+    {
+        return false;
+    }
+
+    let addr_running = CmioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"gone"),
+        scope: glob,
+        element: 0,
+    };
+    for dev in devs {
+        let mut running: u32 = 0;
+        let mut rused: u32 = 0;
+        let st = unsafe {
+            CMIOObjectGetPropertyData(
+                dev,
+                &addr_running,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<u32>() as u32,
+                &mut rused,
+                &mut running as *mut u32 as *mut c_void,
+            )
+        };
+        if st == 0 && running != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Query macOS CoreAudio per-process input status (`kAudioHardwarePropertyProcessObjectList` +
@@ -1203,63 +2282,157 @@ fn macos_active_input_process() -> Option<(&'static str, &'static str)> {
 
 #[cfg(target_os = "windows")]
 fn read_windows_mic_camera_activity() -> Option<MicActivityState> {
-    use std::os::windows::process::CommandExt;
-    let ps = r#"
-$roots = @(
-  @{ kind='mic'; path='HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone' },
-  @{ kind='cam'; path='HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam' }
-)
-foreach ($r in $roots) {
-  if (!(Test-Path $r.path)) { continue }
-  Get-ChildItem $r.path -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.PSChildName -eq 'NonPackaged') {
-      Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
-        $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-        if ($p.LastUsedTimeStart -gt 0 -and $p.LastUsedTimeStop -eq 0) {
-          Write-Output ($r.kind + ':' + $_.PSChildName)
+    use std::ffi::c_void;
+
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+    const REG_QWORD: u32 = 11;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: *mut c_void,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            h_key: *mut c_void,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: *mut c_void,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: *mut c_void) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn read_qword(hkey: *mut c_void, name: &[u16]) -> Option<u64> {
+        let mut rtype: u32 = 0;
+        let mut val: u64 = 0;
+        let mut len: u32 = std::mem::size_of::<u64>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut rtype,
+            &mut val as *mut u64 as *mut u8,
+            &mut len,
+        );
+        if rc == 0 && rtype == REG_QWORD && len == 8 {
+            Some(val)
+        } else {
+            None
         }
-      }
-    } else {
-      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-      if ($p.LastUsedTimeStart -gt 0 -and $p.LastUsedTimeStop -eq 0) {
-        Write-Output ($r.kind + ':' + $_.PSChildName)
-      }
     }
-  }
-}
-"#;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
-        .creation_flags(0x08000000)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+
+    unsafe fn scan_consent_key(
+        parent: *mut c_void,
+        start_w: &[u16],
+        stop_w: &[u16],
+        allow_nonpackaged: bool,
+        out: &mut Vec<String>,
+    ) {
+        let mut idx: u32 = 0;
+        let mut name_buf = [0u16; 512];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                parent,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let mut sub_key: *mut c_void = std::ptr::null_mut();
+            let sub_w = to_wide(&sub_name);
+            if RegOpenKeyExW(parent, sub_w.as_ptr(), 0, KEY_READ, &mut sub_key) != 0
+                || sub_key.is_null()
+            {
+                continue;
+            }
+            if allow_nonpackaged && sub_name.eq_ignore_ascii_case("NonPackaged") {
+                scan_consent_key(sub_key, start_w, stop_w, false, out);
+            } else {
+                let start = read_qword(sub_key, start_w).unwrap_or(0);
+                let stop = read_qword(sub_key, stop_w).unwrap_or(1);
+                if start > 0 && stop == 0 {
+                    out.push(sub_name);
+                }
+            }
+            RegCloseKey(sub_key);
+        }
     }
-    let txt = String::from_utf8_lossy(&out.stdout);
+
+    let start_w = to_wide("LastUsedTimeStart");
+    let stop_w = to_wide("LastUsedTimeStop");
+    let roots = [
+        (
+            "mic",
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+        ),
+        (
+            "cam",
+            r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+        ),
+    ];
+
     let mut mic_in_use = false;
     let mut cam_in_use = false;
     let mut best_mode = "idle";
     let mut best_app = "";
 
-    for line in txt.lines() {
-        let Some((kind, raw_app)) = line.trim().split_once(':') else {
-            continue;
-        };
-        let Some((mode, label)) = classify_mic_app(raw_app) else {
-            continue; // excludes xiaoju itself
-        };
-        if kind == "mic" {
-            mic_in_use = true;
-        } else if kind == "cam" {
-            cam_in_use = true;
+    for (kind, sub_path) in roots {
+        let path_w = to_wide(sub_path);
+        let mut hkey: *mut c_void = std::ptr::null_mut();
+        let mut active_names = Vec::new();
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, path_w.as_ptr(), 0, KEY_READ, &mut hkey) == 0
+                && !hkey.is_null()
+            {
+                scan_consent_key(hkey, &start_w, &stop_w, true, &mut active_names);
+                RegCloseKey(hkey);
+            }
         }
-        if mode == "meeting" || kind == "cam" {
-            best_mode = "meeting";
-            best_app = if mode == "meeting" { label } else { "视频通话" };
-        } else if best_mode == "idle" {
-            best_mode = mode;
-            best_app = label;
+        for raw_app in active_names {
+            let Some((mode, label)) = classify_mic_app(&raw_app) else {
+                continue;
+            };
+            if kind == "mic" {
+                mic_in_use = true;
+            } else if kind == "cam" {
+                cam_in_use = true;
+            }
+            if mode == "meeting" || kind == "cam" {
+                best_mode = "meeting";
+                best_app = if mode == "meeting" { label } else { "视频通话" };
+            } else if best_mode == "idle" {
+                best_mode = mode;
+                best_app = label;
+            }
         }
     }
 
@@ -1268,6 +2441,7 @@ foreach ($r in $roots) {
         app: best_app.into(),
         mic_in_use,
         camera_in_use: cam_in_use,
+        mic_muted: false,
         ts: now_secs(),
     })
 }
@@ -1339,6 +2513,36 @@ pub fn classify_foreground_app(app: &str, bundle: &str) -> &'static str {
     }
 
     let reading_keys = [
+        // Microsoft Office (Windows + macOS)
+        "winword",
+        "microsoft word",
+        "powerpnt",
+        "powerpoint",
+        "microsoft powerpoint",
+        "excel.exe",
+        "microsoft excel",
+        "com.microsoft.excel",
+        "com.microsoft.powerpoint",
+        "com.microsoft.word",
+        "onenote",
+        "visio",
+        // Apple iWork & Notes (macOS)
+        "com.apple.iwork.pages",
+        "com.apple.iwork.keynote",
+        "com.apple.iwork.numbers",
+        "com.apple.notes",
+        // WPS / LibreOffice / OnlyOffice / 腾讯文档
+        "wps",
+        "wpp.exe",
+        "et.exe",
+        "kingsoft",
+        "libreoffice",
+        "soffice",
+        "onlyoffice",
+        "腾讯文档",
+        "tencentdocs",
+        "tdocs",
+        // Notes / Knowledge / Mindmap
         "obsidian",
         "notion",
         "typora",
@@ -1347,6 +2551,23 @@ pub fn classify_foreground_app(app: &str, bundle: &str) -> &'static str {
         "bear",
         "ulysses",
         "ia writer",
+        "yuque",
+        "语雀",
+        "siyuan",
+        "思源笔记",
+        "evernote",
+        "印象笔记",
+        "yinxiang",
+        "wolai",
+        "flowus",
+        "flomo",
+        "heptabase",
+        "xmind",
+        "mindnode",
+        "marginnote",
+        "goodnotes",
+        "anki",
+        // Reading & PDF
         "weread",
         "微信读书",
         "kindle",
@@ -1354,15 +2575,17 @@ pub fn classify_foreground_app(app: &str, bundle: &str) -> &'static str {
         "com.apple.books",
         "com.apple.preview",
         "acrobat",
+        "foxit",
+        "福昕",
+        "pdfexpert",
+        "pdf expert",
+        "sumatrapdf",
+        "cajviewer",
         "zotero",
+        "mendeley",
+        "endnote",
         "readwise",
         "calibre",
-        "com.apple.iwork.pages",
-        "winword",
-        "microsoft word",
-        "wps",
-        "yuque",
-        "语雀",
     ];
     if reading_keys.iter().any(|k| hay.contains(k)) {
         return "reading";
@@ -1570,6 +2793,27 @@ fn macos_pid_is_fullscreen(target_pid: i32) -> bool {
     }
 }
 
+fn fg_icon_cache_key(app: &str, bundle: &str) -> String {
+    let raw = if !app.trim().is_empty() { app } else { bundle };
+    let slug: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in raw.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("fg_{:08x}", (h & 0xffff_ffff) as u32)
+    } else {
+        format!("fg_{}", &trimmed[..trimmed.len().min(32)])
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn read_macos_foreground_app() -> Option<ForegroundAppState> {
     let front_out = std::process::Command::new("/usr/bin/lsappinfo")
@@ -1584,7 +2828,7 @@ fn read_macos_foreground_app() -> Option<ForegroundAppState> {
         return None;
     }
     let info_out = std::process::Command::new("/usr/bin/lsappinfo")
-        .args(["info", "-only", "name,bundleid,pid", &asn])
+        .args(["info", "-only", "name,bundleid,pid,bundlepath", &asn])
         .output()
         .ok()?;
     if !info_out.status.success() {
@@ -1592,6 +2836,16 @@ fn read_macos_foreground_app() -> Option<ForegroundAppState> {
     }
     let raw = String::from_utf8_lossy(&info_out.stdout);
     let (app, bundle, pid) = parse_macos_lsappinfo(&raw)?;
+    let bundle_path = raw.lines().find_map(|ln| {
+        let idx = ln.find("\"LSBundlePath\"=")?;
+        let rest = ln[idx + 15..].trim();
+        let unquoted = rest.trim_matches('"').trim();
+        if unquoted.ends_with(".app") {
+            Some(unquoted.to_string())
+        } else {
+            None
+        }
+    });
     let low_b = bundle.to_lowercase();
     let ignore_fs = low_b == "com.apple.finder"
         || low_b == "com.apple.dock"
@@ -1602,11 +2856,26 @@ fn read_macos_foreground_app() -> Option<ForegroundAppState> {
         macos_pid_is_fullscreen(pid)
     };
     let category = classify_foreground_app(&app, &bundle);
+    let icon_key = if category == "reading" || category == "creative" || category == "gaming" {
+        let key = fg_icon_cache_key(&app, &bundle);
+        if let Some(ref bp) = bundle_path {
+            if crate::agent_registry::ensure_app_icon_png(&key, std::path::Path::new(bp)).is_some() {
+                key
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     Some(ForegroundAppState {
         app,
         bundle,
         category: category.into(),
         is_fullscreen,
+        icon_key,
         ts: now_secs(),
     })
 }
@@ -1719,11 +2988,22 @@ fn read_windows_foreground_app() -> Option<ForegroundAppState> {
         }
 
         let category = classify_foreground_app(&app, &exe_name);
+        let icon_key = if category == "reading" || category == "creative" || category == "gaming" {
+            let key = fg_icon_cache_key(&app, &exe_name);
+            if crate::agent_registry::ensure_app_icon_png(&key, std::path::Path::new(&full_path)).is_some() {
+                key
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         Some(ForegroundAppState {
             app,
             bundle: exe_name,
             category: category.into(),
             is_fullscreen,
+            icon_key,
             ts: now_secs(),
         })
     }
@@ -1812,28 +3092,14 @@ fn read_macos_focus_mode() -> FocusModeState {
 
 #[cfg(target_os = "windows")]
 fn read_windows_focus_mode() -> FocusModeState {
-    use std::ffi::c_void;
     let now = now_secs();
 
-    // 1. Query Windows 10/11 Focus Assist via ntdll!RtlQueryWnfStateData
-    //    WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED = [0xA3BC1C75, 0x0D83063E]
-    #[link(name = "ntdll")]
-    extern "system" {
-        fn RtlQueryWnfStateData(
-            change_stamp: *mut u32,
-            state_name: *const [u32; 2],
-            callback: *const c_void,
-            callback_ctx: *const c_void,
-            type_id: *const c_void,
-        ) -> i32;
-    }
-    // Simpler & guaranteed-safe fallback: shell32!SHQueryUserNotificationState
+    // Guaranteed-safe public API: shell32!SHQueryUserNotificationState
     // QUNS_QUIET_TIME = 6, QUNS_PRESENTATION_MODE = 4
     #[link(name = "shell32")]
     extern "system" {
         fn SHQueryUserNotificationState(pquns: *mut u32) -> i32;
     }
-    let _ = RtlQueryWnfStateData as usize;
     let mut quns: u32 = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut quns) };
     if hr == 0 {
@@ -1887,22 +3153,56 @@ fn ensure_nowplaying_helper_running() {
     }
     LAST_SPAWN_MS.store(now_ms, Ordering::Relaxed);
     let _ = std::process::Command::new("/usr/bin/pkill")
-        .args(["-f", "xiaoju_nowplaying_watch.swift"])
+        .args(["-f", "xiaoju_nowplaying_watch.swift|xiaoju-nowplaying-watch"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    // macOS 15.4+ restricts MediaRemote to Apple-signed binaries, so run via /usr/bin/swift
-    // (interpreted swift-frontend retains Apple signature) instead of an ad-hoc swiftc binary.
-    let tmp_script = PathBuf::from("/tmp/xiaoju_nowplaying_watch.swift");
-    if fs::write(&tmp_script, NOWPLAYING_SWIFT_SRC).is_ok() {
-        if let Ok(child) = std::process::Command::new("/usr/bin/swift")
-            .arg(&tmp_script)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            crate::lifecycle::register_child_pid(child.id());
-            NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+    // On Macs with Xcode CLT installed, /usr/bin/swift retains Apple's signature (needed for
+    // MediaRemote on macOS 15.4+). On non-developer Macs without CLT, prefer the precompiled
+    // bundled helper in Resources/helpers/ so macOS never pops up an "Install CLT" dialog.
+    let has_clt = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if has_clt {
+        let tmp_script = PathBuf::from("/tmp/xiaoju_nowplaying_watch.swift");
+        if fs::write(&tmp_script, NOWPLAYING_SWIFT_SRC).is_ok() {
+            if let Ok(child) = std::process::Command::new("/usr/bin/swift")
+                .arg(&tmp_script)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                crate::lifecycle::track_and_reap_child(child);
+                NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidates = [
+                dir.join("xiaoju-nowplaying-watch"),
+                dir.join("..").join("Resources").join("helpers").join("xiaoju-nowplaying-watch"),
+            ];
+            for cand in candidates {
+                if cand.is_file() {
+                    if let Ok(child) = std::process::Command::new(&cand)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        crate::lifecycle::track_and_reap_child(child);
+                        NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -1923,7 +3223,7 @@ fn spawn_macos_swift_helper(bin_name: &str, swift_src: &str) -> bool {
                         .stderr(std::process::Stdio::null())
                         .spawn()
                     {
-                        crate::lifecycle::register_child_pid(child.id());
+                        crate::lifecycle::track_and_reap_child(child);
                         return true;
                     }
                 }
@@ -1958,7 +3258,7 @@ fn spawn_macos_swift_helper(bin_name: &str, swift_src: &str) -> bool {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            crate::lifecycle::register_child_pid(child.id());
+            crate::lifecycle::track_and_reap_child(child);
             return true;
         }
     }
@@ -1972,7 +3272,7 @@ fn spawn_macos_swift_helper(bin_name: &str, swift_src: &str) -> bool {
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            crate::lifecycle::register_child_pid(child.id());
+            crate::lifecycle::track_and_reap_child(child);
             return true;
         }
     }
@@ -2000,51 +3300,13 @@ fn ensure_sysbeat_helper_running() {
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_windows_ps1_helper(filename: &str, src: &str) -> bool {
-    let script_path = std::env::temp_dir().join(filename);
-    if fs::write(&script_path, src).is_err() {
-        return false;
-    }
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-WindowStyle",
-        "Hidden",
-        "-File",
-        &script_path.to_string_lossy(),
-    ])
-    .creation_flags(0x08000000)
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null());
-    if let Ok(child) = cmd.spawn() {
-        crate::lifecycle::register_child_pid(child.id());
-        return true;
-    }
-    false
-}
-
-#[cfg(target_os = "windows")]
 fn ensure_nowplaying_helper_running() {
-    if NOWPLAYING_SPAWNED.load(Ordering::Relaxed) {
-        return;
-    }
-    if spawn_windows_ps1_helper("xiaoju_nowplaying_watch.ps1", NOWPLAYING_PS1_SRC) {
-        NOWPLAYING_SPAWNED.store(true, Ordering::Relaxed);
-    }
+    crate::win_native::spawn_nowplaying_thread();
 }
 
 #[cfg(target_os = "windows")]
 fn ensure_sysbeat_helper_running() {
-    if SYSBEAT_SPAWNED.load(Ordering::Relaxed) {
-        return;
-    }
-    if spawn_windows_ps1_helper("xiaoju_sysbeat_watch.ps1", SYSBEAT_PS1_SRC) {
-        SYSBEAT_SPAWNED.store(true, Ordering::Relaxed);
-    }
+    crate::win_native::spawn_sysbeat_thread();
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -2060,11 +3322,14 @@ pub fn spawn_media_watchers(state: AppState) {
     // 1. Metadata & cover sync (500ms) + async online synced lyrics lookup & local cache
     let st_meta = state.clone();
     tokio::spawn(async move {
-        let mut last_art_hash = String::new();
+        let mut active_cover_id = String::new();
         let mut last_art_dims: Option<(u32, u32)> = None;
         let mut last_track_key = String::new();
+        let mut cached_media_class: Option<(String, &'static str, &'static str)> = None;
         let lyric_slot: Arc<Mutex<(String, Vec<(f64, String)>)>> =
             Arc::new(Mutex::new((String::new(), Vec::new())));
+        let meta_slot: Arc<Mutex<(String, Option<f64>, Option<(String, Vec<u8>)>)>> =
+            Arc::new(Mutex::new((String::new(), None, None)));
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         let mut watchdog_ticks: u32 = 0;
 
@@ -2076,10 +3341,34 @@ pub fn spawn_media_watchers(state: AppState) {
             }
             let now = now_secs();
 
-            if let Ok(raw_txt) = fs::read_to_string(now_playing_json_path()) {
-                if let Ok(raw) = serde_json::from_str::<RawNowPlaying>(&raw_txt) {
+            let maybe_raw_and_art: Option<(RawNowPlaying, Option<Vec<u8>>)> = {
+                #[cfg(target_os = "windows")]
+                {
+                    crate::win_native::latest_now_playing().map(|s| (s.raw, s.art_bytes))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    fs::read_to_string(now_playing_json_path())
+                        .ok()
+                        .and_then(|raw_txt| serde_json::from_str::<RawNowPlaying>(&raw_txt).ok())
+                        .map(|raw| (raw, None))
+                }
+            };
+
+            if let Some((mut raw, native_art_bytes)) = maybe_raw_and_art {
+                {
                     let stale = raw.updated_at > 0.0 && (now - raw.updated_at) > 30.0;
                     let has_track = !raw.title.trim().is_empty() && !stale;
+                    if has_track
+                        && raw.window_title.trim().is_empty()
+                        && is_browser_client(&raw.client_bundle, &raw.client_name)
+                    {
+                        raw.window_title = macos_browser_window_title(
+                            &raw.client_bundle,
+                            &raw.client_name,
+                            &raw.title,
+                        );
+                    }
                     let m_state = if !has_track {
                         "stopped"
                     } else if raw.is_playing {
@@ -2098,12 +3387,14 @@ pub fn spawn_media_watchers(state: AppState) {
                     }
 
                     let mut has_cover = !raw.art_hash.is_empty();
-                    if has_cover && raw.art_hash != last_art_hash {
-                        if let Ok(bytes) = fs::read(now_playing_art_path()) {
+                    if has_cover && raw.art_hash != active_cover_id {
+                        let loaded_bytes = native_art_bytes
+                            .or_else(|| fs::read(now_playing_art_path()).ok());
+                        if let Some(bytes) = loaded_bytes {
                             if !bytes.is_empty() {
                                 last_art_dims = parse_image_dimensions(&bytes);
                                 st_meta.set_music_cover(bytes);
-                                last_art_hash = raw.art_hash.clone();
+                                active_cover_id = raw.art_hash.clone();
                             } else {
                                 has_cover = false;
                                 last_art_dims = None;
@@ -2117,14 +3408,18 @@ pub fn spawn_media_watchers(state: AppState) {
                     }
 
                     let (media_kind, video_platform) = if has_track {
-                        classify_media(&raw, last_art_dims)
+                        resolve_media_classification(&raw, last_art_dims, &mut cached_media_class)
                     } else {
+                        cached_media_class = None;
                         ("none", "")
                     };
 
                     let track_key = format!("{}|{}|{}", media_kind, raw.artist, raw.title);
                     if track_key != last_track_key {
                         last_track_key = track_key.clone();
+                        if let Ok(mut guard) = meta_slot.lock() {
+                            *guard = (track_key.clone(), None, None);
+                        }
                         if media_kind == "music" {
                             let local = load_local_lyrics(&raw.artist, &raw.title);
                             let need_online = local.is_empty() && has_track;
@@ -2153,10 +3448,69 @@ pub fn spawn_media_watchers(state: AppState) {
                                     }
                                 });
                             }
+                            if has_track && (!has_cover || raw.duration <= 0.0) {
+                                let meta_bg = meta_slot.clone();
+                                let artist_bg = raw.artist.clone();
+                                let title_bg = raw.title.clone();
+                                let key_bg = track_key.clone();
+                                let need_cover = !has_cover;
+                                tokio::task::spawn_blocking(move || {
+                                    let (dur_opt, cover_opt) =
+                                        fetch_online_track_meta_blocking(&artist_bg, &title_bg);
+                                    let cover_entry = if need_cover {
+                                        cover_opt.map(|bytes| {
+                                            let mut h: u64 = 0xcbf29ce484222325;
+                                            for b in key_bg.as_bytes() {
+                                                h ^= *b as u64;
+                                                h = h.wrapping_mul(0x100000001b3);
+                                            }
+                                            (format!("web_{:016x}", h), bytes)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Ok(mut guard) = meta_bg.lock() {
+                                        if guard.0 == key_bg {
+                                            guard.1 = dur_opt;
+                                            guard.2 = cover_entry;
+                                        }
+                                    }
+                                });
+                            }
                         } else if let Ok(mut guard) = lyric_slot.lock() {
                             *guard = (track_key.clone(), Vec::new());
                         }
                     }
+
+                    let (online_dur, online_cover) = if media_kind == "music" {
+                        meta_slot
+                            .lock()
+                            .ok()
+                            .filter(|g| g.0 == last_track_key)
+                            .map(|g| (g.1, g.2.clone()))
+                            .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
+                    let effective_duration = if raw.duration > 0.0 {
+                        raw.duration
+                    } else {
+                        online_dur.unwrap_or(0.0)
+                    };
+                    if effective_duration > 0.0 {
+                        elapsed = elapsed.min(effective_duration);
+                    }
+                    let (effective_has_cover, effective_cover_id) = if has_cover {
+                        (true, raw.art_hash)
+                    } else if let Some((cid, bytes)) = online_cover {
+                        if cid != active_cover_id {
+                            st_meta.set_music_cover(bytes);
+                            active_cover_id = cid.clone();
+                        }
+                        (true, cid)
+                    } else {
+                        (false, String::new())
+                    };
 
                     let cached_lyrics = if media_kind == "music" {
                         lyric_slot
@@ -2174,13 +3528,13 @@ pub fn spawn_media_watchers(state: AppState) {
                         title: raw.title,
                         artist: raw.artist,
                         album: raw.album,
-                        duration: raw.duration,
+                        duration: effective_duration,
                         elapsed,
                         index: 0,
                         queue_len: if has_track { 1 } else { 0 },
                         lyrics: cached_lyrics,
-                        has_cover,
-                        cover_id: raw.art_hash,
+                        has_cover: effective_has_cover,
+                        cover_id: effective_cover_id,
                         ts: now,
                         client_name: raw.client_name,
                         media_kind: media_kind.into(),
@@ -2194,25 +3548,57 @@ pub fn spawn_media_watchers(state: AppState) {
     // 2. High-frequency FFT beat sync (30fps push into broadcast channel)
     let st_vol = state.clone();
     tokio::spawn(async move {
-        let mut last_vol: Option<(u8, bool)> = None;
+        let mut last_vol: Option<(u8, bool, String)> = None;
         let mut interval = tokio::time::interval(Duration::from_millis(1200));
         loop {
             interval.tick().await;
-            if let Ok(Some((vol, muted))) = tokio::task::spawn_blocking(read_system_volume).await {
-                let changed = match last_vol {
-                    Some((pv, pm)) => pv != vol || pm != muted,
+            let res = tokio::task::spawn_blocking(|| {
+                let vol = read_system_volume()?;
+                let dev = read_default_output_device_name().unwrap_or_default();
+                Some((vol.0, vol.1, dev))
+            })
+            .await;
+            if let Ok(Some((vol, muted, dev))) = res {
+                let changed = match &last_vol {
+                    Some((pv, pm, pd)) => *pv != vol || *pm != muted || *pd != dev,
+                    None => false,
+                };
+                let dev_changed = match &last_vol {
+                    Some((_, _, pd)) => !pd.is_empty() && !dev.is_empty() && *pd != dev,
                     None => false,
                 };
                 if last_vol.is_none() || changed {
-                    last_vol = Some((vol, muted));
+                    last_vol = Some((vol, muted, dev.clone()));
+                    let out_kind = classify_audio_output_kind(&dev);
                     st_vol.set_system_volume(
                         SystemVolumeState {
                             volume: vol,
                             muted,
+                            output_device: dev.clone(),
+                            output_kind: out_kind.into(),
                             ts: now_secs(),
                         },
                         changed,
                     );
+                    if dev_changed && st_vol.get_sensing().peripherals {
+                        st_vol.emit_ambient_notice(xiaoju_core::AmbientNotice {
+                            id: format!("audio-{}", (now_secs() * 1000.0) as u64),
+                            kind: "audio_switch".into(),
+                            priority: 1,
+                            title: format!("音频已切换 · {}", dev),
+                            subtitle: if out_kind == "headphones" {
+                                "耳机模式".into()
+                            } else {
+                                "系统输出".into()
+                            },
+                            action_kind: String::new(),
+                            action_payload: String::new(),
+                            ttl_ms: 3600,
+                            cooldown_key: "audio_switch".into(),
+                            cooldown_sec: 3,
+                            ts: now_secs(),
+                        });
+                    }
                 }
             }
         }
@@ -2227,15 +3613,25 @@ pub fn spawn_media_watchers(state: AppState) {
         loop {
             interval.tick().await;
             let now = now_secs();
-            if let Ok(beat_txt) = fs::read_to_string(live_beat_json_path()) {
-                if let Ok(beat) = serde_json::from_str::<LiveBeat>(&beat_txt) {
-                    if beat.ts > 0.0
-                        && (beat.ts - last_beat_ts).abs() > 0.001
-                        && (now - beat.ts).abs() <= 5.0
-                    {
-                        last_beat_ts = beat.ts;
-                        state.set_live_beat(beat);
-                    }
+            let maybe_beat: Option<LiveBeat> = {
+                #[cfg(target_os = "windows")]
+                {
+                    crate::win_native::latest_live_beat()
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    fs::read_to_string(live_beat_json_path())
+                        .ok()
+                        .and_then(|beat_txt| serde_json::from_str::<LiveBeat>(&beat_txt).ok())
+                }
+            };
+            if let Some(beat) = maybe_beat {
+                if beat.ts > 0.0
+                    && (beat.ts - last_beat_ts).abs() > 0.001
+                    && (now - beat.ts).abs() <= 5.0
+                {
+                    last_beat_ts = beat.ts;
+                    state.set_live_beat(beat);
                 }
             }
         }
@@ -2253,12 +3649,19 @@ pub fn spawn_media_watchers(state: AppState) {
         const MASK_SECONDARY_FN: u64 = 0x0080_0000;
         let mut paused_by_mode: Option<&'static str> = None;
         let mut quiet_ticks: u32 = 0;
+        let mut mic_mute_poll_ticks: u32 = 0;
+        let mut cam_poll_ticks: u32 = 0;
+        let mut cached_cam_in_use = false;
         let mut last_state_key = (String::from("idle"), String::new(), false, false);
         let mut interval = tokio::time::interval(Duration::from_millis(100));
 
         loop {
             interval.tick().await;
             let now = now_secs();
+            cam_poll_ticks = cam_poll_ticks.wrapping_add(1);
+            if cam_poll_ticks % 10 == 1 {
+                cached_cam_in_use = macos_any_camera_in_use();
+            }
             let flags0 = unsafe { CGEventSourceFlagsState(0) };
             let flags1 = unsafe { CGEventSourceFlagsState(1) };
             let fn_held = ((flags0 | flags1) & MASK_SECONDARY_FN) != 0;
@@ -2276,6 +3679,8 @@ pub fn spawn_media_watchers(state: AppState) {
 
             let (mode, app, mic_in_use) = if let Some((m, a)) = macos_active_input_process() {
                 (m, a, true)
+            } else if cached_cam_in_use {
+                ("meeting", "视频通话", false)
             } else if wt_voice {
                 ("dictation", "微信输入法", true)
             } else if fn_held {
@@ -2284,19 +3689,40 @@ pub fn spawn_media_watchers(state: AppState) {
                 ("idle", "", false)
             };
 
-            let key = (mode.to_string(), app.to_string(), mic_in_use, false);
+            let key = (mode.to_string(), app.to_string(), mic_in_use, cached_cam_in_use);
             if key != last_state_key {
                 last_state_key = key;
+                let mic_muted = if mode == "meeting" {
+                    mic_mute_poll_ticks = 0;
+                    tokio::task::spawn_blocking(read_system_mic_muted)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| st_dict.get_mic_activity().mic_muted)
+                } else {
+                    st_dict.get_mic_activity().mic_muted
+                };
                 st_dict.set_mic_activity(
                     MicActivityState {
                         mode: mode.into(),
                         app: app.into(),
                         mic_in_use,
-                        camera_in_use: false,
+                        camera_in_use: cached_cam_in_use,
+                        mic_muted,
                         ts: now,
                     },
                     true,
                 );
+            } else if mode == "meeting" {
+                mic_mute_poll_ticks += 1;
+                if mic_mute_poll_ticks >= 15 {
+                    mic_mute_poll_ticks = 0;
+                    if let Ok(Some(muted)) = tokio::task::spawn_blocking(read_system_mic_muted).await {
+                        if muted != st_dict.get_mic_activity().mic_muted {
+                            st_dict.set_mic_muted(muted, true);
+                        }
+                    }
+                }
             }
 
             if mode != "idle" {
@@ -2334,9 +3760,18 @@ pub fn spawn_media_watchers(state: AppState) {
         let mut interval = tokio::time::interval(Duration::from_millis(1200));
         loop {
             interval.tick().await;
-            if let Ok(Some(ma)) = tokio::task::spawn_blocking(read_windows_mic_camera_activity).await {
+            if let Ok(Some(mut ma)) = tokio::task::spawn_blocking(read_windows_mic_camera_activity).await {
+                if ma.mode == "meeting" {
+                    ma.mic_muted = tokio::task::spawn_blocking(read_system_mic_muted)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| st_dict.get_mic_activity().mic_muted);
+                } else {
+                    ma.mic_muted = st_dict.get_mic_activity().mic_muted;
+                }
                 let key = (ma.mode.clone(), ma.app.clone(), ma.mic_in_use, ma.camera_in_use);
-                if key != last_state_key {
+                if key != last_state_key || ma.mic_muted != st_dict.get_mic_activity().mic_muted {
                     last_state_key = key;
                     st_dict.set_mic_activity(ma.clone(), true);
                 }
@@ -2363,6 +3798,7 @@ pub fn spawn_media_watchers(state: AppState) {
     tokio::spawn(async move {
         let mut debouncer = ForegroundDebouncer::new(3.5);
         let mut interval = tokio::time::interval(Duration::from_millis(1200));
+        let mut screen_time_ticks: u32 = 0;
         loop {
             interval.tick().await;
             #[cfg(target_os = "macos")]
@@ -2371,6 +3807,17 @@ pub fn spawn_media_watchers(state: AppState) {
             let res = tokio::task::spawn_blocking(read_windows_foreground_app).await;
 
             if let Ok(Some(fa)) = res {
+                screen_time_ticks = screen_time_ticks.wrapping_add(1);
+                if screen_time_ticks % 5 == 0 {
+                    let (present, locked) = st_fg
+                        .inner
+                        .read()
+                        .map(|g| (g.present, g.screen_locked))
+                        .unwrap_or((false, true));
+                    if present && !locked {
+                        crate::daily_report::record_fg_category_secs(&fa.category, 6);
+                    }
+                }
                 let now = crate::state::now_secs();
                 if let Some((emit_fa, is_update)) = debouncer.feed(fa, now) {
                     st_fg.set_foreground_app(emit_fa, is_update);
@@ -2467,6 +3914,83 @@ mod tests {
         };
         assert_eq!(classify_media(&chrome_16_9, Some((1280, 720))), ("video", "video"));
         assert_eq!(classify_media(&chrome_16_9, Some((600, 600))), ("music", ""));
+
+        let yt_via_window = RawNowPlaying {
+            client_name: "Google Chrome".into(),
+            title: "Can GPT-6.3 Astra Animate Characters in Blender?".into(),
+            artist: "Aidan Stanik".into(),
+            window_title: "Can GPT-6.3 Astra Animate Characters in Blender? - YouTube".into(),
+            ..Default::default()
+        };
+        assert_eq!(classify_media(&yt_via_window, Some((1280, 720))), ("video", "youtube"));
+    }
+
+    #[test]
+    fn test_browser_window_title_matching_and_platform_cache() {
+        assert!(browser_owner_matches_client("Google Chrome", "com.google.Chrome", "Google Chrome"));
+        assert!(browser_owner_matches_client("chrome.exe", "Google Chrome", "Google Chrome"));
+        assert!(browser_owner_matches_client("msedge.exe", "Microsoft Edge", "Microsoft Edge"));
+        assert!(!browser_owner_matches_client("Safari", "com.google.Chrome", "Google Chrome"));
+
+        let wins = vec![
+            "GitHub - xiaoju-desk-app".to_string(),
+            "Can GPT-6.3 Astra Animate Characters in Blender? - YouTube - Google Chrome".to_string(),
+            "首页 - 哔哩哔哩".to_string(),
+        ];
+        assert_eq!(
+            pick_best_browser_window_title(&wins, "Can GPT-6.3 Astra Animate Characters in Blender?"),
+            "Can GPT-6.3 Astra Animate Characters in Blender? - YouTube - Google Chrome"
+        );
+
+        // Multiple unrelated video windows without matching media title -> do not guess
+        let ambiguous = vec![
+            "Foo - YouTube".to_string(),
+            "Bar - 哔哩哔哩".to_string(),
+        ];
+        assert_eq!(pick_best_browser_window_title(&ambiguous, "Completely Different Video"), "");
+
+        // Single unambiguous video platform window fallback
+        let single_plat = vec![
+            "GitHub".to_string(),
+            "Watch - YouTube".to_string(),
+        ];
+        assert_eq!(pick_best_browser_window_title(&single_plat, "Short"), "Watch - YouTube");
+
+        // Cached platform persists when user switches browser tabs while video keeps playing
+        let mut cache = None;
+        let active_tab = RawNowPlaying {
+            client_name: "Google Chrome".into(),
+            title: "Can GPT-6.3 Astra Animate Characters in Blender?".into(),
+            artist: "Aidan Stanik".into(),
+            window_title: "Can GPT-6.3 Astra Animate Characters in Blender? - YouTube".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_media_classification(&active_tab, Some((1280, 720)), &mut cache),
+            ("video", "youtube")
+        );
+
+        let background_tab = RawNowPlaying {
+            window_title: String::new(),
+            ..active_tab.clone()
+        };
+        assert_eq!(
+            resolve_media_classification(&background_tab, Some((1280, 720)), &mut cache),
+            ("video", "youtube")
+        );
+
+        // Switching to a new video clears stale platform cache
+        let next_video = RawNowPlaying {
+            client_name: "Google Chrome".into(),
+            title: "Another Video".into(),
+            artist: "Other".into(),
+            window_title: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_media_classification(&next_video, Some((1280, 720)), &mut cache),
+            ("video", "video")
+        );
     }
 
     #[test]
@@ -2491,6 +4015,8 @@ mod tests {
         assert_eq!(classify_mic_app("xiaoju-desk-app"), None);
         assert_eq!(classify_mic_app("C:\\Program Files\\XiaoJuDesk\\xiaoju-desk-app.exe"), None);
         assert_eq!(classify_mic_app("TencentMeeting"), Some(("meeting", "腾讯会议")));
+        assert_eq!(classify_mic_app("com.tencent.meeting"), Some(("meeting", "腾讯会议")));
+        assert_eq!(classify_mic_app("com.tencent.WeWorkMac"), Some(("meeting", "企业微信")));
         assert_eq!(classify_mic_app("CptHost"), Some(("meeting", "Zoom")));
         assert_eq!(classify_mic_app("Feishu"), Some(("meeting", "飞书会议")));
         assert_eq!(classify_mic_app("Discord"), Some(("meeting", "Discord")));
@@ -2509,6 +4035,13 @@ mod tests {
         assert_eq!(classify_foreground_app("Cursor", "com.todesktop.230313mzl4w4u92"), "coding");
         assert_eq!(classify_foreground_app("Ghostty", "com.mitchellh.ghostty"), "coding");
         assert_eq!(classify_foreground_app("Obsidian", "md.obsidian"), "reading");
+        assert_eq!(classify_foreground_app("Microsoft PowerPoint", "com.microsoft.Powerpoint"), "reading");
+        assert_eq!(classify_foreground_app("POWERPNT", "POWERPNT.EXE"), "reading");
+        assert_eq!(classify_foreground_app("EXCEL", "EXCEL.EXE"), "reading");
+        assert_eq!(classify_foreground_app("Keynote", "com.apple.iWork.Keynote"), "reading");
+        assert_eq!(classify_foreground_app("wpp", "wpp.exe"), "reading");
+        assert_eq!(classify_foreground_app("et", "et.exe"), "reading");
+        assert_eq!(classify_foreground_app("XMind", "XMind.exe"), "reading");
         assert_eq!(classify_foreground_app("微信读书", ""), "reading");
         assert_eq!(classify_foreground_app("Figma", "com.figma.Desktop"), "creative");
         assert_eq!(classify_foreground_app("剪映专业版", "com.lemon.lvpro"), "creative");
@@ -2555,6 +4088,7 @@ mod tests {
             bundle: format!("com.test.{}", app.to_lowercase()),
             category: cat.into(),
             is_fullscreen: fs,
+            icon_key: "".into(),
             ts: 0.0,
         };
 

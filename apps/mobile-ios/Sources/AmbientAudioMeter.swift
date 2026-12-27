@@ -18,7 +18,11 @@ final class AmbientAudioMeter {
         guard !running else { return true }
         let session = AVAudioSession.sharedInstance()
         guard session.recordPermission == .granted else {
-            session.requestRecordPermission { _ in }
+            session.requestRecordPermission { [weak self] granted in
+                if granted {
+                    DispatchQueue.main.async { _ = self?.start() }
+                }
+            }
             return false
         }
 
@@ -31,6 +35,10 @@ final class AmbientAudioMeter {
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            return false
+        }
+        input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 512, format: format) { [weak self] buffer, _ in
             guard let self, let channelData = buffer.floatChannelData?[0] else { return }
             let frameCount = Int(buffer.frameLength)
@@ -77,5 +85,6 @@ final class AmbientAudioMeter {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         running = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }

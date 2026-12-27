@@ -1,11 +1,19 @@
+#[cfg(not(has_native_sherpa))]
 use std::fs;
+#[cfg(not(has_native_sherpa))]
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(not(has_native_sherpa))]
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use crate::state::{now_secs, AppState};
+use crate::state::AppState;
+#[cfg(not(has_native_sherpa))]
+use crate::state::now_secs;
+#[cfg(not(has_native_sherpa))]
 use crate::voice::model_manager::{are_core_models_ready, models_root_dir};
 
+#[cfg(not(has_native_sherpa))]
 const DAEMON_SCRIPT: &str = include_str!("voice_daemon.py");
 
 fn child_slot() -> &'static Mutex<Option<Child>> {
@@ -13,6 +21,7 @@ fn child_slot() -> &'static Mutex<Option<Child>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(not(has_native_sherpa))]
 fn daemon_script_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -21,8 +30,22 @@ fn daemon_script_path() -> PathBuf {
         .join("voice_daemon.py")
 }
 
+#[cfg(not(has_native_sherpa))]
 fn find_sherpa_python() -> Option<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(target_os = "windows")]
+    let mut candidates = vec![
+        home.join(".xiaoju-desk").join("venv").join("Scripts").join("python.exe"),
+        home.join("workspace").join("xiaoju-desk").join(".venv").join("Scripts").join("python.exe"),
+    ];
+    #[cfg(target_os = "windows")]
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("python.exe"));
+            candidates.push(dir.join("python3.exe"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
     let candidates = [
         home.join(".xiaoju-desk/venv/bin/python3"),
         home.join("workspace/xiaoju-desk/.venv/bin/python3"),
@@ -34,13 +57,16 @@ fn find_sherpa_python() -> Option<PathBuf> {
         if !cand.is_file() {
             continue;
         }
-        let ok = Command::new(&cand)
-            .args(["-c", "import sherpa_onnx"])
+        let mut cmd = Command::new(&cand);
+        cmd.args(["-c", "import sherpa_onnx"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
         if ok {
             return Some(cand);
         }
@@ -138,24 +164,29 @@ pub fn restart_voice_daemon(state: AppState) {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
 
-        let spawn_res = Command::new(&python_bin)
-            .args([
-                "-u",
-                &script_path.display().to_string(),
-                "--host",
-                &host,
-                "--port",
-                &port.to_string(),
-                "--wake-word",
-                &wake_word,
-                "--models-dir",
-                &models_dir.display().to_string(),
-                "--followup-sec",
-                &followup_sec.to_string(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(stderr_cfg)
-            .spawn();
+        let mut cmd = Command::new(&python_bin);
+        cmd.args([
+            "-u",
+            &script_path.display().to_string(),
+            "--host",
+            &host,
+            "--port",
+            &port.to_string(),
+            "--wake-word",
+            &wake_word,
+            "--models-dir",
+            &models_dir.display().to_string(),
+            "--followup-sec",
+            &followup_sec.to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(stderr_cfg);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let spawn_res = cmd.spawn();
 
         match spawn_res {
             Ok(child) => {

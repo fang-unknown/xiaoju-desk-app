@@ -131,3 +131,76 @@ void xj_asr_destroy(void *handle) {
   SherpaOnnxDestroyOfflineRecognizer(
       (const SherpaOnnxOfflineRecognizer *)handle);
 }
+
+typedef struct {
+  const SherpaOnnxVoiceActivityDetector *vad;
+  float pending[512];
+  int pending_len;
+} XjVadHandle;
+
+void *xj_vad_create(const char *model, float threshold, int num_threads) {
+  if (!model || model[0] == '\0') return NULL;
+  SherpaOnnxVadModelConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.silero_vad.model = model;
+  cfg.silero_vad.threshold = threshold > 0.0f ? threshold : 0.35f;
+  cfg.silero_vad.min_silence_duration = 0.35f;
+  cfg.silero_vad.min_speech_duration = 0.15f;
+  cfg.silero_vad.max_speech_duration = 15.0f;
+  cfg.silero_vad.window_size = 512;
+  cfg.sample_rate = 16000;
+  cfg.num_threads = num_threads > 0 ? num_threads : 1;
+  cfg.provider = "cpu";
+  cfg.debug = 0;
+
+  const SherpaOnnxVoiceActivityDetector *vad =
+      SherpaOnnxCreateVoiceActivityDetector(&cfg, 20.0f);
+  if (!vad) return NULL;
+  XjVadHandle *h = (XjVadHandle *)malloc(sizeof(XjVadHandle));
+  if (!h) {
+    SherpaOnnxDestroyVoiceActivityDetector(vad);
+    return NULL;
+  }
+  h->vad = vad;
+  h->pending_len = 0;
+  return h;
+}
+
+int xj_vad_feed(void *handle, const float *samples, int n) {
+  if (!handle || !samples || n <= 0) return 0;
+  XjVadHandle *h = (XjVadHandle *)handle;
+  int detected = 0;
+  int idx = 0;
+  while (idx < n) {
+    int need = 512 - h->pending_len;
+    int take = (n - idx) < need ? (n - idx) : need;
+    memcpy(h->pending + h->pending_len, samples + idx, (size_t)take * sizeof(float));
+    h->pending_len += take;
+    idx += take;
+    if (h->pending_len == 512) {
+      SherpaOnnxVoiceActivityDetectorAcceptWaveform(h->vad, h->pending, 512);
+      if (SherpaOnnxVoiceActivityDetectorDetected(h->vad)) {
+        detected = 1;
+      }
+      if (!SherpaOnnxVoiceActivityDetectorEmpty(h->vad)) {
+        SherpaOnnxVoiceActivityDetectorClear(h->vad);
+      }
+      h->pending_len = 0;
+    }
+  }
+  return detected;
+}
+
+void xj_vad_reset(void *handle) {
+  if (!handle) return;
+  XjVadHandle *h = (XjVadHandle *)handle;
+  h->pending_len = 0;
+  SherpaOnnxVoiceActivityDetectorReset(h->vad);
+}
+
+void xj_vad_destroy(void *handle) {
+  if (!handle) return;
+  XjVadHandle *h = (XjVadHandle *)handle;
+  if (h->vad) SherpaOnnxDestroyVoiceActivityDetector(h->vad);
+  free(h);
+}

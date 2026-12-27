@@ -14,11 +14,20 @@ typealias GetInfoFn = @convention(c) (DispatchQueue, @escaping (NSDictionary?) -
 typealias GetClientFn = @convention(c) (DispatchQueue, @escaping (AnyObject?) -> Void) -> Void
 typealias ClientStrFn = @convention(c) (AnyObject) -> Unmanaged<CFString>?
 
-let getPlaying = unsafeBitCast(dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying"), to: GetPlayingFn.self)
-let getInfo = unsafeBitCast(dlsym(handle, "MRMediaRemoteGetNowPlayingInfo"), to: GetInfoFn.self)
-let getClient = unsafeBitCast(dlsym(handle, "MRMediaRemoteGetNowPlayingClient"), to: GetClientFn.self)
-let getBundleId = unsafeBitCast(dlsym(handle, "MRNowPlayingClientGetBundleIdentifier"), to: ClientStrFn.self)
-let getDisplayName = unsafeBitCast(dlsym(handle, "MRNowPlayingClientGetDisplayName"), to: ClientStrFn.self)
+guard let symGetPlaying = dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying"),
+      let symGetInfo = dlsym(handle, "MRMediaRemoteGetNowPlayingInfo"),
+      let symGetClient = dlsym(handle, "MRMediaRemoteGetNowPlayingClient"),
+      let symGetBundleId = dlsym(handle, "MRNowPlayingClientGetBundleIdentifier"),
+      let symGetDisplayName = dlsym(handle, "MRNowPlayingClientGetDisplayName") else {
+    fputs("[nowplaying_watch] Missing required MediaRemote symbols\n", stderr)
+    exit(1)
+}
+
+let getPlaying = unsafeBitCast(symGetPlaying, to: GetPlayingFn.self)
+let getInfo = unsafeBitCast(symGetInfo, to: GetInfoFn.self)
+let getClient = unsafeBitCast(symGetClient, to: GetClientFn.self)
+let getBundleId = unsafeBitCast(symGetBundleId, to: ClientStrFn.self)
+let getDisplayName = unsafeBitCast(symGetDisplayName, to: ClientStrFn.self)
 
 let q = DispatchQueue.global(qos: .utility)
 var lastArtHash = ""

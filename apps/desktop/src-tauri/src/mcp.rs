@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::time::Duration;
-use xiaoju_core::{ApprovalRequest, FollowupHint};
+use xiaoju_core::{ApprovalRequest, DashboardCard, FollowupHint};
 
 use crate::state::{now_secs, AppState};
 
@@ -43,13 +43,23 @@ pub async fn handle_mcp_rpc(state: &AppState, req: Value) -> Value {
                     },
                     {
                         "name": "xiaoju_ask_approval",
-                        "description": "在手机 OLED 副屏弹出实体「拒绝 / 放行」确认弹窗并等待主人点击结果",
+                        "description": "在手机 OLED 副屏弹出实体「拒绝 / 放行」确认弹窗或自定义多选项方案拍板卡片，等待主人点击或语音拍板结果",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "summary": { "type": "string", "description": "需要主人拍板的操作摘要" },
-                                "tool": { "type": "string", "description": "工具名，如 Bash / Deploy" },
+                                "summary": { "type": "string", "description": "需要主人拍板的操作摘要或问题" },
+                                "tool": { "type": "string", "description": "工具名或标题，如 Bash / Deploy / 方案选择" },
                                 "app": { "type": "string", "description": "来源应用名" },
+                                "options": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "可选：2-4 个自定义方案选项（如 [\"方案A：保守重构\", \"方案B：彻底重写\"]）；留空则为标准拒绝/放行"
+                                },
+                                "risk": {
+                                    "type": "string",
+                                    "enum": ["low", "medium", "high"],
+                                    "description": "可选风险等级（不传则自动根据命令内容分级）"
+                                },
                                 "timeout_sec": { "type": "integer", "description": "等待超时秒数（默认 60）" }
                             },
                             "required": ["summary"]
@@ -91,6 +101,64 @@ pub async fn handle_mcp_rpc(state: &AppState, req: Value) -> Value {
                                 "timeout_sec": { "type": "integer", "description": "等待超时秒数（默认 15）" }
                             },
                             "required": ["question"]
+                        }
+                    },
+                    {
+                        "name": "xiaoju_look_screen",
+                        "description": "按需截取当前电脑主屏幕单帧压缩 JPEG（不持续录屏、用完即删），返回 base64 供外部 Agent 查看 UI 布局、弹窗或报错信息",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "description": "想查看屏幕的内容说明" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "xiaoju_show_card",
+                        "description": "把 OLED 副屏当可编程仪表盘：展示一张纯黑悬浮信息/进度/告警卡片（如 CI 构建进度、部署状态、测试结果），支持轻点关闭或自动消失",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string", "description": "卡片标题（简短，如 Deploy v0.2 / 单元测试）" },
+                                "body": { "type": "string", "description": "卡片正文或状态详情（1-2 行）" },
+                                "level": {
+                                    "type": "string",
+                                    "enum": ["info", "success", "warn", "error"],
+                                    "description": "视觉色阶，默认 info"
+                                },
+                                "progress": { "type": "integer", "description": "可选 0-100 进度条百分比" },
+                                "ttl_sec": { "type": "number", "description": "自动消失秒数（默认 30，范围 5-300）" },
+                                "app": { "type": "string", "description": "来源应用名，如 ci / claude / codex" }
+                            },
+                            "required": ["title"]
+                        }
+                    },
+                    {
+                        "name": "xiaoju_clear_card",
+                        "description": "主动关闭当前 OLED 副屏上的可编程仪表盘卡片",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "xiaoju_start_pomodoro",
+                        "description": "在 OLED 副屏开启或停止机械表盘番茄钟专注计时",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "minutes": { "type": "integer", "description": "专注分钟数（默认 25，范围 1-180）" },
+                                "label": { "type": "string", "description": "专注标签，如 深度编码 / 阅读" },
+                                "stop": { "type": "boolean", "description": "true 表示停止当前番茄钟" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "xiaoju_get_daily_report",
+                        "description": "获取今日纯本地 AI 打工战报（各 Agent 活跃时长、工具调用、审批统计、番茄钟与近 7 日趋势）",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
                         }
                     }
                 ]
@@ -141,6 +209,23 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
             let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("确认操作");
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("MCP");
             let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("claude");
+            let risk = args
+                .get("risk")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
             let timeout_sec = args
                 .get("timeout_sec")
                 .and_then(|v| v.as_u64())
@@ -153,18 +238,21 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                 tool: tool.into(),
                 summary: summary.into(),
                 ts: now_secs(),
+                options,
+                risk,
+                queue_len: 0,
             });
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
             loop {
+                let notified = state.approval_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Ok(guard) = state.inner.read() {
                     if let Some(dec) = guard.approval_decisions.get(&ap_id) {
                         return json!({ "status": "decided", "decision": dec.decision }).to_string();
                     }
                 }
-                if tokio::time::timeout_at(deadline, state.approval_notify.notified())
-                    .await
-                    .is_err()
-                {
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
                     return json!({ "status": "timeout", "decision": "deny" }).to_string();
                 }
             }
@@ -194,6 +282,9 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
             state.request_camera_frame(&req_id, question);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
             loop {
+                let notified = state.camera_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if let Ok(mut guard) = state.inner.write() {
                     if let Some(img) = guard.camera_snapshot_b64.take() {
                         return json!({
@@ -206,10 +297,7 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                         .to_string();
                     }
                 }
-                if tokio::time::timeout_at(deadline, state.camera_notify.notified())
-                    .await
-                    .is_err()
-                {
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
                     return json!({
                         "status": "timeout",
                         "error": "未收到手机原生相机抓帧（请确认手机 App 已合体并授予相机权限）"
@@ -218,6 +306,97 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                 }
             }
         }
+        "xiaoju_look_screen" => {
+            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("查看当前电脑屏幕");
+            match crate::llm::capture_desktop_screen_b64().await {
+                Ok(img) => json!({
+                    "status": "ok",
+                    "question": question,
+                    "mime": "image/jpeg",
+                    "bytes_len": img.len(),
+                    "image_b64": img
+                })
+                .to_string(),
+                Err(e) => json!({
+                    "status": "error",
+                    "error": e
+                })
+                .to_string(),
+            }
+        }
+        "xiaoju_show_card" => {
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("仪表盘通知");
+            let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let level = match args.get("level").and_then(|v| v.as_str()).unwrap_or("info") {
+                "success" | "warn" | "error" => args.get("level").and_then(|v| v.as_str()).unwrap_or("info"),
+                _ => "info",
+            };
+            let progress = args
+                .get("progress")
+                .and_then(|v| v.as_u64())
+                .map(|p| p.min(100) as u8);
+            let ttl = args
+                .get("ttl_sec")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(30.0)
+                .clamp(5.0, 300.0);
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let card = DashboardCard {
+                id: format!("card-{}", (now_secs() * 1000.0) as u64),
+                title: title.chars().take(48).collect(),
+                body: body.chars().take(160).collect(),
+                level: level.into(),
+                progress,
+                app: app.into(),
+                ts: now_secs(),
+                ttl,
+            };
+            state.set_dashboard_card(Some(card));
+            format!("已在副屏展示卡片：{}", title)
+        }
+        "xiaoju_clear_card" => {
+            state.set_dashboard_card(None);
+            "已清除副屏仪表盘卡片".into()
+        }
+        "xiaoju_start_pomodoro" => {
+            let stop = args.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+            if stop {
+                state.set_pomodoro(false, "", 0);
+                "已停止番茄钟".into()
+            } else {
+                let mins = args
+                    .get("minutes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25)
+                    .clamp(1, 180);
+                let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("专注");
+                state.set_pomodoro(true, label, mins * 60);
+                let st_bg = state.clone();
+                let dur_sec = mins * 60;
+                let lbl = label.to_string();
+                let started_at = state
+                    .get_pomodoro()
+                    .get("started_at")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(dur_sec)).await;
+                    let cur = st_bg.get_pomodoro();
+                    let cur_active = cur.get("active").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let cur_start = cur.get("started_at").and_then(|x| x.as_f64()).unwrap_or(-1.0);
+                    if cur_active && (cur_start - started_at).abs() < 0.5 {
+                        st_bg.set_pomodoro(false, "", 0);
+                        crate::daily_report::record_pomodoro(mins);
+                        st_bg.broadcast(
+                            "pomodoro",
+                            json!({ "active": false, "completed": true, "label": lbl }),
+                        );
+                    }
+                });
+                format!("已开启 {} 分钟番茄钟（{}）", mins, label)
+            }
+        }
+        "xiaoju_get_daily_report" => crate::daily_report::get_report_json().to_string(),
         _ => format!("未知工具: {}", name),
     }
 }
@@ -233,7 +412,25 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "xiaoju-desk");
 
         let list = handle_mcp_rpc(&st, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        assert!(tools.iter().any(|t| t["name"] == "xiaoju_look_screen"));
+
+        let card_call = handle_mcp_rpc(
+            &st,
+            json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"tools/call",
+                "params": {
+                    "name": "xiaoju_show_card",
+                    "arguments": { "title": "Build", "body": "Passing", "level": "success", "progress": 80 }
+                }
+            }),
+        )
+        .await;
+        assert!(card_call["result"]["content"][0]["text"].as_str().unwrap().contains("Build"));
+        assert_eq!(st.get_dashboard_card().unwrap().progress, Some(80));
 
         let call = handle_mcp_rpc(
             &st,

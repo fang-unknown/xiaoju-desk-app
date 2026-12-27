@@ -1,0 +1,144 @@
+import AVFoundation
+import UIKit
+
+/// Native iOS QR code scanner using AVFoundation (zero third-party dependencies).
+final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let session = AVCaptureSession()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var completed = false
+    var onScanned: ((String) -> Void)?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        if status == .authorized {
+            setupCapture()
+        } else {
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        self?.setupCapture()
+                    } else {
+                        self?.dismiss(animated: true)
+                    }
+                }
+            }
+        }
+        setupOverlay()
+    }
+
+    private func setupCapture() {
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            dismiss(animated: true)
+            return
+        }
+        session.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            dismiss(animated: true)
+            return
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+        output.metadataObjectTypes = [.qr]
+
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.insertSublayer(layer, at: 0)
+        previewLayer = layer
+        updatePreviewOrientation()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.session.startRunning()
+        }
+    }
+
+    private func setupOverlay() {
+        let hint = UILabel()
+        hint.text = "对准电脑端二维码自动配对"
+        hint.textColor = .white
+        hint.font = .systemFont(ofSize: 15, weight: .medium)
+        hint.textAlignment = .center
+        hint.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+        hint.layer.cornerRadius = 18
+        hint.clipsToBounds = true
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hint)
+
+        let cancel = UIButton(type: .system)
+        cancel.setTitle("取消", for: .normal)
+        cancel.setTitleColor(.white, for: .normal)
+        cancel.backgroundColor = UIColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.85)
+        cancel.layer.cornerRadius = 22
+        cancel.contentEdgeInsets = UIEdgeInsets(top: 10, left: 28, bottom: 10, right: 28)
+        cancel.translatesAutoresizingMaskIntoConstraints = false
+        cancel.addTarget(self, action: #selector(onCancel), for: .touchUpInside)
+        view.addSubview(cancel)
+
+        NSLayoutConstraint.activate([
+            hint.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
+            hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            hint.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+            hint.heightAnchor.constraint(equalToConstant: 36),
+            cancel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32),
+            cancel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+        updatePreviewOrientation()
+    }
+
+    private func updatePreviewOrientation() {
+        guard let conn = previewLayer?.connection, conn.isVideoOrientationSupported else { return }
+        let orientation = view.window?.windowScene?.interfaceOrientation
+        switch orientation {
+        case .landscapeLeft:
+            conn.videoOrientation = .landscapeLeft
+        case .landscapeRight:
+            conn.videoOrientation = .landscapeRight
+        case .portraitUpsideDown:
+            conn.videoOrientation = .portraitUpsideDown
+        case .portrait:
+            conn.videoOrientation = .portrait
+        default:
+            conn.videoOrientation = .landscapeRight
+        }
+    }
+
+    @objc private func onCancel() {
+        session.stopRunning()
+        dismiss(animated: true)
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard !completed,
+              let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let val = obj.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !val.isEmpty else { return }
+        completed = true
+        session.stopRunning()
+        dismiss(animated: true) { [weak self] in
+            self?.onScanned?(val)
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if session.isRunning {
+            session.stopRunning()
+        }
+    }
+}

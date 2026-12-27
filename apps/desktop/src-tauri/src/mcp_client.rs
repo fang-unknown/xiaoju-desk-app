@@ -75,76 +75,112 @@ pub fn normalize_http_url(raw: &str) -> String {
     }
 }
 
-async fn post_jsonrpc_http(
+async fn post_jsonrpc_http_once(
     url: &str,
     headers: &std::collections::HashMap<String, String>,
+    session_id: Option<&str>,
     rpc: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<String>), String> {
     let target = normalize_http_url(url);
     let body = rpc.to_string();
 
-    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "20",
-        "-X",
-        "POST",
-        &target,
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        "Accept: application/json, text/event-stream",
-    ]);
+    let mut rb = crate::http_client::client()
+        .post(&target)
+        .timeout(Duration::from_secs(20))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .body(body);
+
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        rb = rb.header("Mcp-Session-Id", sid.trim());
+    }
+
     for (k, v) in headers {
         let key = k.trim();
-        if !key.is_empty() && !key.contains('\n') && !v.contains('\n') {
-            cmd.args(["-H", &format!("{}: {}", key, v)]);
+        let val = v.trim();
+        if !key.is_empty()
+            && !key.contains('\n')
+            && !key.contains('\r')
+            && !val.contains('\n')
+            && !val.contains('\r')
+        {
+            rb = rb.header(key, val);
         }
     }
-    cmd.args(["--data-binary", "@-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {}", e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body.as_bytes())
-            .await
-            .map_err(|e| format!("写入 MCP 请求失败: {}", e))?;
-    }
-
-    let out = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+    let resp = rb
+        .send()
         .await
-        .map_err(|_| "MCP HTTP 请求超时".to_string())?
-        .map_err(|e| format!("MCP HTTP 执行失败: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                "MCP HTTP 请求超时".to_string()
+            } else {
+                format!("MCP HTTP 失败: {}", e)
+            }
+        })?;
+    let status = resp.status();
+    let resp_session = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取 MCP 响应失败: {}", e))?;
 
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("MCP HTTP 失败: {}", err));
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-        return Ok(val);
-    }
-    // Fallback for Streamable HTTP servers that respond with SSE `data: {...}`
-    if let Some(last_data) = text
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("data:"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && *s != "[DONE]")
-        .last()
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(last_data) {
-            return Ok(val);
+    let parsed = serde_json::from_str::<Value>(&text).ok().or_else(|| {
+        // Fallback for Streamable HTTP servers that respond with SSE `data: {...}`
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("data:"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "[DONE]")
+            .last()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    });
+
+    if !status.is_success() {
+        if let Some(val) = parsed {
+            if val.get("error").is_some() {
+                return Ok((val, resp_session));
+            }
         }
+        let snippet: String = text.trim().chars().take(180).collect();
+        return Err(if snippet.is_empty() {
+            format!("MCP HTTP 失败: {}", status)
+        } else {
+            format!("MCP HTTP {} : {}", status, snippet)
+        });
+    }
+
+    if let Some(val) = parsed {
+        return Ok((val, resp_session));
+    }
+    if text.trim().is_empty() {
+        return Ok((Value::Null, resp_session));
     }
     Err(format!(
         "MCP 响应 JSON 解析失败: {}",
         text.chars().take(180).collect::<String>()
     ))
+}
+
+async fn post_jsonrpc_http(
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    rpc: &Value,
+) -> Result<Value, String> {
+    let mut session_id: Option<String> = None;
+    if let Ok((_, sid)) = post_jsonrpc_http_once(url, headers, None, &build_initialize_rpc()).await {
+        session_id = sid;
+        if session_id.is_some() {
+            let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let _ = post_jsonrpc_http_once(url, headers, session_id.as_deref(), &notif).await;
+        }
+    }
+    let (val, _) = post_jsonrpc_http_once(url, headers, session_id.as_deref(), rpc).await?;
+    Ok(val)
 }
 
 async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<Value, String> {
@@ -154,14 +190,40 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
         .filter(|s| !s.trim().is_empty())
         .ok_or("stdio MCP Server 缺少 command")?;
 
-    let mut child = Command::new(cmd_name)
-        .args(&entry.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("启动 MCP 子进程失败 ({}): {}", cmd_name, e))?;
+    let spawn_stdio = |prog: &str, args: &[String]| {
+        let mut cmd = Command::new(prog);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.spawn()
+    };
+
+    let mut child = match spawn_stdio(cmd_name, &entry.args) {
+        Ok(c) => c,
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let mut cmd_args = Vec::with_capacity(entry.args.len() + 2);
+                cmd_args.push("/C".to_string());
+                cmd_args.push(cmd_name.to_string());
+                cmd_args.extend(entry.args.iter().cloned());
+                spawn_stdio("cmd", &cmd_args)
+                    .map_err(|e2| format!("启动 MCP 子进程失败 ({}): {}", cmd_name, e2))?
+            } else {
+                return Err(format!("启动 MCP 子进程失败 ({}): {}", cmd_name, e));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return Err(format!("启动 MCP 子进程失败 ({}): {}", cmd_name, e));
+            }
+        }
+    };
 
     let mut stdin = child.stdin.take().ok_or("无法获取 MCP 子进程 stdin")?;
     let stdout = child.stdout.take().ok_or("无法获取 MCP 子进程 stdout")?;
@@ -174,9 +236,21 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
         .map_err(|e| format!("发送 initialize 失败: {}", e))?;
     stdin.flush().await.ok();
 
-    let _ = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
-        .await
-        .map_err(|_| "等待 MCP initialize 响应超时".to_string())?;
+    match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
+        Ok(Ok(Some(_))) => {}
+        Ok(Ok(None)) => {
+            let _ = child.kill().await;
+            return Err("MCP 子进程在 initialize 阶段提前退出".to_string());
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("读取 MCP initialize 响应失败: {}", e));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("等待 MCP initialize 响应超时".to_string());
+        }
+    }
 
     let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
     stdin
@@ -261,19 +335,22 @@ pub async fn call_server_tool_with_approval(
             tool: tool_name.into(),
             summary: summary.chars().take(120).collect(),
             ts: now_secs(),
+            options: Vec::new(),
+            risk: String::new(),
+            queue_len: 0,
         });
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 90));
         let allowed = loop {
+            let notified = state.approval_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Ok(guard) = state.inner.read() {
                 if let Some(dec) = guard.approval_decisions.get(&ap_id) {
                     break dec.decision == "allow";
                 }
             }
-            if tokio::time::timeout_at(deadline, state.approval_notify.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 break false;
             }
         };

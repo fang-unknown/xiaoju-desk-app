@@ -2,6 +2,8 @@
 
 将闲置旧手机（Android / iPhone / iPad）或电脑副屏变成 **AI Agent 桌面实体控制台 + 离线语音伴侣 + 音乐律动终端**。
 
+![XiaoJu Desk 界面总览](./docs/ui-overview.jpg)
+
 ## 三态合一，按需使用
 
 - **只装手机端 App（单机伴侣版）**：零电脑配置，旧手机安装即变纯黑 OLED AI 桌宠、本地语音助手、环境音 FFT 律动台与本机媒体陪伴终端。

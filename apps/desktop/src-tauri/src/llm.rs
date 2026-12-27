@@ -132,6 +132,18 @@ pub fn parse_chat_turn(raw: &str) -> Result<ChatTurn, String> {
 }
 
 /// Lightweight keyword/description recall returning at most `limit` (Top 8-12) relevant tools.
+fn tool_family_prefix(qualified_name: &str) -> Option<String> {
+    let raw = qualified_name.rsplit("__").next().unwrap_or(qualified_name);
+    let parts: Vec<&str> = raw.split('_').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        Some(format!("{}_{}", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+/// Lightweight keyword/description recall returning at most `limit` relevant tools,
+/// always preserving `GetLiveContext` and keeping sibling-prefix tool families together.
 pub fn select_top_tools(query: &str, all_tools: &[Value], limit: usize) -> Vec<Value> {
     if all_tools.len() <= limit {
         return all_tools.to_vec();
@@ -139,7 +151,7 @@ pub fn select_top_tools(query: &str, all_tools: &[Value], limit: usize) -> Vec<V
     let q_lower = query.to_lowercase();
     let q_chars: Vec<char> = q_lower.chars().filter(|c| !c.is_whitespace()).collect();
 
-    let mut scored: Vec<(usize, Value)> = all_tools
+    let mut items: Vec<(usize, String, Value)> = all_tools
         .iter()
         .map(|tool| {
             let name = tool
@@ -157,6 +169,9 @@ pub fn select_top_tools(query: &str, all_tools: &[Value], limit: usize) -> Vec<V
             let hay = format!("{} {}", name, desc);
 
             let mut score = 0usize;
+            if name.ends_with("getlivecontext") || name.ends_with("get_live_context") {
+                score += 1000;
+            }
             for word in q_lower.split_whitespace() {
                 if !word.is_empty() && hay.contains(word) {
                     score += 10;
@@ -168,12 +183,31 @@ pub fn select_top_tools(query: &str, all_tools: &[Value], limit: usize) -> Vec<V
                     score += 3;
                 }
             }
-            (score, tool.clone())
+            (score, name, tool.clone())
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().take(limit).map(|(_, v)| v).collect()
+    // Boost sibling tools sharing the same 2-token prefix as any matched tool
+    // (e.g. `electric_blanket_off` matched -> boost `electric_blanket_level_1..6`).
+    let matched_families: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|(s, _, _)| *s > 0 && *s < 1000)
+        .filter_map(|(_, n, _)| tool_family_prefix(n))
+        .collect();
+    if !matched_families.is_empty() {
+        for (score, name, _) in &mut items {
+            if *score == 0 {
+                if let Some(pref) = tool_family_prefix(name) {
+                    if matched_families.contains(&pref) {
+                        *score += 8;
+                    }
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().take(limit).map(|(_, _, v)| v).collect()
 }
 
 pub fn builtin_react_tools() -> Vec<Value> {
@@ -376,6 +410,20 @@ pub fn builtin_react_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "xiaoju_look_screen",
+                "description": "按需截取当前电脑主屏幕单帧画面并识别内容（当用户问屏幕上这个报错什么意思、帮我看看屏幕上这段代码或英文、现在屏幕上显示什么时调用；仅单次截屏，不后台录屏）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "需要看屏幕解答的问题，如：解释屏幕上终端里的报错" }
+                    },
+                    "required": ["question"]
+                }
+            }
+        }),
     ]
 }
 
@@ -394,47 +442,29 @@ pub fn is_llm_configured(cfg: &LlmConfig) -> bool {
 
 async fn post_chat_raw(cfg: &LlmConfig, payload_json: &str) -> Result<String, String> {
     let endpoint = build_chat_endpoint(&cfg.base_url);
-    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-    let mut cmd = Command::new(curl_bin);
-    cmd.arg("-sS")
-        .arg("--max-time")
-        .arg("30")
-        .arg("-X")
-        .arg("POST")
-        .arg(&endpoint)
-        .arg("-H")
-        .arg("Content-Type: application/json");
+    let mut rb = crate::http_client::client()
+        .post(&endpoint)
+        .timeout(Duration::from_secs(30))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload_json.to_string());
 
     if !cfg.api_key.trim().is_empty() {
-        cmd.arg("-H")
-            .arg(format!("Authorization: Bearer {}", cfg.api_key.trim()));
+        rb = rb.bearer_auth(cfg.api_key.trim());
     }
 
-    cmd.arg("--data-binary")
-        .arg("@-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败: {}", e))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload_json.as_bytes())
-            .await
-            .map_err(|e| format!("写入请求体失败: {}", e))?;
-    }
-
-    let out = tokio::time::timeout(Duration::from_secs(35), child.wait_with_output())
+    let resp = rb
+        .send()
         .await
-        .map_err(|_| "LLM 请求超时".to_string())?
-        .map_err(|e| format!("等待 curl 失败: {}", e))?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("请求失败: {}", err));
-    }
-
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        .map_err(|e| {
+            if e.is_timeout() {
+                "LLM 请求超时".to_string()
+            } else {
+                format!("请求失败: {}", e)
+            }
+        })?;
+    resp.text()
+        .await
+        .map_err(|e| format!("读取响应失败: {}", e))
 }
 
 /// Zero-dependency OpenAI-compatible `/chat/completions` single-turn call via system `curl`.
@@ -574,65 +604,90 @@ async fn run_mac_control(action: &str, value: u64, text: &str) -> String {
     }
     #[cfg(target_os = "windows")]
     {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         match action {
             "volume_up" => {
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "$w = New-Object -ComObject WScript.Shell; 1..4 | ForEach-Object { $w.SendKeys([char]175) }"])
-                    .output()
-                    .await;
-                json!({ "ok": true, "action": "volume_up" }).to_string()
+                let res = tokio::task::spawn_blocking(|| {
+                    crate::media::set_system_volume_os(None, Some(12), None, false)
+                })
+                .await
+                .ok()
+                .flatten();
+                json!({ "ok": res.is_some(), "action": "volume_up", "volume": res.map(|(v, _)| v) }).to_string()
             }
             "volume_down" => {
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "$w = New-Object -ComObject WScript.Shell; 1..4 | ForEach-Object { $w.SendKeys([char]174) }"])
-                    .output()
-                    .await;
-                json!({ "ok": true, "action": "volume_down" }).to_string()
+                let res = tokio::task::spawn_blocking(|| {
+                    crate::media::set_system_volume_os(None, Some(-12), None, false)
+                })
+                .await
+                .ok()
+                .flatten();
+                json!({ "ok": res.is_some(), "action": "volume_down", "volume": res.map(|(v, _)| v) }).to_string()
             }
-            "mute" | "unmute" => {
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"])
-                    .output()
-                    .await;
-                json!({ "ok": true, "action": action }).to_string()
+            "volume_set" => {
+                let v = value.min(100) as u8;
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::media::set_system_volume_os(Some(v), None, None, false)
+                })
+                .await
+                .ok()
+                .flatten();
+                json!({ "ok": res.is_some(), "volume": res.map(|(vol, _)| vol).unwrap_or(v) }).to_string()
+            }
+            "mute" => {
+                let res = tokio::task::spawn_blocking(|| {
+                    crate::media::set_system_volume_os(None, None, Some(true), false)
+                })
+                .await
+                .ok()
+                .flatten();
+                json!({ "ok": res.is_some(), "muted": true }).to_string()
+            }
+            "unmute" => {
+                let res = tokio::task::spawn_blocking(|| {
+                    crate::media::set_system_volume_os(None, None, Some(false), false)
+                })
+                .await
+                .ok()
+                .flatten();
+                json!({ "ok": res.is_some(), "muted": false }).to_string()
             }
             "lock_screen" => {
-                let _ = Command::new("rundll32.exe")
-                    .arg("user32.dll,LockWorkStation")
-                    .output()
-                    .await;
+                let mut cmd = Command::new("rundll32.exe");
+                cmd.arg("user32.dll,LockWorkStation")
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = cmd.output().await;
                 json!({ "ok": true, "action": "lock_screen" }).to_string()
             }
             "open_app" => {
-                let app = text.trim();
-                if app.is_empty() {
-                    return json!({ "ok": false, "error": "缺少应用名称" }).to_string();
+                let app = text.trim().to_string();
+                if app.is_empty() || app.chars().any(|c| matches!(c, '&' | '|' | '^' | '%' | '>' | '<' | '\r' | '\n' | '"' | '\'')) {
+                    return json!({ "ok": false, "error": "应用名称为空或包含非法字符" }).to_string();
                 }
-                let ok = Command::new("cmd")
-                    .args(["/C", "start", "", app])
-                    .output()
-                    .await
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+                let app_clone = app.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    crate::win_native::open_shell_target(&app_clone)
+                })
+                .await
+                .unwrap_or(false);
                 json!({ "ok": ok, "app": app }).to_string()
             }
             "read_clipboard" => {
-                let content = Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard"])
-                    .output()
-                    .await
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).chars().take(600).collect::<String>())
-                    .unwrap_or_default();
+                let content = tokio::task::spawn_blocking(|| {
+                    crate::win_native::read_clipboard_text(600)
+                })
+                .await
+                .unwrap_or_default();
                 json!({ "ok": true, "clipboard": content }).to_string()
             }
             "write_clipboard" => {
-                let safe = text.replace('\'', "''");
-                let _ = Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &format!("Set-Clipboard -Value '{}'", safe)])
-                    .output()
-                    .await;
-                json!({ "ok": true }).to_string()
+                let content = text.to_string();
+                let ok = tokio::task::spawn_blocking(move || {
+                    crate::win_native::write_clipboard_text(&content)
+                })
+                .await
+                .unwrap_or(false);
+                json!({ "ok": ok }).to_string()
             }
             _ => json!({ "ok": false, "error": format!("不支持的操作: {}", action) }).to_string(),
         }
@@ -650,21 +705,20 @@ async fn run_web_search(query: &str) -> String {
         return json!({ "ok": false, "error": "搜索关键词为空" }).to_string();
     }
     let url = format!("https://cn.bing.com/search?format=rss&q={}", url_encode_query(q));
-    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
-    let out = Command::new(curl_bin)
-        .args(["-fsSL", "--max-time", "8", "-A", "Mozilla/5.0", &url])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-
-    let Ok(out) = out else {
-        return json!({ "ok": false, "error": "联网搜索请求失败" }).to_string();
+    let resp = match crate::http_client::client()
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return json!({ "ok": false, "error": "联网搜索请求失败" }).to_string(),
     };
-    if !out.status.success() {
+    if !resp.status().is_success() {
         return json!({ "ok": false, "error": "搜索引擎暂不可用" }).to_string();
     }
-    let xml = String::from_utf8_lossy(&out.stdout);
+    let xml = resp.text().await.unwrap_or_default();
     let mut results = Vec::new();
     for item in xml.split("<item>").skip(1).take(5) {
         let title = extract_xml_tag(item, "title");
@@ -674,57 +728,6 @@ async fn run_web_search(query: &str) -> String {
         }
     }
     json!({ "ok": true, "query": q, "results": results }).to_string()
-}
-
-async fn run_play_song(query: &str) -> String {
-    let q = query.trim();
-    if q.is_empty() {
-        return json!({ "ok": false, "error": "请告诉我歌名或歌手" }).to_string();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Try playing matching track directly in Apple Music library first
-        let safe_q = q.replace('"', "").replace('\\', "");
-        let script = format!(
-            "tell application \"Music\"\n\
-               set foundTracks to (every track of library playlist 1 whose name contains \"{q}\" or artist contains \"{q}\")\n\
-               if (count of foundTracks) > 0 then\n\
-                 play (item 1 of foundTracks)\n\
-                 return name of (item 1 of foundTracks)\n\
-               else\n\
-                 return \"\"\n\
-               end if\n\
-             end tell",
-            q = safe_q
-        );
-        if let Ok(out) = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .output()
-            .await
-        {
-            let matched = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out.status.success() && !matched.is_empty() {
-                return json!({ "ok": true, "source": "Apple Music", "track": matched }).to_string();
-            }
-        }
-        // Fallback: open YouTube Music / NetEase search in default browser or app
-        let search_url = format!("https://music.youtube.com/search?q={}", url_encode_query(q));
-        let _ = Command::new("/usr/bin/open").arg(&search_url).output().await;
-        json!({ "ok": true, "source": "YouTube Music", "query": q, "message": "已为你打开搜索页" }).to_string()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let search_url = format!("https://music.youtube.com/search?q={}", url_encode_query(q));
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", &search_url])
-            .output()
-            .await;
-        json!({ "ok": true, "source": "YouTube Music", "query": q, "message": "已为你打开搜索页" }).to_string()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        json!({ "ok": false, "query": q }).to_string()
-    }
 }
 
 async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> String {
@@ -738,11 +741,24 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
             let busy = state.active_busy_state();
             let music = state.get_music_state();
             let last = state.get_last_task();
+            let active = state.get_active_dispatch();
             json!({
                 "busy_apps": busy.apps,
                 "music_title": music.title,
                 "music_state": music.state,
-                "last_task": last.map(|t| t.summary)
+                "active_dispatch": active.map(|a| json!({
+                    "agent": a.agent,
+                    "prompt": a.prompt,
+                    "progress": a.progress
+                })),
+                "last_task": last.as_ref().map(|t| t.summary.clone()),
+                "last_task_detail": last.map(|t| json!({
+                    "agent": t.agent,
+                    "ok": t.ok,
+                    "prompt": t.prompt,
+                    "summary": t.summary,
+                    "raw_tail": t.raw_tail.chars().take(800).collect::<String>()
+                }))
             })
             .to_string()
         }
@@ -793,15 +809,11 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
                         && (cur.get("started_at").and_then(|v| v.as_f64()).unwrap_or(0.0) - started_ts).abs() < 5.0;
                     if still_same {
                         st_bg.set_pomodoro(false, "", 0);
+                        crate::daily_report::record_pomodoro(mins);
                         let msg = format!("{} {} 分钟番茄钟结束啦，起来休息一下吧。", lbl_bg, mins);
-                        st_bg.push_task_flash("antigravity", "番茄钟完成", true, &msg);
+                        st_bg.push_task_flash("timer", "番茄钟完成", true, &msg);
                         let cfg = crate::config::load_config().voice;
-                        let voice = if cfg.tts_voice.trim().is_empty() || !cfg.tts_voice.contains('-') {
-                            "zh-CN-XiaoxiaoNeural".to_string()
-                        } else {
-                            cfg.tts_voice.trim().to_string()
-                        };
-                        let _ = crate::voice::edge_tts::speak_edge_tts(&msg, &voice).await;
+                        crate::voice::pipeline::speak_with_stage(&st_bg, &msg, &cfg).await;
                     }
                 });
                 json!({ "ok": true, "minutes": mins, "label": label }).to_string()
@@ -815,14 +827,9 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
                 let msg = format!("提醒时间到啦：{}", lbl_bg);
-                st_bg.push_task_flash("antigravity", "定时提醒", true, &msg);
+                st_bg.push_task_flash("timer", "定时提醒", true, &msg);
                 let cfg = crate::config::load_config().voice;
-                let voice = if cfg.tts_voice.trim().is_empty() || !cfg.tts_voice.contains('-') {
-                    "zh-CN-XiaoxiaoNeural".to_string()
-                } else {
-                    cfg.tts_voice.trim().to_string()
-                };
-                let _ = crate::voice::edge_tts::speak_edge_tts(&msg, &voice).await;
+                crate::voice::pipeline::speak_with_stage(&st_bg, &msg, &cfg).await;
             });
             json!({ "ok": true, "seconds": secs, "label": label }).to_string()
         }
@@ -855,11 +862,7 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
         }
         "xiaoju_respond_approval" => {
             let decision = args.get("decision").and_then(|v| v.as_str()).unwrap_or("deny");
-            let pending_id = state
-                .inner
-                .read()
-                .ok()
-                .and_then(|g| g.pending_approval.as_ref().map(|p| (p.id.clone(), p.tool.clone())));
+            let pending_id = state.current_approval().map(|p| (p.id, p.tool));
             if let Some((id, tool)) = pending_id {
                 state.decide_approval(&id, decision);
                 json!({ "ok": true, "decision": decision, "tool": tool }).to_string()
@@ -870,16 +873,22 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
         "xiaoju_look_at_camera" => {
             let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("描述画面里的内容");
             let req_id = format!("cam_{}", crate::state::now_secs() as u64);
+            let notified = state.camera_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             state.request_camera_frame(&req_id, question);
-            let waited = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                state.camera_notify.notified(),
-            )
-            .await;
-            let img_b64 = if waited.is_ok() {
-                state.inner.read().ok().and_then(|g| g.camera_snapshot_b64.clone())
-            } else {
-                None
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            let img_b64 = loop {
+                if let Ok(mut guard) = state.inner.write() {
+                    if let Some(img) = guard.camera_snapshot_b64.take() {
+                        break Some(img);
+                    }
+                }
+                if tokio::time::timeout_at(deadline, notified.as_mut()).await.is_err() {
+                    break None;
+                }
+                notified.set(state.camera_notify.notified());
+                notified.as_mut().enable();
             };
             let Some(b64) = img_b64.filter(|s| !s.trim().is_empty()) else {
                 return json!({ "ok": false, "error": "未收到手机摄像头回传画面（请确认手机 App 已在线配对）" }).to_string();
@@ -890,7 +899,85 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
                 Err(e) => json!({ "ok": false, "error": e }).to_string(),
             }
         }
+        "xiaoju_look_screen" => {
+            let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("简要说明当前电脑屏幕上的重点内容");
+            match capture_desktop_screen_b64().await {
+                Ok(b64) => {
+                    let cfg = crate::config::load_config().llm;
+                    match describe_camera_image(&cfg, &b64, question).await {
+                        Ok(desc) => json!({ "ok": true, "description": desc }).to_string(),
+                        Err(e) => json!({ "ok": false, "error": e }).to_string(),
+                    }
+                }
+                Err(e) => json!({ "ok": false, "error": e }).to_string(),
+            }
+        }
         _ => json!({ "error": format!("未知内置工具: {}", name) }).to_string(),
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// On-demand single-frame desktop screenshot (resized JPEG -> base64, zero background recording, temp file deleted immediately).
+pub async fn capture_desktop_screen_b64() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use tokio::process::Command;
+        let ts = (crate::state::now_secs() * 1000.0) as u64;
+        let path = std::env::temp_dir().join(format!("xiaoju_screen_{}_{}.jpg", std::process::id(), ts));
+        let path_str = path.to_string_lossy().to_string();
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-m", "-t", "jpg", &path_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| format!("无法调用截屏命令: {}", e))?;
+        if !status.status.success() || !path.exists() {
+            let _ = std::fs::remove_file(&path);
+            return Err("截屏失败，请在 macOS 系统设置 -> 隐私与安全性 -> 录屏与系统音频录制 中授权 XiaoJu Desk".into());
+        }
+        // Shrink Retina screenshot to max 1280px & JPEG quality 72 for fast vision inference
+        let _ = Command::new("/usr/bin/sips")
+            .args(["-Z", "1280", "--setProperty", "formatOptions", "72", &path_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取截屏失败: {}", e));
+        let _ = std::fs::remove_file(&path);
+        let bytes = bytes?;
+        if bytes.is_empty() {
+            return Err("截屏结果为空，请检查 macOS 录屏权限".into());
+        }
+        return Ok(encode_base64(&bytes));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = tokio::task::spawn_blocking(|| {
+            crate::win_native::capture_primary_screen_jpeg(1280)
+        })
+        .await
+        .map_err(|e| format!("截屏任务异常: {}", e))??;
+        return Ok(encode_base64(&bytes));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("当前系统暂不支持按需看屏".into())
     }
 }
 
@@ -923,7 +1010,115 @@ async fn describe_camera_image(
     parse_chat_response(&body)
 }
 
+fn mcp_tools_cache() -> &'static tokio::sync::RwLock<
+    std::collections::HashMap<String, (std::time::Instant, Vec<Value>)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<String, (std::time::Instant, Vec<Value>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn mcp_server_cache_key(s: &xiaoju_core::McpServerEntry) -> String {
+    serde_json::to_string(&(
+        &s.name,
+        &s.transport,
+        &s.command,
+        &s.args,
+        &s.url,
+        &s.headers,
+    ))
+    .unwrap_or_else(|_| s.name.clone())
+}
+
+async fn get_cached_server_tools(server: &xiaoju_core::McpServerEntry) -> Vec<Value> {
+    const TTL_SECS: u64 = 300;
+    let key = mcp_server_cache_key(server);
+    {
+        let cache = mcp_tools_cache().read().await;
+        if let Some((ts, tools)) = cache.get(&key) {
+            if ts.elapsed().as_secs() < TTL_SECS {
+                return tools.clone();
+            }
+        }
+    }
+    let tools = match crate::mcp_client::list_server_tools(server).await {
+        Ok(res) => res
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    if !tools.is_empty() {
+        let mut cache = mcp_tools_cache().write().await;
+        cache.insert(key, (std::time::Instant::now(), tools.clone()));
+    }
+    tools
+}
+
 /// Multi-round OpenAI-compatible ReAct loop with built-in tools + top-K recalled MCP tools.
+fn build_live_agent_context(state: &AppState) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(active) = state.get_active_dispatch() {
+        parts.push(format!(
+            "当前正在后台运行任务：agent={}，指令「{}」，最新进度「{}」。",
+            active.agent, active.prompt, active.progress
+        ));
+    }
+    if let Some(last) = state.get_last_task() {
+        let tail: String = last.raw_tail.chars().take(900).collect();
+        parts.push(format!(
+            "最近一次已完成的后台任务：agent={}，状态={}，原指令「{}」，摘要「{}」，详细输出节选：\n{}",
+            last.agent,
+            if last.ok { "成功" } else { "异常" },
+            last.prompt,
+            last.summary,
+            tail
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n【本机最新 Agent 状态】\n{}", parts.join("\n"))
+    }
+}
+
+/// Detect when the model returns a stalling "let me check / I'll go look" promise
+/// without actually calling any tool, so the ReAct loop can intercept and force tool execution.
+fn looks_like_empty_promise(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 55 {
+        return false;
+    }
+    // If the text already reports concrete numbers/percentages or asks for clarification, do not intercept.
+    if t.contains('？') || t.contains('?') || t.contains('%') {
+        return false;
+    }
+    let promise_markers = [
+        "我帮你查",
+        "我给你查",
+        "我来查",
+        "我去查",
+        "我去找",
+        "我帮你找",
+        "我给你找",
+        "我去看看",
+        "我帮你看",
+        "马上帮你",
+        "立刻帮你",
+        "稍等一下",
+        "请稍等",
+        "正在帮你查",
+        "正在为你查",
+        "这就去查",
+        "这就去找",
+        "我先查一下",
+        "我先找一下",
+    ];
+    promise_markers.iter().any(|m| t.contains(m))
+}
+
 pub async fn chat_react_loop(
     state: &AppState,
     cfg: &LlmConfig,
@@ -937,72 +1132,138 @@ pub async fn chat_react_loop(
     let app_cfg = crate::config::load_config();
     let mut all_tools = builtin_react_tools();
 
-    // Collect cached MCP tools? Keep fast: recall only when servers are configured.
     let mut mcp_tool_index: std::collections::HashMap<String, (xiaoju_core::McpServerEntry, String, Option<Value>)> =
         std::collections::HashMap::new();
 
-    if !app_cfg.mcp_servers.is_empty() {
+    let enabled_servers: Vec<xiaoju_core::McpServerEntry> = app_cfg
+        .mcp_servers
+        .into_iter()
+        .filter(|s| s.enabled)
+        .collect();
+    if !enabled_servers.is_empty() {
+        let futs = enabled_servers.iter().map(|s| async move {
+            let tools = get_cached_server_tools(s).await;
+            (s.clone(), tools)
+        });
+        let fetched = futures_util::future::join_all(futs).await;
         let mut mcp_schemas = Vec::new();
-        for server in app_cfg.mcp_servers.iter().filter(|s| s.enabled) {
-            if let Ok(res) = crate::mcp_client::list_server_tools(server).await {
-                if let Some(arr) = res.get("tools").and_then(|t| t.as_array()) {
-                    for tool in arr {
-                        let raw_name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        if raw_name.is_empty() {
-                            continue;
-                        }
-                        let qualified = format!("mcp__{}__{}", server.name, raw_name);
-                        let desc = tool.get("description").and_then(|v| v.as_str()).unwrap_or("");
-                        let schema = tool
-                            .get("inputSchema")
-                            .cloned()
-                            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                        let annotations = tool.get("annotations").cloned();
-                        mcp_tool_index.insert(qualified.clone(), (server.clone(), raw_name.to_string(), annotations));
-                        mcp_schemas.push(json!({
-                            "type": "function",
-                            "function": {
-                                "name": qualified,
-                                "description": desc,
-                                "parameters": schema
-                            }
-                        }));
-                    }
+        for (server, arr) in fetched {
+            let safe_srv: String = server
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .take(20)
+                .collect();
+            let safe_srv = if safe_srv.trim_matches('_').is_empty() { "srv".to_string() } else { safe_srv };
+            for tool in arr {
+                let raw_name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if raw_name.is_empty() {
+                    continue;
                 }
+                let safe_raw: String = raw_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let base_name: String = format!("mcp__{}__{}", safe_srv, safe_raw)
+                    .chars()
+                    .take(60)
+                    .collect();
+                let mut qualified = base_name.clone();
+                let mut suffix = 2u32;
+                while mcp_tool_index.contains_key(&qualified) {
+                    qualified = format!("{}_{}", &base_name[..base_name.len().min(56)], suffix);
+                    suffix += 1;
+                }
+                let desc = tool.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let schema = tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                let annotations = tool.get("annotations").cloned();
+                mcp_tool_index.insert(qualified.clone(), (server.clone(), raw_name.to_string(), annotations));
+                mcp_schemas.push(json!({
+                    "type": "function",
+                    "function": {
+                        "name": qualified,
+                        "description": desc,
+                        "parameters": schema
+                    }
+                }));
             }
         }
-        all_tools.extend(select_top_tools(user_prompt, &mcp_schemas, 24));
+        all_tools.extend(select_top_tools(user_prompt, &mcp_schemas, 64));
     }
 
     let mem_ctx = crate::memory::prompt_context();
+    let live_agent_ctx = build_live_agent_context(state);
     let sys = format!(
-        "你是小橘桌面助手。需要控制音乐/点歌、开启番茄钟或倒计时、调节系统音量/打开应用/剪贴板、联网搜索实时信息、查询状态、记住/回忆用户偏好、派发编程任务或调用外部 MCP 工具时直接使用工具。控制智能家居/外部 MCP 设备前若不确定完整设备名，先调用 GetLiveContext 或列表工具获取精确名称再操作。最终回复必须是 1 到 2 句自然口语中文（禁止 Markdown、代码块和表格）。{}",
-        mem_ctx
+        "你是小橘桌面助手。需要控制音乐/点歌、开启番茄钟或倒计时、调节系统音量/打开应用/剪贴板、联网搜索实时信息、查询状态、记住/回忆用户偏好、派发编程任务或调用外部 MCP 工具时，必须在当前回合直接调用工具并拿到结果后再开口，严禁只口头回复“我帮你查/我去找找”而把球踢回给用户。控制智能家居/外部 MCP 设备前若不确定完整精确设备名，必须先调用 GetLiveContext 或列表工具获取完整名称再操作；派发编程任务前如果用户指令不完整、没说清具体要做什么，先反问确认，不要把空泛的半句话派发给 Agent；只有工具明确返回成功时才能回复已完成，若工具返回失败或未匹配到设备必须如实告知或重试，严禁假装已经执行成功。最终回复必须是 1 到 2 句自然口语中文（禁止 Markdown、代码块和表格）。{}{}",
+        mem_ctx, live_agent_ctx
     );
-    let mut messages = vec![
-        json!({ "role": "system", "content": sys }),
-        json!({ "role": "user", "content": user_prompt }),
-    ];
+    let mut messages = vec![json!({ "role": "system", "content": sys })];
+    for (role, content) in state.recent_voice_history() {
+        messages.push(json!({ "role": role, "content": content }));
+    }
+    messages.push(json!({ "role": "user", "content": user_prompt }));
 
     let rounds = max_rounds.clamp(1, 5);
-    for _ in 0..rounds {
+    let mut called_any_tool = false;
+    let mut retried_empty_promise = false;
+    let mut force_tool_next = false;
+    for round in 0..rounds {
+        let tool_choice = if force_tool_next { "required" } else { "auto" };
+        force_tool_next = false;
         let payload = json!({
             "model": cfg.model,
             "messages": messages,
             "tools": all_tools,
-            "tool_choice": "auto",
+            "tool_choice": tool_choice,
             "temperature": 0.3,
             "max_tokens": 512
         })
         .to_string();
 
-        let body = post_chat_raw(cfg, &payload).await?;
+        let body = match post_chat_raw(cfg, &payload).await {
+            Ok(b) => b,
+            Err(_) if tool_choice == "required" => {
+                // Fallback to "auto" for providers that don't support tool_choice="required"
+                let fallback_payload = json!({
+                    "model": cfg.model,
+                    "messages": messages,
+                    "tools": all_tools,
+                    "tool_choice": "auto",
+                    "temperature": 0.3,
+                    "max_tokens": 512
+                })
+                .to_string();
+                post_chat_raw(cfg, &fallback_payload).await?
+            }
+            Err(e) => return Err(e),
+        };
         match parse_chat_turn(&body)? {
-            ChatTurn::FinalText(text) => return Ok(text),
+            ChatTurn::FinalText(text) => {
+                if !called_any_tool
+                    && !retried_empty_promise
+                    && round + 1 < rounds
+                    && looks_like_empty_promise(&text)
+                {
+                    retried_empty_promise = true;
+                    force_tool_next = true;
+                    messages.push(json!({ "role": "assistant", "content": text }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "不要只口头答应，请立刻调用相应工具执行或查询，拿到真实结果后再回答。"
+                    }));
+                    continue;
+                }
+                state.push_voice_turn(user_prompt, &text);
+                return Ok(text);
+            }
             ChatTurn::ToolCalls {
                 assistant_message,
                 calls,
             } => {
+                called_any_tool = true;
                 messages.push(assistant_message);
                 for call in calls {
                     let result_str = if let Some((entry, raw_name, annotations)) =
@@ -1100,5 +1361,29 @@ mod tests {
 
         let cloud_empty = LlmConfig::default();
         assert!(!is_llm_configured(&cloud_empty));
+    }
+
+    #[test]
+    fn test_empty_promise_detection_and_live_context() {
+        assert!(looks_like_empty_promise("好的，我帮你查一下。"));
+        assert!(looks_like_empty_promise("稍等一下，我去找找之前的记录。"));
+        assert!(!looks_like_empty_promise("本机磁盘还剩 16 GB，使用率 93%。"));
+        assert!(!looks_like_empty_promise("需要我重新让它帮你查一遍吗？"));
+
+        let st = AppState::new(8089, "127.0.0.1".into());
+        st.set_last_task(xiaoju_core::LastAgentTask {
+            agent: "agy".into(),
+            app: "antigravity".into(),
+            workdir: "/tmp".into(),
+            session_id: String::new(),
+            prompt: "检查磁盘空间".into(),
+            summary: "主磁盘剩余 16 GB".into(),
+            raw_tail: "主磁盘剩余 16 GB，使用率 93%".into(),
+            ok: true,
+            finished_at: 100.0,
+        });
+        let ctx = build_live_agent_context(&st);
+        assert!(ctx.contains("主磁盘剩余 16 GB"));
+        assert!(ctx.contains("检查磁盘空间"));
     }
 }

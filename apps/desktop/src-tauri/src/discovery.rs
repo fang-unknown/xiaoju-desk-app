@@ -27,6 +27,7 @@ pub fn build_avahi_register_args(instance_name: &str, port: u16) -> Vec<String> 
 /// Build a minimal unsolicited mDNS response packet advertising `_xiaoju-desk._tcp.local`
 /// (PTR + SRV + TXT + A) so Android `NsdManager` and iOS `NWBrowser` can discover the Windows hub
 /// without needing Apple Bonjour installed.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn build_mdns_announce_packet(instance: &str, host_label: &str, ip: [u8; 4], port: u16) -> Vec<u8> {
     fn push_name(buf: &mut Vec<u8>, labels: &[&str]) {
         for lbl in labels {
@@ -119,10 +120,6 @@ pub fn spawn_mdns_advertiser(port: u16) {
     #[cfg(target_os = "windows")]
     {
         tokio::spawn(async move {
-            let ip = match local_ip_address::local_ip() {
-                Ok(std::net::IpAddr::V4(v4)) => v4.octets(),
-                _ => return,
-            };
             let host = std::env::var("COMPUTERNAME")
                 .unwrap_or_else(|_| "xiaoju-win".into())
                 .to_lowercase()
@@ -130,16 +127,30 @@ pub fn spawn_mdns_advertiser(port: u16) {
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
                 .collect::<String>();
             let host_label = if host.is_empty() { "xiaoju-win".to_string() } else { host };
-            let pkt = build_mdns_announce_packet("XiaoJu Desk", &host_label, ip, port);
             let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
                 return;
             };
             let _ = sock.set_multicast_ttl_v4(255);
             let target = "224.0.0.251:5353";
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+            let mut cached_ip: Option<[u8; 4]> = None;
+            let mut pkt: Vec<u8> = Vec::new();
+            let mut tick: u64 = 0;
             loop {
                 interval.tick().await;
-                let _ = sock.send_to(&pkt, target);
+                if cached_ip.is_none() || tick % 8 == 0 {
+                    if let Ok(std::net::IpAddr::V4(v4)) = local_ip_address::local_ip() {
+                        let oct = v4.octets();
+                        if cached_ip != Some(oct) {
+                            cached_ip = Some(oct);
+                            pkt = build_mdns_announce_packet("XiaoJu Desk", &host_label, oct, port);
+                        }
+                    }
+                }
+                tick = tick.wrapping_add(1);
+                if !pkt.is_empty() {
+                    let _ = sock.send_to(&pkt, target);
+                }
             }
         });
     }

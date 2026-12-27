@@ -1,9 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xiaoju_core::UpdateCheckResult;
 
 use crate::config;
@@ -117,7 +115,7 @@ fn ensure_install_id() -> String {
 /// - `manual == true`: user clicked "检查更新" (always checks; omits `install_id` if telemetry disabled).
 pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
     let cur = current_app_version().to_string();
-    let mut cfg = config::load_config();
+    let cfg = config::load_config();
     let telemetry_allowed = cfg.telemetry.enabled && !is_do_not_track();
 
     let Some(endpoint) = resolve_endpoint(&cfg.telemetry.endpoint) else {
@@ -166,58 +164,21 @@ pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
         "app_ver": cur,
         "os_ver": std::env::consts::OS,
     });
-    let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-
-    let curl_bin = if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "/usr/bin/curl"
-    };
-
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "-sS",
-        "--connect-timeout",
-        "3",
-        "--max-time",
-        "6",
-        "-H",
-        "Content-Type: application/json",
-        "-X",
-        "POST",
-        "--data-binary",
-        "@-",
-        &endpoint,
-    ])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
     let result = async {
-        let mut child = cmd.spawn().map_err(|e| format!("无法启动 curl: {}", e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload_bytes).await;
-        }
-        let out = child
-            .wait_with_output()
+        let resp = crate::http_client::client()
+            .post(&endpoint)
+            .timeout(Duration::from_secs(6))
+            .json(&payload)
+            .send()
             .await
-            .map_err(|e| format!("请求失败: {}", e))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "网络请求失败".to_string()
-            } else {
-                err
-            });
+            .map_err(|e| format!("网络请求失败: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("更新检查返回 HTTP {}", resp.status()));
         }
-        let val: serde_json::Value =
-            serde_json::from_slice(&out.stdout).map_err(|e| format!("响应解析失败: {}", e))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("响应解析失败: {}", e))?;
         Ok(UpdateCheckResult {
             current_ver: cur.clone(),
             latest_ver: val
@@ -256,9 +217,12 @@ pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
 
     let final_res = match result {
         Ok(r) => {
-            if telemetry_allowed && cfg.telemetry.last_ping_day != today {
-                cfg.telemetry.last_ping_day = today;
-                let _ = config::save_config(&cfg);
+            if telemetry_allowed {
+                let mut latest_cfg = config::load_config();
+                if latest_cfg.telemetry.last_ping_day != today {
+                    latest_cfg.telemetry.last_ping_day = today;
+                    let _ = config::save_config(&latest_cfg);
+                }
             }
             r
         }

@@ -1,8 +1,12 @@
+mod agent_registry;
 mod agents;
 mod config;
+mod daily_report;
+mod diagnostics;
 mod discovery;
 mod dispatch;
 mod hooks;
+mod http_client;
 mod lifecycle;
 mod llm;
 mod mcp;
@@ -11,11 +15,14 @@ mod media;
 mod memory;
 mod music_adapter;
 mod presence;
+mod sensors;
 mod server;
 mod state;
 mod sysmon;
 mod telemetry;
 mod voice;
+#[cfg(target_os = "windows")]
+mod win_native;
 
 use qrcode::render::svg;
 use qrcode::QrCode;
@@ -25,8 +32,9 @@ use tauri::{
     AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
 use xiaoju_core::{
-    AppConfig, ApprovalRequest, DesktopSummary, LlmConfig, McpServerEntry, SensingConfig,
-    UpdateCheckResult, VoiceConfig, VoiceModelInfo, VoicePipelineState,
+    AppConfig, ApprovalRequest, DashboardCard, DesktopSummary, LlmConfig, McpServerEntry,
+    NodeAlertConfig, SensingConfig, UpdateCheckResult, VoiceConfig, VoiceModelInfo,
+    VoicePipelineState,
 };
 
 use crate::hooks::HookStatus;
@@ -45,7 +53,12 @@ fn make_qr_svg(url: &str) -> String {
 }
 
 fn open_or_focus_settings(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     if let Some(win) = app.get_webview_window("settings") {
+        #[cfg(target_os = "windows")]
+        let _ = win.set_skip_taskbar(false);
+        let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         return;
@@ -67,13 +80,13 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
     let lan_url = state.lan_url();
     let mcp_endpoint = format!("{}/mcp", state.local_url());
     let busy = state.active_busy_state();
-    let (ai_quotas, pending_approval, music, last_task, mut voice_state) = state
+    let pending_approval = state.current_approval();
+    let (ai_quotas, music, last_task, mut voice_state) = state
         .inner
         .read()
         .map(|g| {
             (
                 g.ai_quotas.clone(),
-                g.pending_approval.clone(),
                 g.music_state.clone(),
                 g.last_task.clone(),
                 g.voice_state.clone(),
@@ -82,7 +95,6 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         .unwrap_or_else(|_| {
             (
                 serde_json::json!({}),
-                None,
                 Default::default(),
                 None,
                 Default::default(),
@@ -101,6 +113,7 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         last_task,
         voice_state,
         port: state.port,
+        connected_clients: state.active_display_client_count(),
     }
 }
 
@@ -157,15 +170,48 @@ async fn preview_tts_voice(
     engine: String,
     voice: String,
     text: Option<String>,
+    reuse_llm: Option<bool>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
 ) -> Result<(), String> {
-    let mut cfg = config::load_config().voice;
-    cfg.tts_engine = engine;
-    cfg.tts_voice = voice;
+    let full = config::load_config();
+    let mut cfg = full.voice;
+    cfg.tts_engine = engine.clone();
+    cfg.tts_voice = voice.clone();
+    if let Some(r) = reuse_llm {
+        cfg.tts_reuse_llm = r;
+    }
+    if let Some(u) = base_url {
+        cfg.tts_base_url = u;
+    }
+    if let Some(k) = api_key {
+        cfg.tts_api_key = k;
+    }
+    if let Some(m) = model {
+        cfg.tts_model = m;
+    }
     let sample = text
         .as_deref()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or("你好呀，我是小橘，随时为你待命。");
+    if cfg.tts_engine.trim() == "custom_api" {
+        let (eff_base, eff_key) = if cfg.tts_reuse_llm {
+            (full.llm.base_url.as_str(), full.llm.api_key.as_str())
+        } else {
+            (cfg.tts_base_url.as_str(), cfg.tts_api_key.as_str())
+        };
+        voice::edge_tts::speak_custom_tts(
+            sample,
+            eff_base,
+            eff_key,
+            &cfg.tts_model,
+            &cfg.tts_voice,
+        )
+        .await?;
+        return Ok(());
+    }
     voice::pipeline::speak_with_system_tts(sample, &cfg).await;
     Ok(())
 }
@@ -212,6 +258,187 @@ fn import_mcp_servers(raw_json: String) -> Result<Vec<McpServerEntry>, String> {
         } else {
             cfg.mcp_servers.push(entry);
         }
+    }
+    config::save_config(&cfg)?;
+    Ok(cfg.mcp_servers)
+}
+
+#[tauri::command]
+fn get_pet_bond() -> daily_report::PetBondState {
+    daily_report::get_pet_bond()
+}
+
+#[tauri::command]
+fn set_pet_accessory(
+    state: State<'_, AppState>,
+    accessory: String,
+) -> Result<daily_report::PetBondState, String> {
+    let bond = daily_report::set_pet_accessory(&accessory)?;
+    if let Ok(v) = serde_json::to_value(&bond) {
+        state.broadcast("pet_bond", v);
+    }
+    Ok(bond)
+}
+
+#[tauri::command]
+fn add_mcp_server_form(
+    name: String,
+    transport: String,
+    url: Option<String>,
+    token: Option<String>,
+    command: Option<String>,
+    args_str: Option<String>,
+) -> Result<Vec<McpServerEntry>, String> {
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("请填写服务名称（如 home_assistant）".into());
+    }
+    let clean_transport = if transport.trim().eq_ignore_ascii_case("stdio") {
+        "stdio".to_string()
+    } else {
+        "http".to_string()
+    };
+    let entry = if clean_transport == "http" {
+        let u = url.unwrap_or_default().trim().to_string();
+        if u.is_empty() || (!u.starts_with("http://") && !u.starts_with("https://")) {
+            return Err("请填写完整的 http:// 或 https:// 服务地址".into());
+        }
+        let mut headers = std::collections::HashMap::new();
+        let tok = token.unwrap_or_default().trim().to_string();
+        if !tok.is_empty() {
+            let auth_val = if tok.to_lowercase().starts_with("bearer ") {
+                tok
+            } else {
+                format!("Bearer {}", tok)
+            };
+            headers.insert("Authorization".into(), auth_val);
+        }
+        McpServerEntry {
+            name: clean_name,
+            transport: "http".into(),
+            command: None,
+            args: Vec::new(),
+            url: Some(u),
+            headers,
+            enabled: true,
+        }
+    } else {
+        let cmd = command.unwrap_or_default().trim().to_string();
+        if cmd.is_empty() {
+            return Err("请填写本地启动命令（如 npx / uvx）".into());
+        }
+        let args: Vec<String> = args_str
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        McpServerEntry {
+            name: clean_name,
+            transport: "stdio".into(),
+            command: Some(cmd),
+            args,
+            url: None,
+            headers: std::collections::HashMap::new(),
+            enabled: true,
+        }
+    };
+
+    let mut cfg = config::load_config();
+    if let Some(existing) = cfg.mcp_servers.iter_mut().find(|e| e.name == entry.name) {
+        *existing = entry;
+    } else {
+        cfg.mcp_servers.push(entry);
+    }
+    config::save_config(&cfg)?;
+    Ok(cfg.mcp_servers)
+}
+
+#[tauri::command]
+fn import_local_agent_mcps() -> Result<serde_json::Value, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Err("无法定位用户目录".into());
+    };
+    let mut candidates: Vec<(&'static str, std::path::PathBuf)> = vec![
+        ("Cursor", home.join(".cursor").join("mcp.json")),
+        ("Claude Code", home.join(".claude.json")),
+        ("Windsurf", home.join(".codeium").join("windsurf").join("mcp_config.json")),
+        ("Antigravity", home.join(".gemini").join("antigravity").join("mcp_config.json")),
+    ];
+    #[cfg(target_os = "macos")]
+    candidates.push((
+        "Claude Desktop",
+        home.join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json"),
+    ));
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push((
+            "Claude Desktop",
+            std::path::PathBuf::from(appdata)
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ));
+    }
+
+    let mut cfg = config::load_config();
+    let mut imported_count: usize = 0;
+    let mut sources: Vec<String> = Vec::new();
+
+    for (label, path) in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(entries) = config::parse_mcp_json(&raw) else {
+            continue;
+        };
+        let mut added_from_src = 0usize;
+        for entry in entries {
+            // Skip XiaoJu Desk's own loopback MCP endpoint to avoid self-recursion
+            let is_self_name = entry.name.to_lowercase().contains("xiaoju");
+            let is_self_url = entry
+                .url
+                .as_deref()
+                .map(|u| u.contains("127.0.0.1") && u.ends_with("/mcp"))
+                .unwrap_or(false);
+            if is_self_name || is_self_url {
+                continue;
+            }
+            if let Some(existing) = cfg.mcp_servers.iter_mut().find(|e| e.name == entry.name) {
+                *existing = entry;
+            } else {
+                cfg.mcp_servers.push(entry);
+            }
+            added_from_src += 1;
+            imported_count += 1;
+        }
+        if added_from_src > 0 {
+            sources.push(format!("{}({})", label, added_from_src));
+        }
+    }
+
+    if imported_count > 0 {
+        config::save_config(&cfg)?;
+    }
+    Ok(serde_json::json!({
+        "imported_count": imported_count,
+        "sources": sources,
+        "servers": cfg.mcp_servers
+    }))
+}
+
+#[tauri::command]
+fn delete_mcp_server(name: String) -> Result<Vec<McpServerEntry>, String> {
+    let target = name.trim();
+    if target.is_empty() {
+        return Err("服务名称不能为空".into());
+    }
+    let mut cfg = config::load_config();
+    let before = cfg.mcp_servers.len();
+    cfg.mcp_servers.retain(|e| e.name != target);
+    if cfg.mcp_servers.len() == before {
+        return Err(format!("未找到 MCP 服务: {}", target));
     }
     config::save_config(&cfg)?;
     Ok(cfg.mcp_servers)
@@ -324,6 +551,26 @@ fn get_hook_statuses() -> Vec<HookStatus> {
 }
 
 #[tauri::command]
+fn get_discovered_agents() -> Vec<agent_registry::DiscoveredAgent> {
+    agent_registry::discover_local_agents()
+}
+
+#[tauri::command]
+fn get_diagnostics_report(state: State<AppState>) -> String {
+    diagnostics::build_diagnostics_markdown(state.inner())
+}
+
+#[tauri::command]
+fn copy_diagnostics_report(state: State<AppState>) -> Result<(), String> {
+    diagnostics::copy_diagnostics_to_clipboard(state.inner())
+}
+
+#[tauri::command]
+fn export_diagnostics_report(state: State<AppState>) -> Result<String, String> {
+    diagnostics::export_diagnostics_file(state.inner())
+}
+
+#[tauri::command]
 fn install_tool_hook(tool: String) -> Result<String, String> {
     hooks::install_hook(&tool)
 }
@@ -336,23 +583,6 @@ fn uninstall_tool_hook(tool: String) -> Result<String, String> {
 #[tauri::command]
 fn music_control(action: String) -> bool {
     media::send_media_command(&action)
-}
-
-#[tauri::command]
-fn open_mini_oled_window(app: AppHandle, state: State<AppState>) {
-    if let Some(win) = app.get_webview_window("mini-oled") {
-        let _ = win.show();
-        let _ = win.set_focus();
-        return;
-    }
-    if let Ok(parsed) = state.local_url().parse() {
-        let _ = WebviewWindowBuilder::new(&app, "mini-oled", WebviewUrl::External(parsed))
-            .title("XiaoJu OLED")
-            .inner_size(460.0, 220.0)
-            .always_on_top(true)
-            .resizable(true)
-            .build();
-    }
 }
 
 #[tauri::command]
@@ -381,17 +611,113 @@ fn test_approval_popup(state: State<AppState>) {
         id: format!("demo-{}", now_secs() as u64),
         app: "claude".into(),
         tool: "Bash".into(),
-        summary: "git push origin main".into(),
+        summary: "rm -rf dist/ && git push --force origin main".into(),
         ts: now_secs(),
+        options: Vec::new(),
+        risk: "high".into(),
+        queue_len: 0,
     });
+}
+
+#[tauri::command]
+fn test_multi_option_approval(state: State<AppState>) {
+    state.push_approval(ApprovalRequest {
+        id: format!("demo-opt-{}", now_secs() as u64),
+        app: "claude".into(),
+        tool: "方案拍板".into(),
+        summary: "缓存层重构：请选择本次落地方案".into(),
+        ts: now_secs(),
+        options: vec![
+            "方案A：保留兼容渐进迁移".into(),
+            "方案B：彻底重写轻量化".into(),
+            "暂缓，先补单元测试".into(),
+        ],
+        risk: "medium".into(),
+        queue_len: 0,
+    });
+}
+
+#[tauri::command]
+fn test_dashboard_card(state: State<AppState>) {
+    state.set_dashboard_card(Some(DashboardCard {
+        id: format!("card-demo-{}", now_secs() as u64),
+        title: "CI 构建与测试".into(),
+        body: "cargo test · 18 passed · 正在打包 Release".into(),
+        level: "success".into(),
+        progress: Some(78),
+        app: "mcp".into(),
+        ts: now_secs(),
+        ttl: 30.0,
+    }));
+}
+
+#[tauri::command]
+fn test_node_alert(state: State<AppState>) {
+    let now = now_secs();
+    let mut snap = state.get_sys_snapshot();
+    snap["alerts"] = serde_json::json!(["PVE-Home CPU 96%", "NAS 磁盘 94%"]);
+    state.set_sys_snapshot(snap);
+    state.broadcast(
+        "node_alert",
+        serde_json::json!({
+            "alerts": ["PVE-Home CPU 96%", "NAS 磁盘 94%"],
+            "newly_triggered": ["PVE-Home CPU 96%"],
+            "ts": now
+        }),
+    );
+}
+
+#[tauri::command]
+fn get_daily_report() -> serde_json::Value {
+    daily_report::get_report_json()
+}
+
+#[tauri::command]
+fn save_lan_auth_enabled(state: State<AppState>, enabled: bool) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.lan_auth_enabled = enabled;
+    if cfg.lan_pair_token.trim().is_empty() {
+        cfg.lan_pair_token = config::generate_lan_token();
+    }
+    config::save_config(&cfg)?;
+    state.set_lan_auth(cfg.lan_auth_enabled, cfg.lan_pair_token.clone());
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn rotate_lan_pair_token(state: State<AppState>) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.lan_pair_token = config::generate_lan_token();
+    config::save_config(&cfg)?;
+    state.set_lan_auth(cfg.lan_auth_enabled, cfg.lan_pair_token.clone());
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn save_node_alert_config(node_alerts: NodeAlertConfig) -> Result<AppConfig, String> {
+    let mut cfg = config::load_config();
+    cfg.node_alerts = node_alerts;
+    config::save_config(&cfg)?;
+    Ok(cfg)
 }
 
 #[tauri::command]
 fn clear_test_state(state: State<AppState>) {
     state.set_app_busy("", false, 60.0);
-    if let Ok(mut guard) = state.inner.write() {
-        guard.pending_approval = None;
-    }
+    state.clear_all_approvals();
+    state.set_dashboard_card(None);
+    let mut snap = state.get_sys_snapshot();
+    snap["alerts"] = serde_json::json!([]);
+    state.set_sys_snapshot(snap);
+    state.broadcast(
+        "node_alert",
+        serde_json::json!({
+            "alerts": [],
+            "newly_triggered": [],
+            "cleared": true,
+            "ts": now_secs()
+        }),
+    );
 }
 
 pub fn run() {
@@ -412,6 +738,7 @@ pub fn run() {
     let presence_state = app_state.clone();
     let media_state = app_state.clone();
     let sysmon_state = app_state.clone();
+    let sensor_state = app_state.clone();
     let voice_state = app_state.clone();
 
     let app = tauri::Builder::default()
@@ -424,9 +751,11 @@ pub fn run() {
                 agents::spawn_busy_watcher(busy_state);
                 agents::spawn_quota_watcher(quota_state);
                 agents::spawn_mac_notify_watcher(notify_state);
-                presence::spawn_presence_watcher(presence_state);
+                presence::spawn_presence_watcher(presence_state.clone());
+                presence::spawn_desktop_interaction_watcher(presence_state);
                 media::spawn_media_watchers(media_state);
                 sysmon::spawn_sysmon_watcher(sysmon_state);
+                sensors::spawn_ambient_sensors(sensor_state);
                 discovery::spawn_mdns_advertiser(port);
                 telemetry::spawn_startup_check();
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -435,23 +764,42 @@ pub fn run() {
 
             let open_item =
                 MenuItem::with_id(app, "open_settings", "打开控制台与二维码", true, None::<&str>)?;
-            let mini_item =
-                MenuItem::with_id(app, "open_mini", "打开桌面迷你 OLED 小窗", true, None::<&str>)?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "退出 XiaoJu Desk", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &mini_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
 
-            let mut tray = TrayIconBuilder::new().menu(&menu);
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(cfg!(target_os = "macos"));
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(icon) =
+                    tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
+                {
+                    tray = tray.icon_templated(icon);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             if let Some(icon) = app.default_window_icon() {
                 tray = tray.icon(icon.clone());
             }
-            tray.on_menu_event(|app_handle, event| match event.id.as_ref() {
-                "open_settings" => open_or_focus_settings(app_handle),
-                "open_mini" => {
-                    let st = app_handle.state::<AppState>();
-                    open_mini_oled_window(app_handle.clone(), st);
+            tray.on_tray_icon_event(|tray, event| {
+                #[cfg(target_os = "macos")]
+                let _ = (tray, event);
+                #[cfg(not(target_os = "macos"))]
+                if let tauri::tray::TrayIconEvent::Click {
+                    button: tauri::tray::MouseButton::Left,
+                    button_state: tauri::tray::MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    open_or_focus_settings(tray.app_handle());
                 }
+            })
+            .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                "open_settings" => open_or_focus_settings(app_handle),
                 "quit" => {
+                    daily_report::flush_now();
                     voice::daemon::stop_voice_daemon();
                     lifecycle::kill_all_managed_children();
                     app_handle.exit(0);
@@ -463,11 +811,24 @@ pub fn run() {
             open_or_focus_settings(app.handle());
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "settings" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    // Destroy the WebView window on close to free WebView2 / WebKit RAM (~100-200 MB);
+                    // RunEvent::ExitRequested keeps the tray app alive and open_or_focus_settings recreates it.
+                    #[cfg(target_os = "macos")]
+                    let _ = window
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_desktop_summary,
             get_app_config,
             get_autostart_enabled,
             set_autostart_enabled,
+            get_installed_music_players,
             save_preferred_music_player,
             save_telemetry_enabled,
             check_for_updates,
@@ -480,6 +841,11 @@ pub fn run() {
             save_llm_config,
             apply_llm_preset_cmd,
             import_mcp_servers,
+            add_mcp_server_form,
+            import_local_agent_mcps,
+            delete_mcp_server,
+            get_pet_bond,
+            set_pet_accessory,
             dispatch_agent_task,
             followup_agent_task,
             get_voice_models,
@@ -491,22 +857,48 @@ pub fn run() {
             list_mcp_client_tools,
             call_mcp_client_tool,
             get_hook_statuses,
+            get_discovered_agents,
+            get_diagnostics_report,
+            copy_diagnostics_report,
+            export_diagnostics_report,
             install_tool_hook,
             uninstall_tool_hook,
             music_control,
-            open_mini_oled_window,
             test_vr_icons,
             test_approval_popup,
+            test_multi_option_approval,
+            test_dashboard_card,
+            test_node_alert,
+            get_daily_report,
+            save_lan_auth_enabled,
+            rotate_lan_pair_token,
+            save_node_alert_config,
             clear_test_state
         ])
         .build(tauri::generate_context!())
         .expect("error while building XiaoJu Desk");
 
-    app.run(|_app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            open_or_focus_settings(app_handle);
+        }
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            // Closing the settings window destroys WebView to save RAM, but keeps the tray app alive.
+            if code.is_none() {
+                api.prevent_exit();
+            } else {
+                daily_report::flush_now();
+                voice::daemon::stop_voice_daemon();
+                lifecycle::kill_all_managed_children();
+            }
+        }
+        tauri::RunEvent::Exit => {
+            daily_report::flush_now();
             voice::daemon::stop_voice_daemon();
             lifecycle::kill_all_managed_children();
         }
+        _ => {}
     });
 }
 
@@ -521,9 +913,14 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn get_installed_music_players() -> Vec<music_adapter::DetectedMusicPlayer> {
+    music_adapter::detect_installed_music_players()
+}
+
+#[tauri::command]
 fn save_preferred_music_player(player: String) -> Result<String, String> {
     let norm = match player.trim().to_lowercase().as_str() {
-        "apple_music" | "metrolist" | "youtube_music" => {
+        "netease" | "qqmusic" | "spotify" | "apple_music" | "metrolist" | "youtube_music" => {
             player.trim().to_lowercase()
         }
         _ => "auto".to_string(),

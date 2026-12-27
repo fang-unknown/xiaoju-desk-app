@@ -9,6 +9,7 @@ final class DesktopDiscovery {
     private let queue = DispatchQueue(label: "com.xiaoju.desk.discovery")
     private var browser: NWBrowser?
     private var activeEndpoint: NWEndpoint?
+    private var pendingConn: NWConnection?
     private let onDesktopFound: (String) -> Void
     private let onDesktopLost: () -> Void
 
@@ -47,29 +48,52 @@ final class DesktopDiscovery {
     }
 
     func stop() {
+        pendingConn?.stateUpdateHandler = nil
+        pendingConn?.cancel()
+        pendingConn = nil
         browser?.cancel()
         browser = nil
         activeEndpoint = nil
     }
 
     private func resolve(endpoint: NWEndpoint) {
-        let conn = NWConnection(to: endpoint, using: .tcp)
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        pendingConn?.stateUpdateHandler = nil
+        pendingConn?.cancel()
+        let params = NWParameters.tcp
+        if let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOptions.version = .v4
+        }
+        let conn = NWConnection(to: endpoint, using: params)
+        pendingConn = conn
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
             switch state {
             case .ready:
                 if let remote = conn.currentPath?.remoteEndpoint,
                    case let .hostPort(host, port) = remote {
-                    let rawHost = Self.cleanHost("\(host)")
-                    let scheme = "http"
-                    let url = "\(scheme)://\(rawHost):\(port.rawValue)"
-                    DispatchQueue.main.async {
-                        self.onDesktopFound(url)
+                    let raw = "\(host)"
+                    let clean = Self.cleanHost(raw)
+                    if !clean.lowercased().hasPrefix("fe80:") {
+                        let formattedHost = clean.contains(":") ? "[\(clean)]" : clean
+                        let url = "http://\(formattedHost):\(port.rawValue)"
+                        DispatchQueue.main.async {
+                            self.onDesktopFound(url)
+                        }
                     }
                 }
+                conn.stateUpdateHandler = nil
                 conn.cancel()
-            case .failed, .cancelled:
+                if self.pendingConn === conn { self.pendingConn = nil }
+            case .failed:
+                if self.activeEndpoint == endpoint {
+                    self.activeEndpoint = nil
+                }
+                conn.stateUpdateHandler = nil
                 conn.cancel()
+                if self.pendingConn === conn { self.pendingConn = nil }
+            case .cancelled:
+                conn.stateUpdateHandler = nil
+                if self.pendingConn === conn { self.pendingConn = nil }
             default:
                 break
             }

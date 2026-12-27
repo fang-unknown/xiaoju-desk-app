@@ -494,6 +494,75 @@ pub async fn speak_edge_tts(text: &str, voice: &str) -> Result<u128, String> {
     Ok(synth_ms)
 }
 
+/// Synthesize speech via an OpenAI-compatible `/v1/audio/speech` endpoint
+/// (works for cloud LLM TTS APIs as well as local voice-cloning servers like Fish Speech / CosyVoice / GPT-SoVITS).
+pub async fn speak_custom_tts(
+    text: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    voice: &str,
+) -> Result<u128, String> {
+    let raw = base_url.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Err("未填写自定义语音接口地址".into());
+    }
+    let endpoint = if raw.ends_with("/audio/speech") {
+        raw.to_string()
+    } else if raw.ends_with("/v1") {
+        format!("{}/audio/speech", raw)
+    } else {
+        format!("{}/v1/audio/speech", raw)
+    };
+    let model_name = if model.trim().is_empty() { "tts-1" } else { model.trim() };
+    let voice_name = if voice.trim().is_empty() { "alloy" } else { voice.trim() };
+
+    let payload = serde_json::json!({
+        "model": model_name,
+        "input": text,
+        "voice": voice_name,
+        "response_format": "mp3"
+    })
+    .to_string();
+
+    let t0 = Instant::now();
+    let mut rb = crate::http_client::client()
+        .post(&endpoint)
+        .timeout(Duration::from_secs(20))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload);
+    if !api_key.trim().is_empty() {
+        rb = rb.bearer_auth(api_key.trim());
+    }
+
+    let resp = rb
+        .send()
+        .await
+        .map_err(|e| format!("调用自定义语音接口失败: {}", e))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let err_txt = resp.text().await.unwrap_or_default();
+        return Err(if err_txt.trim().is_empty() {
+            format!("自定义语音接口返回异常状态 ({})", st)
+        } else {
+            err_txt.trim().to_string()
+        });
+    }
+    let audio_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取自定义语音音频失败: {}", e))?
+        .to_vec();
+    if audio_bytes.len() < 128 {
+        return Err("自定义语音接口未返回有效音频数据".into());
+    }
+    let synth_ms = t0.elapsed().as_millis();
+    tokio::task::spawn_blocking(move || play_mp3_bytes_blocking(audio_bytes))
+        .await
+        .map_err(|e| format!("播放线程异常: {}", e))??;
+    Ok(synth_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

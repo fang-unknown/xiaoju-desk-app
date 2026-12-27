@@ -2,8 +2,11 @@ package com.xiaoju.desk
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -13,6 +16,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -30,8 +34,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ambientMeter: AmbientAudioMeter
     private lateinit var micStreamer: MicStreamHelper
     private lateinit var motionHelper: MotionSensorHelper
+    private lateinit var faceTracker: FaceTrackerHelper
     private lateinit var telemetry: TelemetryClient
+    private lateinit var standaloneSpeaker: StandaloneVoiceSpeaker
+    private lateinit var standaloneVoice: StandaloneVoiceEngine
+    private val mcpClient = StandaloneMcpClient()
     private var nativeBridge: XiaoJuNativeBridge? = null
+
+    @Volatile private var lastStandaloneVoiceJson: String = ""
+    @Volatile private var detectedDesktopUrl: String = ""
 
     @Volatile
     private var currentMode: String = "standalone"
@@ -42,7 +53,87 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var manualDesktopUrl: String = ""
 
+    @Volatile
+    private var lastDesktopUrl: String = ""
+
+    @Volatile
+    private var lanPairToken: String = ""
+
+    private val lanPairTokenMap = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun loadLanTokenMap(prefs: android.content.SharedPreferences) {
+        val raw = prefs.getString("lan_pair_tokens_json", "").orEmpty().trim()
+        if (raw.startsWith("{")) {
+            try {
+                val o = JSONObject(raw)
+                val it = o.keys()
+                while (it.hasNext()) {
+                    val k = it.next().trim().trimEnd('/')
+                    val v = o.optString(k, "").trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) lanPairTokenMap[k] = v
+                }
+            } catch (_: Exception) {}
+        }
+        val legacyUrl = manualDesktopUrl.ifEmpty { lastDesktopUrl }
+        if (legacyUrl.isNotEmpty() && lanPairToken.isNotEmpty() && !lanPairTokenMap.containsKey(legacyUrl)) {
+            lanPairTokenMap[legacyUrl] = lanPairToken
+        }
+    }
+
+    private fun saveTokenForDesktop(prefs: android.content.SharedPreferences, url: String, tok: String) {
+        val cleanTok = tok.trim()
+        val cleanUrl = url.trim().trimEnd('/')
+        lanPairToken = cleanTok
+        val ed = prefs.edit().putString("lan_pair_token", cleanTok)
+        if (cleanUrl.isNotEmpty() && cleanTok.isNotEmpty()) {
+            lanPairTokenMap[cleanUrl] = cleanTok
+            val o = JSONObject()
+            for ((k, v) in lanPairTokenMap) o.put(k, v)
+            ed.putString("lan_pair_tokens_json", o.toString())
+        }
+        ed.apply()
+    }
+
+    private fun activateTokenForDesktop(url: String) {
+        val cleanUrl = url.trim().trimEnd('/')
+        if (cleanUrl.isEmpty()) return
+        val saved = lanPairTokenMap[cleanUrl]
+        if (!saved.isNullOrEmpty() && saved != lanPairToken) {
+            lanPairToken = saved
+            val tokEsc = JSONObject.quote(saved)
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "if(window.XiaoJuBridge&&typeof window.XiaoJuBridge.setLanToken==='function'){window.XiaoJuBridge.setLanToken($tokEsc);}",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var forceStandalone: Boolean = false
+
+    @Volatile
+    private var pairedMicEnabled: Boolean = true
+
+    @Volatile
+    private var healthThreadRunning: Boolean = false
+    private var healthThread: Thread? = null
+
     private var micPermissionRequested = false
+
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val raw = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_TEXT).orEmpty().trim()
+            if (raw.isNotEmpty()) {
+                handleScannedPairingQr(raw)
+            }
+        }
+    }
 
     companion object {
         private const val REQ_RECORD_AUDIO = 1001
@@ -51,8 +142,6 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        configureImmersiveOledWindow()
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -63,6 +152,7 @@ class MainActivity : AppCompatActivity() {
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
         setContentView(webView)
+        configureImmersiveOledWindow()
 
         ambientMeter = AmbientAudioMeter(this) { energy, beat, bands ->
             if (currentMode != "standalone") return@AmbientAudioMeter
@@ -81,18 +171,59 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("xiaoju_prefs", MODE_PRIVATE)
         manualDesktopUrl = prefs.getString("manual_desktop_url", "").orEmpty().trim().trimEnd('/')
+        lastDesktopUrl = prefs.getString("last_desktop_url", "").orEmpty().trim().trimEnd('/')
+        lanPairToken = prefs.getString("lan_pair_token", "").orEmpty().trim()
         if (manualDesktopUrl.isNotEmpty()) {
-            currentMode = "paired"
-            desktopBaseUrl = manualDesktopUrl
+            lastDesktopUrl = manualDesktopUrl
+        }
+        loadLanTokenMap(prefs)
+        if (lastDesktopUrl.isNotEmpty()) {
+            lanPairTokenMap[lastDesktopUrl]?.let { if (it.isNotEmpty()) lanPairToken = it }
         }
 
-        micStreamer = MicStreamHelper(this) { desktopBaseUrl }
+        micStreamer = MicStreamHelper(this, { desktopBaseUrl }, { lanPairToken })
         telemetry = TelemetryClient(this)
+        standaloneSpeaker = StandaloneVoiceSpeaker(this) { speaking ->
+            standaloneVoice.setSpeakingMuted(speaking)
+            if (!speaking) {
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "if(typeof window.onStandaloneSpeakingDone==='function'){window.onStandaloneSpeakingDone();}",
+                        null,
+                    )
+                }
+            }
+        }
+        standaloneVoice = StandaloneVoiceEngine(
+            context = this,
+            onPhase = { phase, text ->
+                val pEsc = JSONObject.quote(phase)
+                val tEsc = JSONObject.quote(text)
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "if(typeof window.onStandaloneVoicePhase==='function'){window.onStandaloneVoicePhase($pEsc,$tEsc);}",
+                        null,
+                    )
+                }
+            },
+            onTranscript = { transcript ->
+                val tEsc = JSONObject.quote(transcript)
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "if(typeof window.onStandaloneVoiceTranscript==='function'){window.onStandaloneVoiceTranscript($tEsc);}",
+                        null,
+                    )
+                }
+            },
+            onAsrModelStatus = { statusJson ->
+                val js = "window.dispatchEvent(new CustomEvent('xiaoju:asr-model',{detail:$statusJson}));"
+                runOnUiThread { webView.evaluateJavascript(js, null) }
+            },
+        )
 
         motionHelper = MotionSensorHelper(
             context = this,
             onTilt = { tx, ty ->
-                if (currentMode != "standalone") return@MotionSensorHelper
                 val js = String.format(
                     Locale.US,
                     "if(typeof window.onMotionTilt==='function'){window.onMotionTilt(%.3f,%.3f);}",
@@ -102,7 +233,6 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { webView.evaluateJavascript(js, null) }
             },
             onShake = {
-                if (currentMode != "standalone") return@MotionSensorHelper
                 runOnUiThread {
                     webView.evaluateJavascript(
                         "if(typeof window.onMotionShake==='function'){window.onMotionShake();}",
@@ -111,7 +241,6 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onFaceDownChanged = { down ->
-                if (currentMode != "standalone") return@MotionSensorHelper
                 runOnUiThread {
                     webView.evaluateJavascript(
                         "if(typeof window.onFaceDownChange==='function'){window.onFaceDownChange($down);}",
@@ -121,6 +250,23 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
+        faceTracker = FaceTrackerHelper(
+            context = this,
+            onFaceUpdate = { hasFace, nx, ny, size ->
+                val js = String.format(
+                    Locale.US,
+                    "if(typeof window.onNativeFaceTrack==='function'){window.onNativeFaceTrack(%s,%.3f,%.3f,%.3f);}",
+                    if (hasFace) "true" else "false",
+                    nx,
+                    ny,
+                    size,
+                )
+                runOnUiThread { webView.evaluateJavascript(js, null) }
+            },
+        )
+
+        pairedMicEnabled = prefs.getBoolean("paired_mic_enabled", true)
+
         val bridge = XiaoJuNativeBridge(
             activity = this,
             modeProvider = { currentMode },
@@ -129,22 +275,135 @@ class MainActivity : AppCompatActivity() {
             onStopAmbientFft = { ambientMeter.stop() },
             onStartMicStream = { micStreamer.start() },
             onStopMicStream = { micStreamer.stop() },
+            onStartFaceTrack = { ms -> faceTracker.start(ms) },
+            onStopFaceTrack = { faceTracker.stop() },
+            pairedMicEnabledProvider = { pairedMicEnabled },
+            onSetPairedMicEnabled = { enabled ->
+                pairedMicEnabled = enabled
+                prefs.edit().putBoolean("paired_mic_enabled", enabled).apply()
+                if (enabled) {
+                    ensurePairedMicStreaming()
+                } else {
+                    micStreamer.stop()
+                }
+            },
+            onConfigureStandaloneVoice = { json ->
+                lastStandaloneVoiceJson = json
+                syncStandaloneVoiceState()
+            },
+            onTriggerStandaloneListen = {
+                if (currentMode == "standalone") {
+                    ensureAudioPermissionForStandalone()
+                    standaloneVoice.triggerManualListen()
+                }
+            },
+            onTriggerStandaloneFollowup = {
+                if (currentMode == "standalone") {
+                    standaloneVoice.triggerFollowupListen()
+                }
+            },
+            onSpeakStandaloneVoice = { text, cfgJson ->
+                val o = try { JSONObject(cfgJson) } catch (_: Exception) { JSONObject() }
+                standaloneSpeaker.speak(
+                    text = text,
+                    engine = o.optString("engine", "edge_tts"),
+                    voice = o.optString("voice", "zh-CN-XiaoxiaoNeural"),
+                    baseUrl = o.optString("baseUrl", ""),
+                    apiKey = o.optString("apiKey", ""),
+                    model = o.optString("model", ""),
+                )
+            },
+            offlineAsrStatusProvider = { standaloneVoice.getOfflineAsrStatusJson() },
+            onDownloadOfflineAsr = { useCn ->
+                val deskUrl = detectedDesktopUrl.ifEmpty { lastDesktopUrl.ifEmpty { desktopBaseUrl } }
+                standaloneVoice.downloadOfflineAsrModel(useCn, deskUrl, lanPairToken)
+            },
+            onDeleteOfflineAsr = { standaloneVoice.deleteOfflineAsrModel() },
             onSetManualDesktopUrl = { raw ->
                 val clean = raw.trim().trimEnd('/')
                 manualDesktopUrl = clean
                 prefs.edit().putString("manual_desktop_url", clean).apply()
                 if (clean.isNotEmpty()) {
+                    forceStandalone = false
+                    lastDesktopUrl = clean
+                    prefs.edit().putString("last_desktop_url", clean).apply()
+                    activateTokenForDesktop(clean)
                     currentMode = "paired"
                     desktopBaseUrl = clean
                     ambientMeter.stop()
+                    standaloneVoice.stop()
                     ensurePairedMicStreaming()
                 } else {
+                    if (desktopBaseUrl.isNotEmpty()) {
+                        lastDesktopUrl = desktopBaseUrl
+                        prefs.edit().putString("last_desktop_url", desktopBaseUrl).apply()
+                    }
+                    forceStandalone = true
                     currentMode = "standalone"
                     desktopBaseUrl = ""
                     micStreamer.stop()
+                    syncStandaloneVoiceState()
                 }
                 notifyModeToWebView()
             },
+            onReconnectDesktop = {
+                forceStandalone = false
+                discovery.scanAllDesktops { list ->
+                    notifyDesktopsToWebView(list)
+                    val preferred = manualDesktopUrl.ifEmpty { lastDesktopUrl }
+                    val picked = when {
+                        list.size == 1 -> list[0].url
+                        list.size > 1 && preferred.isNotEmpty() && list.any { it.url == preferred } -> preferred
+                        else -> ""
+                    }
+                    if (picked.isNotEmpty()) {
+                        lastDesktopUrl = picked
+                        prefs.edit().putString("last_desktop_url", picked).apply()
+                        activateTokenForDesktop(picked)
+                        currentMode = "paired"
+                        desktopBaseUrl = picked
+                        ambientMeter.stop()
+                        standaloneVoice.stop()
+                        notifyModeToWebView()
+                        ensurePairedMicStreaming()
+                    }
+                }
+            },
+            onScanDesktops = {
+                discovery.scanAllDesktops { list ->
+                    notifyDesktopsToWebView(list)
+                }
+            },
+            onDiscoverLanProbes = {
+                discovery.scanLanCampProbes { list ->
+                    notifyLanProbesToWebView(list)
+                }
+            },
+            onProbeCampEndpoints = { json ->
+                discovery.probeCampEndpoints(json) { resJson ->
+                    val js = "window.dispatchEvent(new CustomEvent('xiaoju:camp-probe-results',{detail:$resJson}));"
+                    runOnUiThread { webView.evaluateJavascript(js, null) }
+                }
+            },
+            detectedDesktopUrlProvider = { detectedDesktopUrl },
+            onFetchDesktopSyncConfig = { url ->
+                val target = url.trim().ifEmpty { detectedDesktopUrl.ifEmpty { lastDesktopUrl } }
+                mcpClient.fetchDesktopSyncConfig(target, lanPairToken)
+            },
+            lanTokenProvider = { lanPairToken },
+            onSetLanToken = { tok ->
+                val targetUrl = desktopBaseUrl.ifEmpty { manualDesktopUrl.ifEmpty { lastDesktopUrl } }
+                saveTokenForDesktop(prefs, targetUrl, tok)
+            },
+            onScanPairingQr = {
+                runOnUiThread {
+                    qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+                }
+            },
+            onFetchMcpTools = { serversJson -> mcpClient.fetchToolsForServers(serversJson) },
+            onCallMcpTool = { srvJson, toolName, argsJson -> mcpClient.callTool(srvJson, toolName, argsJson) },
+            onWebSearch = { q -> mcpClient.webSearch(q) },
+            onGetWeather = { city -> mcpClient.getWeather(city) },
             telemetry = telemetry,
             onUpdateResult = { json -> notifyUpdateToWebView(json) },
         )
@@ -154,6 +413,18 @@ class MainActivity : AppCompatActivity() {
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()
+
+        webView.webChromeClient = object : android.webkit.WebChromeClient() {
+            override fun onConsoleMessage(cm: android.webkit.ConsoleMessage): Boolean {
+                val msg = cm.message()
+                if (msg.contains("[XiaoJuVoice]")) {
+                    android.util.Log.i("XiaoJuVoice", msg)
+                } else if (cm.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                    android.util.Log.e("XiaoJuWebView", "${cm.sourceId()}:${cm.lineNumber()} $msg")
+                }
+                return super.onConsoleMessage(cm)
+            }
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -178,25 +449,63 @@ class MainActivity : AppCompatActivity() {
         discovery = DesktopDiscovery(
             context = this,
             onDesktopFound = { baseUrl ->
-                if (manualDesktopUrl.isNotEmpty()) return@DesktopDiscovery
+                detectedDesktopUrl = baseUrl
+                notifyDesktopAvailableToWebView(baseUrl)
+                // 已有手动指定/扫码绑定的桌面端或手动独立模式：绝不篡改 lastDesktopUrl，也绝不劫持连接
+                if (forceStandalone || manualDesktopUrl.isNotEmpty()) return@DesktopDiscovery
+                // 已经连着另一台桌面端时：绝不因为局域网其他电脑重启广播 mDNS 就切走
+                if (currentMode == "paired" && desktopBaseUrl.isNotEmpty() && desktopBaseUrl != baseUrl) {
+                    return@DesktopDiscovery
+                }
+                // 上次配对过另一台桌面端（如 110）且它依然在线时：优先连回上次那台，绝不误切到新广播的另一台（如 24）
+                val target = if (lastDesktopUrl.isNotEmpty() && lastDesktopUrl != baseUrl && probeDesktopPing(lastDesktopUrl)) {
+                    lastDesktopUrl
+                } else {
+                    baseUrl
+                }
+                lastDesktopUrl = target
+                prefs.edit().putString("last_desktop_url", target).apply()
+                activateTokenForDesktop(target)
                 currentMode = "paired"
-                desktopBaseUrl = baseUrl
+                desktopBaseUrl = target
                 ambientMeter.stop()
+                standaloneVoice.stop()
                 notifyModeToWebView()
                 ensurePairedMicStreaming()
             },
-            onDesktopLost = {
+            onDesktopLost = { lostUrl ->
+                if (detectedDesktopUrl == lostUrl) {
+                    detectedDesktopUrl = ""
+                    notifyDesktopAvailableToWebView("")
+                }
                 if (manualDesktopUrl.isNotEmpty()) return@DesktopDiscovery
+                if (desktopBaseUrl.isNotEmpty() && lostUrl.isNotEmpty() && desktopBaseUrl != lostUrl) {
+                    return@DesktopDiscovery
+                }
                 currentMode = "standalone"
                 desktopBaseUrl = ""
                 micStreamer.stop()
                 notifyModeToWebView()
+                syncStandaloneVoiceState()
             },
         )
 
         telemetry.checkForUpdatesAsync(manual = false) { json ->
             notifyUpdateToWebView(json)
         }
+    }
+
+    private fun notifyDesktopsToWebView(list: List<DiscoveredDesktop>) {
+        val arr = org.json.JSONArray()
+        for (d in list) {
+            val o = JSONObject()
+            o.put("name", d.name)
+            o.put("url", d.url)
+            o.put("via", d.via)
+            arr.put(o)
+        }
+        val js = "window.dispatchEvent(new CustomEvent('xiaoju:desktops',{detail:${arr}}));"
+        runOnUiThread { webView.evaluateJavascript(js, null) }
     }
 
     private fun notifyUpdateToWebView(json: String) {
@@ -207,19 +516,100 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::webView.isInitialized) webView.onResume()
         configureImmersiveOledWindow()
         discovery.start()
+        startManualHealthMonitor()
         motionHelper.start()
         ensurePairedMicStreaming()
+        syncStandaloneVoiceState()
+        MediaObserverService.ensureRebind(this)
         MediaObserverService.setListener { json ->
             if (currentMode != "standalone") return@setListener
             val js = "if(typeof window.onStandaloneMusicUpdate==='function'){window.onStandaloneMusicUpdate($json);}"
             runOnUiThread { webView.evaluateJavascript(js, null) }
         }
+        runOnUiThread {
+            webView.evaluateJavascript("if(typeof window.onXiaoJuAppResume==='function'){window.onXiaoJuAppResume();}", null)
+        }
+    }
+
+    private fun probeDesktopPing(baseUrl: String): Boolean {
+        val clean = baseUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return false
+        return try {
+            val client = SharedHttp.directClient.newBuilder()
+                .connectTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+            val req = okhttp3.Request.Builder().url("$clean/api/ping").get().build()
+            client.newCall(req).execute().use { resp ->
+                resp.isSuccessful && (resp.body?.string()?.contains("\"xiaoju-desk\"") == true)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun startManualHealthMonitor() {
+        stopManualHealthMonitor()
+        healthThreadRunning = true
+        val t = Thread {
+            var missCount = 0
+            while (healthThreadRunning) {
+                val target = manualDesktopUrl.trim().trimEnd('/')
+                if (!forceStandalone && target.isNotEmpty()) {
+                    val alive = probeDesktopPing(target)
+                    if (alive) {
+                        missCount = 0
+                        if (currentMode != "paired" || desktopBaseUrl != target) {
+                            activateTokenForDesktop(target)
+                            currentMode = "paired"
+                            desktopBaseUrl = target
+                            lastDesktopUrl = target
+                            ambientMeter.stop()
+                            standaloneVoice.stop()
+                            notifyModeToWebView()
+                            ensurePairedMicStreaming()
+                        }
+                    } else {
+                        missCount += 1
+                        if (currentMode == "paired" && desktopBaseUrl == target && missCount >= 2) {
+                            currentMode = "standalone"
+                            desktopBaseUrl = ""
+                            micStreamer.stop()
+                            notifyModeToWebView()
+                            syncStandaloneVoiceState()
+                        }
+                    }
+                } else {
+                    missCount = 0
+                }
+                try {
+                    Thread.sleep(5000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+        t.isDaemon = true
+        healthThread = t
+        t.start()
+    }
+
+    private fun stopManualHealthMonitor() {
+        healthThreadRunning = false
+        try {
+            healthThread?.interrupt()
+        } catch (_: Exception) {}
+        healthThread = null
     }
 
     private fun ensurePairedMicStreaming() {
-        if (currentMode != "paired" || desktopBaseUrl.isEmpty()) return
+        if (!pairedMicEnabled || currentMode != "paired" || desktopBaseUrl.isEmpty()) {
+            micStreamer.stop()
+            return
+        }
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (granted) {
@@ -247,20 +637,74 @@ class MainActivity : AppCompatActivity() {
             grantResults[0] == PackageManager.PERMISSION_GRANTED
         ) {
             ensurePairedMicStreaming()
+            syncStandaloneVoiceState()
         }
+    }
+
+    private fun ensureAudioPermissionForStandalone(): Boolean {
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted && !micPermissionRequested) {
+            micPermissionRequested = true
+            runOnUiThread {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                    REQ_RECORD_AUDIO,
+                )
+            }
+        }
+        return granted
+    }
+
+    private fun syncStandaloneVoiceState() {
+        val raw = lastStandaloneVoiceJson
+        val o = try {
+            if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        val shouldRun = currentMode == "standalone"
+        if (!shouldRun) {
+            standaloneVoice.stop()
+            return
+        }
+        val enabled = o.optBoolean("enabled", true)
+        if (enabled) ensureAudioPermissionForStandalone()
+        standaloneVoice.configure(
+            enabled = enabled,
+            wakeWordRaw = o.optString("wakeWord", "小橘"),
+            mode = o.optString("asrMode", "local"),
+            baseUrl = o.optString("asrBaseUrl", ""),
+            apiKey = o.optString("asrApiKey", ""),
+            model = o.optString("asrModel", ""),
+            shouldRunNow = true,
+        )
     }
 
     override fun onPause() {
         super.onPause()
+        stopManualHealthMonitor()
         discovery.stop()
         motionHelper.stop()
+        faceTracker.stop()
         MediaObserverService.setListener(null)
         ambientMeter.stop()
         micStreamer.stop()
+        standaloneVoice.stop()
+        standaloneSpeaker.stop()
+        if (::webView.isInitialized) webView.onPause()
     }
 
     override fun onDestroy() {
+        standaloneVoice.releaseResources()
+        standaloneSpeaker.shutdown()
         nativeBridge?.shutdown()
+        if (::webView.isInitialized) {
+            try { webView.removeJavascriptInterface("XiaoJuNative") } catch (_: Exception) {}
+            try { webView.stopLoading() } catch (_: Exception) {}
+            try { webView.destroy() } catch (_: Exception) {}
+        }
         super.onDestroy()
     }
 
@@ -273,10 +717,120 @@ class MainActivity : AppCompatActivity() {
             }
         }
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val cutout = insets.displayCutout
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val obj = JSONObject()
+                val rects = org.json.JSONArray()
+                if (cutout != null) {
+                    obj.put("safeLeft", cutout.safeInsetLeft / density)
+                    obj.put("safeTop", cutout.safeInsetTop / density)
+                    obj.put("safeRight", cutout.safeInsetRight / density)
+                    obj.put("safeBottom", cutout.safeInsetBottom / density)
+                    for (r in cutout.boundingRects) {
+                        val ro = JSONObject()
+                        ro.put("left", r.left / density)
+                        ro.put("top", r.top / density)
+                        ro.put("right", r.right / density)
+                        ro.put("bottom", r.bottom / density)
+                        rects.put(ro)
+                    }
+                } else {
+                    obj.put("safeLeft", 0)
+                    obj.put("safeTop", 0)
+                    obj.put("safeRight", 0)
+                    obj.put("safeBottom", 0)
+                }
+                obj.put("cutouts", rects)
+                val json = obj.toString()
+                nativeBridge?.updateDisplayCutout(json)
+                webView.post {
+                    webView.evaluateJavascript(
+                        "window.onDisplayCutoutUpdate&&window.onDisplayCutoutUpdate($json);",
+                        null
+                    )
+                }
+            }
+            insets
+        }
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun handleScannedPairingQr(raw: String) {
+        val prefs = getSharedPreferences("xiaoju_prefs", MODE_PRIVATE)
+        var parsedToken = ""
+        var parsedBaseUrl = ""
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            try {
+                val uri = Uri.parse(raw)
+                val tok = uri.getQueryParameter("token").orEmpty().trim()
+                if (tok.isNotEmpty()) parsedToken = tok
+                val scheme = uri.scheme ?: "http"
+                val auth = uri.encodedAuthority.orEmpty()
+                if (auth.isNotEmpty()) {
+                    parsedBaseUrl = "$scheme://$auth"
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            parsedToken = raw.replace(Regex("[\\s-]+"), "").trim()
+        }
+
+        if (parsedToken.isNotEmpty()) {
+            val tokTarget = parsedBaseUrl.ifEmpty { desktopBaseUrl.ifEmpty { manualDesktopUrl.ifEmpty { lastDesktopUrl } } }
+            saveTokenForDesktop(prefs, tokTarget, parsedToken)
+        }
+        if (parsedBaseUrl.isNotEmpty()) {
+            forceStandalone = false
+            manualDesktopUrl = parsedBaseUrl
+            lastDesktopUrl = parsedBaseUrl
+            desktopBaseUrl = parsedBaseUrl
+            currentMode = "paired"
+            prefs.edit()
+                .putString("manual_desktop_url", parsedBaseUrl)
+                .putString("last_desktop_url", parsedBaseUrl)
+                .apply()
+            ambientMeter.stop()
+            standaloneVoice.stop()
+            ensurePairedMicStreaming()
+        }
+
+        val tokEsc = JSONObject.quote(lanPairToken)
+        runOnUiThread {
+            if (lanPairToken.isNotEmpty()) {
+                webView.evaluateJavascript(
+                    "if(window.XiaoJuBridge&&typeof window.XiaoJuBridge.setLanToken==='function'){window.XiaoJuBridge.setLanToken($tokEsc);}",
+                    null
+                )
+            }
+            notifyModeToWebView()
+        }
+    }
+
+    private fun notifyDesktopAvailableToWebView(url: String) {
+        val uEsc = JSONObject.quote(url)
+        val js = "window.dispatchEvent(new CustomEvent('xiaoju:desktop-available',{detail:{url:$uEsc}}));"
+        runOnUiThread { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun notifyLanProbesToWebView(list: List<DesktopDiscovery.DiscoveredLanProbe>) {
+        val arr = org.json.JSONArray()
+        for (item in list) {
+            arr.put(
+                JSONObject()
+                    .put("name", item.name)
+                    .put("hostPort", item.hostPort)
+                    .put("ms", item.ms)
+            )
+        }
+        val js = "window.dispatchEvent(new CustomEvent('xiaoju:lan-probes',{detail:$arr}));"
+        runOnUiThread {
+            webView.evaluateJavascript(js, null)
+        }
     }
 
     private fun notifyModeToWebView() {

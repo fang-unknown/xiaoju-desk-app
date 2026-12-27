@@ -5,10 +5,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::{broadcast, Notify};
 use xiaoju_core::{
-    AgentBusyEntry, AgentBusyState, ApprovalDecision, ApprovalRequest, FocusModeState,
-    FollowupHint, ForegroundAppState, LastAgentTask, LiveBeat, MicActivityState, MusicState,
-    PeripheralEvent, PetEvent, PowerNetState, SensingConfig, SystemVolumeState, VoicePipelineState,
+    classify_approval_risk, ActiveDispatchTask, AgentBusyEntry, AgentBusyState, AmbientNotice,
+    ApprovalDecision, ApprovalRequest, CalendarNextState, ClipboardRelayState, DashboardCard,
+    DevContextState, DisplayEnvState, FocusModeState, FollowupHint, ForegroundAppState,
+    LastAgentTask, LiveBeat, MicActivityState, MusicState, PeripheralEvent, PetEvent,
+    PowerNetState, SensingConfig, SystemVolumeState, ThermalGpuState, UnreadBadgesState,
+    VoicePipelineState,
 };
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct PushedNodeSample {
+    pub id: String,
+    pub name: String,
+    pub cpu: u64,
+    pub mem: u64,
+    #[serde(default)]
+    pub mem_used: Option<f64>,
+    #[serde(default)]
+    pub mem_tot: Option<u64>,
+    #[serde(default)]
+    pub disk_pct: Option<u64>,
+    #[serde(default)]
+    pub free_gb: Option<u64>,
+    #[serde(default)]
+    pub cpu_temp: Option<i64>,
+    #[serde(default)]
+    pub net_rx_bps: Option<u64>,
+    #[serde(default)]
+    pub net_tx_bps: Option<u64>,
+    pub updated_at: f64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentLogEntry {
@@ -60,9 +86,11 @@ pub struct InnerState {
     pub sys_snapshot: serde_json::Value,
     pub agent_busy_apps: HashMap<String, AgentBusyEntry>,
     pub ai_quotas: serde_json::Value,
-    pub pending_approval: Option<ApprovalRequest>,
+    pub approval_queue: VecDeque<ApprovalRequest>,
     pub approval_decisions: HashMap<String, ApprovalDecision>,
+    pub dashboard_card: Option<DashboardCard>,
     pub followup_hint: FollowupHint,
+    pub active_dispatch: Option<ActiveDispatchTask>,
     pub last_task: Option<LastAgentTask>,
     pub voice_state: VoicePipelineState,
     pub latest_pet_event: Option<PetEvent>,
@@ -77,15 +105,55 @@ pub struct InnerState {
     pub focus_mode: FocusModeState,
     pub power_net: PowerNetState,
     pub peripherals: Vec<PeripheralEvent>,
+    pub thermal_gpu: ThermalGpuState,
+    pub unread_badges: UnreadBadgesState,
+    pub calendar_next: CalendarNextState,
+    pub dev_context: DevContextState,
+    pub clipboard_relay: Option<ClipboardRelayState>,
+    pub display_env: DisplayEnvState,
+    pub notice_cooldowns: HashMap<String, f64>,
     pub agent_logs: VecDeque<AgentLogEntry>,
     pub pomodoro: serde_json::Value,
     pub task_flash: Option<serde_json::Value>,
     pub theme_color: String,
     pub sensing: SensingConfig,
+    pub lan_auth_enabled: bool,
+    pub lan_pair_token: String,
+    pub pushed_nodes: HashMap<String, PushedNodeSample>,
+    pub voice_chat_history: VecDeque<(String, String, f64)>,
+    pub active_display_clients: HashMap<String, f64>,
+}
+
+fn last_task_path() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|h| h.join(".xiaoju-desk").join("last_task.json"))
+}
+
+fn load_persisted_last_task() -> Option<LastAgentTask> {
+    let path = last_task_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<LastAgentTask>(&raw).ok()
+}
+
+fn save_persisted_last_task(task: &LastAgentTask) {
+    #[cfg(test)]
+    {
+        let _ = task;
+        return;
+    }
+    #[cfg(not(test))]
+    if let Some(path) = last_task_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(task) {
+            let _ = std::fs::write(path, body);
+        }
+    }
 }
 
 impl Default for InnerState {
     fn default() -> Self {
+        let initial_cfg = crate::config::load_config();
         Self {
             present: true,
             idle_sec: 0.0,
@@ -98,9 +166,11 @@ impl Default for InnerState {
             sys_snapshot: serde_json::json!({
                 "netOk": true,
                 "svcOk": true,
-                "pve": { "configured": true, "ok": true, "cpu": 0, "mem": 0, "memUsed": 0, "memTot": 16 },
-                "hwPve": { "cpu_temp": 42, "nvme_temp": 38, "board_temp": 36, "cpu_ghz": 3.2, "load1": 0.0 },
-                "hwAi": { "cpu": 0, "cpu_temp": 42, "gpu_temp": 38, "mem_pct": 0, "mem_used": 0, "mem_tot": 16, "disk_pct": 0, "free_gb": 0, "net_rx_bps": 0, "net_tx_bps": 0 },
+                "local": { "name": "本机", "cpu": 0, "mem": 0, "memUsed": 0, "memTot": 16, "disk_pct": 0, "free_gb": 0, "load1": 0.0 },
+                "pve": { "configured": false, "ok": true, "cpu": 0, "mem": 0, "memUsed": 0, "memTot": 16 },
+                "hwPve": { "load1": 0.0 },
+                "hwAi": { "cpu": 0, "mem_pct": 0, "mem_used": 0, "mem_tot": 16, "disk_pct": 0, "free_gb": 0, "net_rx_bps": 0, "net_tx_bps": 0 },
+                "nodes": [],
                 "net": [{ "name": "本机", "ok": true, "ms": 1 }],
                 "nets": [{ "name": "本机", "ok": true, "ms": 1 }],
                 "services": [],
@@ -108,10 +178,12 @@ impl Default for InnerState {
             }),
             agent_busy_apps: HashMap::new(),
             ai_quotas: serde_json::json!({}),
-            pending_approval: None,
+            approval_queue: VecDeque::new(),
             approval_decisions: HashMap::new(),
+            dashboard_card: None,
             followup_hint: FollowupHint::default(),
-            last_task: None,
+            active_dispatch: None,
+            last_task: load_persisted_last_task(),
             voice_state: VoicePipelineState::default(),
             latest_pet_event: None,
             pending_camera_req: None,
@@ -125,11 +197,23 @@ impl Default for InnerState {
             focus_mode: FocusModeState::default(),
             power_net: PowerNetState::default(),
             peripherals: Vec::new(),
+            thermal_gpu: ThermalGpuState::default(),
+            unread_badges: UnreadBadgesState::default(),
+            calendar_next: CalendarNextState::default(),
+            dev_context: DevContextState::default(),
+            clipboard_relay: None,
+            display_env: DisplayEnvState::default(),
+            notice_cooldowns: HashMap::new(),
             agent_logs: VecDeque::with_capacity(20),
             pomodoro: serde_json::json!({ "active": false }),
             task_flash: None,
-            theme_color: crate::config::load_config().theme_color,
-            sensing: crate::config::load_config().sensing,
+            theme_color: initial_cfg.theme_color,
+            sensing: initial_cfg.sensing,
+            lan_auth_enabled: initial_cfg.lan_auth_enabled,
+            lan_pair_token: initial_cfg.lan_pair_token,
+            pushed_nodes: HashMap::new(),
+            voice_chat_history: VecDeque::with_capacity(10),
+            active_display_clients: HashMap::new(),
         }
     }
 }
@@ -144,6 +228,9 @@ pub struct AppState {
     pub camera_notify: Arc<Notify>,
     pub events_tx: broadcast::Sender<String>,
     pub mic_level_bits: Arc<AtomicU32>,
+    pub mic_level_ts_ms: Arc<AtomicU64>,
+    pub dispatch_cancel:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl AppState {
@@ -158,15 +245,30 @@ impl AppState {
             camera_notify: Arc::new(Notify::new()),
             events_tx,
             mic_level_bits: Arc::new(AtomicU32::new(0)),
+            mic_level_ts_ms: Arc::new(AtomicU64::new(0)),
+            dispatch_cancel: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     pub fn set_mic_level(&self, level: f32) {
         self.mic_level_bits
             .store(level.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.mic_level_ts_ms.store(now_ms, Ordering::Relaxed);
     }
 
     pub fn get_mic_level(&self) -> f32 {
+        let last_ms = self.mic_level_ts_ms.load(Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if last_ms == 0 || now_ms.saturating_sub(last_ms) > 650 {
+            return 0.0;
+        }
         f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed))
     }
 
@@ -194,8 +296,82 @@ impl AppState {
         let _ = self.events_tx.send(msg);
     }
 
+    pub fn touch_display_client(&self, key: String) {
+        if key.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.active_display_clients.insert(key, now);
+            if guard.active_display_clients.len() > 32 {
+                guard
+                    .active_display_clients
+                    .retain(|_, ts| (now - *ts) <= 12.0);
+            }
+        }
+    }
+
+    pub fn active_display_client_count(&self) -> usize {
+        let now = now_secs();
+        let polled = if let Ok(mut guard) = self.inner.write() {
+            guard
+                .active_display_clients
+                .retain(|_, ts| (now - *ts) <= 20.0);
+            guard.active_display_clients.len()
+        } else {
+            0
+        };
+        polled.max(self.events_tx.receiver_count())
+    }
+
+    pub fn get_lan_auth(&self) -> (bool, String) {
+        self.inner
+            .read()
+            .map(|g| (g.lan_auth_enabled, g.lan_pair_token.clone()))
+            .unwrap_or((false, String::new()))
+    }
+
+    pub fn set_lan_auth(&self, enabled: bool, token: String) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.lan_auth_enabled = enabled;
+            guard.lan_pair_token = token;
+        }
+    }
+
+    pub fn current_lan_ip(&self) -> String {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, String)>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            std::sync::Mutex::new((
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(30))
+                    .unwrap_or_else(std::time::Instant::now),
+                self.lan_ip.clone(),
+            ))
+        });
+        if let Ok(mut guard) = cache.lock() {
+            if guard.0.elapsed().as_secs() < 15 && !guard.1.is_empty() && guard.1 != "127.0.0.1" {
+                return guard.1.clone();
+            }
+            let fresh = local_ip_address::local_ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|_| self.lan_ip.clone());
+            guard.0 = std::time::Instant::now();
+            guard.1 = fresh.clone();
+            return fresh;
+        }
+        self.lan_ip.clone()
+    }
+
     pub fn lan_url(&self) -> String {
-        format!("{}://{}:{}", "http", self.lan_ip, self.port)
+        let ip = self.current_lan_ip();
+        let base = format!("{}://{}:{}", "http", ip, self.port);
+        let (enabled, token) = self.get_lan_auth();
+        if enabled && !token.trim().is_empty() {
+            format!("{}?token={}", base, token.trim())
+        } else {
+            base
+        }
     }
 
     pub fn local_url(&self) -> String {
@@ -248,6 +424,47 @@ impl AppState {
         );
     }
 
+    pub fn upsert_pushed_node(&self, sample: PushedNodeSample) {
+        const MAX_PUSHED_NODES: usize = 64;
+        const PUSHED_NODE_TTL_SECS: f64 = 600.0;
+        if let Ok(mut g) = self.inner.write() {
+            let now = now_secs();
+            g.pushed_nodes
+                .retain(|_, v| now - v.updated_at <= PUSHED_NODE_TTL_SECS);
+            if !g.pushed_nodes.contains_key(&sample.id) && g.pushed_nodes.len() >= MAX_PUSHED_NODES {
+                if let Some(oldest_key) = g
+                    .pushed_nodes
+                    .iter()
+                    .min_by(|a, b| {
+                        a.1.updated_at
+                            .partial_cmp(&b.1.updated_at)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    g.pushed_nodes.remove(&oldest_key);
+                }
+            }
+            g.pushed_nodes.insert(sample.id.clone(), sample);
+        }
+    }
+
+    pub fn remove_pushed_node(&self, id: &str) -> bool {
+        if let Ok(mut g) = self.inner.write() {
+            return g.pushed_nodes.remove(id).is_some();
+        }
+        false
+    }
+
+    pub fn get_pushed_nodes(&self) -> Vec<PushedNodeSample> {
+        if let Ok(g) = self.inner.read() {
+            let mut list: Vec<PushedNodeSample> = g.pushed_nodes.values().cloned().collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            return list;
+        }
+        Vec::new()
+    }
+
     pub fn set_sys_snapshot(&self, snap: serde_json::Value) {
         if let Ok(mut guard) = self.inner.write() {
             guard.sys_snapshot = snap;
@@ -261,16 +478,29 @@ impl AppState {
             .unwrap_or_else(|_| serde_json::json!({ "netOk": true, "svcOk": true, "alerts": [] }))
     }
 
-    pub fn update_presence(&self, present: bool, idle_sec: f64, sit_sec: f64) {
-        self.update_presence_full(present, idle_sec, sit_sec, idle_sec >= 600.0, 0.0, 0.0);
-    }
-
     pub fn set_music_state(&self, ms: MusicState) {
-        if let Ok(mut guard) = self.inner.write() {
+        let should_broadcast = if let Ok(mut guard) = self.inner.write() {
+            let prev = &guard.music_state;
+            let changed = prev.state != ms.state
+                || prev.title != ms.title
+                || prev.artist != ms.artist
+                || prev.album != ms.album
+                || prev.cover_id != ms.cover_id
+                || prev.has_cover != ms.has_cover
+                || prev.media_kind != ms.media_kind
+                || prev.video_platform != ms.video_platform
+                || (prev.duration - ms.duration).abs() >= 0.5
+                || prev.lyrics.len() != ms.lyrics.len()
+                || (ms.elapsed - prev.elapsed).abs() >= 1.5;
             guard.music_state = ms.clone();
-        }
-        if let Ok(v) = serde_json::to_value(&ms) {
-            self.broadcast("music", v);
+            changed
+        } else {
+            true
+        };
+        if should_broadcast {
+            if let Ok(v) = serde_json::to_value(&ms) {
+                self.broadcast("music", v);
+            }
         }
     }
 
@@ -308,6 +538,26 @@ impl AppState {
                 self.broadcast("mic_activity", v);
             }
         }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool, broadcast_event: bool) -> MicActivityState {
+        let updated = if let Ok(mut guard) = self.inner.write() {
+            guard.mic_activity.mic_muted = muted;
+            guard.mic_activity.ts = now_secs();
+            guard.mic_activity.clone()
+        } else {
+            MicActivityState {
+                mic_muted: muted,
+                ts: now_secs(),
+                ..Default::default()
+            }
+        };
+        if broadcast_event {
+            if let Ok(v) = serde_json::to_value(&updated) {
+                self.broadcast("mic_activity", v);
+            }
+        }
+        updated
     }
 
     pub fn get_mic_activity(&self) -> MicActivityState {
@@ -503,6 +753,9 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
+        if kind == "tool" {
+            crate::daily_report::record_tool_call(app);
+        }
         let entry = AgentLogEntry {
             id: AGENT_LOG_SEQ.fetch_add(1, Ordering::Relaxed),
             app: app.trim().to_lowercase(),
@@ -594,47 +847,234 @@ impl AppState {
         }
     }
 
-    pub fn push_approval(&self, req: ApprovalRequest) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.approval_decisions.remove(&req.id);
-            guard.pending_approval = Some(req.clone());
+    pub fn current_approval(&self) -> Option<ApprovalRequest> {
+        let now = now_secs();
+        let mut guard = self.inner.write().ok()?;
+        guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0);
+        let len = guard.approval_queue.len();
+        guard.approval_queue.front().cloned().map(|mut ap| {
+            ap.queue_len = len;
+            ap
+        })
+    }
+
+    pub fn push_approval(&self, mut req: ApprovalRequest) {
+        if req.risk.trim().is_empty() {
+            req.risk = classify_approval_risk(&req.tool, &req.summary);
         }
-        if let Ok(v) = serde_json::to_value(&req) {
-            self.broadcast("approval", v);
+        if req.ts <= 0.0 {
+            req.ts = now_secs();
+        }
+        let front_after = if let Ok(mut guard) = self.inner.write() {
+            let now = now_secs();
+            guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0 && ap.id != req.id);
+            guard.approval_decisions.remove(&req.id);
+            guard.approval_queue.push_back(req);
+            let len = guard.approval_queue.len();
+            guard.approval_queue.front().cloned().map(|mut ap| {
+                ap.queue_len = len;
+                ap
+            })
+        } else {
+            None
+        };
+        if let Some(ap) = front_after {
+            if let Ok(v) = serde_json::to_value(&ap) {
+                self.broadcast("approval", v);
+            }
         }
     }
 
     pub fn decide_approval(&self, id: &str, decision: &str) {
-        let dec = if decision == "allow" { "allow" } else { "deny" };
-        if let Ok(mut guard) = self.inner.write() {
+        let trimmed = decision.trim();
+        let dec = if trimmed.is_empty() { "deny" } else { trimmed };
+        let mut resolved_risk = String::new();
+        let next_front = if let Ok(mut guard) = self.inner.write() {
+            if let Some(pos) = guard.approval_queue.iter().position(|p| p.id == id) {
+                if let Some(removed) = guard.approval_queue.remove(pos) {
+                    resolved_risk = removed.risk;
+                }
+            }
+            let now = now_secs();
             guard.approval_decisions.insert(
                 id.to_string(),
                 ApprovalDecision {
                     status: "decided".into(),
                     decision: dec.into(),
-                    ts: now_secs(),
+                    ts: now,
                 },
             );
-            if guard
-                .pending_approval
-                .as_ref()
-                .map(|p| p.id == id)
-                .unwrap_or(false)
-            {
-                guard.pending_approval = None;
+            guard.approval_decisions.retain(|_, d| (now - d.ts) <= 600.0);
+            guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0);
+            let len = guard.approval_queue.len();
+            guard.approval_queue.front().cloned().map(|mut ap| {
+                ap.queue_len = len;
+                ap
+            })
+        } else {
+            None
+        };
+        crate::daily_report::record_approval(dec, &resolved_risk);
+        match next_front {
+            Some(ap) => {
+                if let Ok(v) = serde_json::to_value(&ap) {
+                    self.broadcast("approval", v);
+                }
+            }
+            None => {
+                self.broadcast("approval", serde_json::Value::Null);
             }
         }
-        self.broadcast("approval", serde_json::Value::Null);
         self.approval_notify.notify_waiters();
+    }
+
+    pub fn clear_all_approvals(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.approval_queue.clear();
+        }
+        self.broadcast("approval", serde_json::Value::Null);
+    }
+
+    pub fn set_dashboard_card(&self, card: Option<DashboardCard>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.dashboard_card = card.clone();
+        }
+        match card {
+            Some(c) => {
+                if let Ok(v) = serde_json::to_value(&c) {
+                    self.broadcast("dashboard_card", v);
+                }
+            }
+            None => {
+                self.broadcast("dashboard_card", serde_json::Value::Null);
+            }
+        }
+    }
+
+    pub fn get_dashboard_card(&self) -> Option<DashboardCard> {
+        let now = now_secs();
+        let mut guard = self.inner.write().ok()?;
+        if let Some(ref c) = guard.dashboard_card {
+            if (now - c.ts) > c.ttl.max(3.0) {
+                guard.dashboard_card = None;
+                return None;
+            }
+            return Some(c.clone());
+        }
+        None
     }
 
     pub fn set_last_task(&self, task: LastAgentTask) {
         if let Ok(mut guard) = self.inner.write() {
             guard.last_task = Some(task.clone());
         }
+        save_persisted_last_task(&task);
         if let Ok(v) = serde_json::to_value(&task) {
             self.broadcast("last_task", v);
         }
+    }
+
+    pub fn set_active_dispatch(&self, task: Option<ActiveDispatchTask>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.active_dispatch = task.clone();
+        }
+        match task {
+            Some(t) => {
+                if let Ok(v) = serde_json::to_value(&t) {
+                    self.broadcast("active_dispatch", v);
+                }
+            }
+            None => {
+                self.broadcast("active_dispatch", serde_json::Value::Null);
+            }
+        }
+    }
+
+    pub fn update_active_dispatch_progress(&self, id: &str, progress: String) {
+        let updated = if let Ok(mut guard) = self.inner.write() {
+            if let Some(ref mut cur) = guard.active_dispatch {
+                if cur.id == id {
+                    cur.progress = progress;
+                    cur.updated_at = now_secs();
+                    Some(cur.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(t) = updated {
+            if let Ok(v) = serde_json::to_value(&t) {
+                self.broadcast("active_dispatch", v);
+            }
+        }
+    }
+
+    pub fn clear_active_dispatch_if(&self, id: &str) {
+        let cleared = if let Ok(mut guard) = self.inner.write() {
+            if guard
+                .active_dispatch
+                .as_ref()
+                .map(|t| t.id == id)
+                .unwrap_or(false)
+            {
+                guard.active_dispatch = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared {
+            self.broadcast("active_dispatch", serde_json::Value::Null);
+        }
+    }
+
+    pub fn get_active_dispatch(&self) -> Option<ActiveDispatchTask> {
+        self.inner.read().ok().and_then(|g| g.active_dispatch.clone())
+    }
+
+    pub fn register_dispatch_cancel(&self, id: String, tx: tokio::sync::oneshot::Sender<()>) {
+        if let Ok(mut map) = self.dispatch_cancel.lock() {
+            map.insert(id, tx);
+        }
+    }
+
+    pub fn unregister_dispatch_cancel(&self, id: &str) {
+        if let Ok(mut map) = self.dispatch_cancel.lock() {
+            map.remove(id);
+        }
+    }
+
+    pub fn cancel_active_dispatch(&self, id: Option<&str>) -> bool {
+        let mut cancelled = false;
+        let target_id = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.get_active_dispatch().map(|t| t.id));
+        if let Ok(mut map) = self.dispatch_cancel.lock() {
+            if let Some(ref tid) = target_id {
+                if let Some(tx) = map.remove(tid) {
+                    let _ = tx.send(());
+                    cancelled = true;
+                }
+            } else {
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(());
+                    cancelled = true;
+                }
+            }
+        }
+        if let Some(ref tid) = target_id {
+            self.clear_active_dispatch_if(tid);
+        } else if cancelled {
+            self.set_active_dispatch(None);
+        }
+        cancelled
     }
 
     pub fn get_last_task(&self) -> Option<LastAgentTask> {
@@ -669,6 +1109,45 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    pub fn push_voice_turn(&self, user_text: &str, assistant_text: &str) {
+        let u = user_text.trim();
+        let a = assistant_text.trim();
+        if u.is_empty() || a.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        if let Ok(mut guard) = self.inner.write() {
+            guard.voice_chat_history.retain(|(_, _, ts)| (now - *ts) <= 180.0);
+            guard.voice_chat_history.push_back((
+                "user".into(),
+                u.chars().take(240).collect(),
+                now,
+            ));
+            guard.voice_chat_history.push_back((
+                "assistant".into(),
+                a.chars().take(240).collect(),
+                now,
+            ));
+            while guard.voice_chat_history.len() > 8 {
+                guard.voice_chat_history.pop_front();
+            }
+        }
+    }
+
+    pub fn recent_voice_history(&self) -> Vec<(String, String)> {
+        let now = now_secs();
+        self.inner
+            .read()
+            .map(|g| {
+                g.voice_chat_history
+                    .iter()
+                    .filter(|(_, _, ts)| (now - *ts) <= 180.0)
+                    .map(|(r, c, _)| (r.clone(), c.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn request_camera_frame(&self, req_id: &str, question: &str) {
         if let Ok(mut guard) = self.inner.write() {
             guard.pending_camera_req = Some(req_id.to_string());
@@ -686,5 +1165,151 @@ impl AppState {
             guard.pending_camera_req = None;
         }
         self.camera_notify.notify_waiters();
+    }
+
+    pub fn emit_ambient_notice(&self, notice: AmbientNotice) {
+        let now = if notice.ts > 0.0 { notice.ts } else { now_secs() };
+        if !notice.cooldown_key.is_empty() && notice.cooldown_sec > 0 {
+            if let Ok(mut guard) = self.inner.write() {
+                if let Some(&last_ts) = guard.notice_cooldowns.get(&notice.cooldown_key) {
+                    if (now - last_ts) < (notice.cooldown_sec as f64) {
+                        return;
+                    }
+                }
+                guard.notice_cooldowns.insert(notice.cooldown_key.clone(), now);
+                if guard.notice_cooldowns.len() > 128 {
+                    guard.notice_cooldowns.retain(|_, ts| (now - *ts) < 7200.0);
+                }
+            }
+        }
+        if let Ok(v) = serde_json::to_value(&notice) {
+            self.broadcast("ambient_notice", v);
+        }
+    }
+
+    pub fn set_thermal_gpu(&self, tg: ThermalGpuState, broadcast: bool) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.thermal_gpu = tg.clone();
+        }
+        if broadcast {
+            if let Ok(v) = serde_json::to_value(&tg) {
+                self.broadcast("thermal_gpu", v);
+            }
+        }
+    }
+
+    pub fn get_thermal_gpu(&self) -> ThermalGpuState {
+        self.inner
+            .read()
+            .map(|g| g.thermal_gpu.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_unread_badges(&self, ub: UnreadBadgesState, broadcast: bool) {
+        let changed = if let Ok(mut guard) = self.inner.write() {
+            let diff = guard.unread_badges.total != ub.total
+                || guard.unread_badges.items.len() != ub.items.len();
+            guard.unread_badges = ub.clone();
+            diff
+        } else {
+            false
+        };
+        if broadcast && changed {
+            if let Ok(v) = serde_json::to_value(&ub) {
+                self.broadcast("unread_badges", v);
+            }
+        }
+    }
+
+    pub fn get_unread_badges(&self) -> UnreadBadgesState {
+        self.inner
+            .read()
+            .map(|g| g.unread_badges.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_calendar_next(&self, cal: CalendarNextState, broadcast: bool) {
+        let changed = if let Ok(mut guard) = self.inner.write() {
+            let diff = guard.calendar_next.has_next != cal.has_next
+                || guard.calendar_next.title != cal.title
+                || guard.calendar_next.minutes_until != cal.minutes_until;
+            guard.calendar_next = cal.clone();
+            diff
+        } else {
+            false
+        };
+        if broadcast && changed {
+            if let Ok(v) = serde_json::to_value(&cal) {
+                self.broadcast("calendar_next", v);
+            }
+        }
+    }
+
+    pub fn get_calendar_next(&self) -> CalendarNextState {
+        self.inner
+            .read()
+            .map(|g| g.calendar_next.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_dev_context(&self, dev: DevContextState, broadcast: bool) {
+        let changed = if let Ok(mut guard) = self.inner.write() {
+            let diff = guard.dev_context.branch != dev.branch
+                || guard.dev_context.dirty_count != dev.dirty_count
+                || guard.dev_context.docker_running != dev.docker_running
+                || guard.dev_context.active_build != dev.active_build
+                || guard.dev_context.download_active != dev.download_active
+                || (dev.download_active && guard.dev_context.download_bps != dev.download_bps);
+            guard.dev_context = dev.clone();
+            diff
+        } else {
+            false
+        };
+        if broadcast && changed {
+            if let Ok(v) = serde_json::to_value(&dev) {
+                self.broadcast("dev_context", v);
+            }
+        }
+    }
+
+    pub fn get_dev_context(&self) -> DevContextState {
+        self.inner
+            .read()
+            .map(|g| g.dev_context.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_clipboard_relay(&self, cb: ClipboardRelayState) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clipboard_relay = Some(cb.clone());
+        }
+        if let Ok(v) = serde_json::to_value(&cb) {
+            self.broadcast("clipboard_relay", v);
+        }
+    }
+
+    pub fn get_clipboard_relay(&self) -> Option<ClipboardRelayState> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.clipboard_relay.clone())
+    }
+
+    pub fn set_display_env(&self, env: DisplayEnvState, broadcast: bool) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.display_env = env.clone();
+        }
+        if broadcast {
+            if let Ok(v) = serde_json::to_value(&env) {
+                self.broadcast("display_env", v);
+            }
+        }
+    }
+
+    pub fn get_display_env(&self) -> DisplayEnvState {
+        self.inner
+            .read()
+            .map(|g| g.display_env.clone())
+            .unwrap_or_default()
     }
 }
