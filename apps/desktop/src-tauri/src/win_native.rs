@@ -672,7 +672,12 @@ pub fn spawn_nowplaying_thread() {
                         .iter()
                         .find(|c| is_media_candidate_audio_active(c))
                         .map(|c| (c, true))
-                        .or_else(|| candidates.first().map(|c| (c, false)));
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .find(|c| !crate::media::is_browser_client(&c.client_name, &c.exe_name))
+                                .map(|c| (c, false))
+                        });
 
                     if let Some((cand, raw_active)) = picked {
                         let cur_key = format!("{}|{}|{}", cand.client_name, cand.artist, cand.title);

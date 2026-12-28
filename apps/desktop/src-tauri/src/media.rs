@@ -659,6 +659,39 @@ pub(crate) fn parse_win_desktop_media_window(
         return Some((client_name, "video", title, String::new()));
     }
 
+    // 3. Browser window playing a known video platform (e.g. Xiaohongshu / Douyin web videos
+    // that output audio without registering with Windows SMTC)
+    if is_browser_client(exe_lower, exe_lower) && detect_video_platform_from_text(&lower).is_some() {
+        let client_name = if exe_lower.contains("edge") {
+            "Microsoft Edge"
+        } else if exe_lower.contains("firefox") {
+            "Firefox"
+        } else if exe_lower.contains("brave") {
+            "Brave"
+        } else if exe_lower.contains("arc") {
+            "Arc"
+        } else {
+            "Google Chrome"
+        };
+        let mut title = trimmed.to_string();
+        for suf in [
+            " - Google Chrome",
+            " - Microsoft​ Edge",
+            " - Microsoft Edge",
+            " - Mozilla Firefox",
+            " - Brave",
+        ] {
+            if title.ends_with(suf) && title.len() > suf.len() {
+                title.truncate(title.len() - suf.len());
+                break;
+            }
+        }
+        let title = title.trim().to_string();
+        if !title.is_empty() {
+            return Some((client_name, "video", title, String::new()));
+        }
+    }
+
     None
 }
 
@@ -755,6 +788,21 @@ pub(crate) fn parse_macos_desktop_video_window(
         Some(("优酷", &[" - 优酷", "—优酷"], &["优酷", "优酷视频", "youku"]))
     } else if o.contains("douyin") || o.contains("抖音") {
         Some(("抖音", &[" - 抖音"], &["抖音", "douyin"]))
+    } else if is_browser_client(&o, &o) && detect_video_platform_from_text(&lower).is_some() {
+        let client_name = if o.contains("safari") {
+            "Safari"
+        } else if o.contains("arc") {
+            "Arc"
+        } else if o.contains("edge") {
+            "Microsoft Edge"
+        } else if o.contains("firefox") {
+            "Firefox"
+        } else if o.contains("brave") {
+            "Brave"
+        } else {
+            "Google Chrome"
+        };
+        return Some((client_name, trimmed.to_string()));
     } else {
         None
     };
@@ -788,10 +836,12 @@ pub(crate) fn parse_macos_desktop_video_window(
 }
 
 /// Query macOS CoreAudio per-process output status (`kAudioHardwarePropertyProcessObjectList` +
-/// `kAudioProcessPropertyIsRunningOutput`, macOS 14.2+). Returns active audio-outputting PIDs.
+/// `kAudioProcessPropertyIsRunningOutput`, macOS 14.2+). Returns active audio-outputting
+/// `(pid, bundle_id)` pairs so both direct players and helper-process browsers (e.g. Chrome Helper)
+/// can be matched accurately.
 #[cfg(target_os = "macos")]
-fn macos_active_output_pids() -> Option<Vec<i32>> {
-    use std::ffi::c_void;
+fn macos_active_output_processes() -> Option<Vec<(i32, String)>> {
+    use std::ffi::{c_char, c_void, CStr};
 
     #[repr(C)]
     struct AudioObjectPropertyAddress {
@@ -817,8 +867,19 @@ fn macos_active_output_pids() -> Option<Vec<i32>> {
             out_data: *mut c_void,
         ) -> i32;
     }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
 
     const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     let glob = u32::from_be_bytes(*b"glob");
     let addr_list = AudioObjectPropertyAddress {
         selector: u32::from_be_bytes(*b"prs#"),
@@ -865,8 +926,13 @@ fn macos_active_output_pids() -> Option<Vec<i32>> {
         scope: glob,
         element: 0,
     };
+    let addr_pbid = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"pbid"),
+        scope: glob,
+        element: 0,
+    };
 
-    let mut pids = Vec::new();
+    let mut out = Vec::new();
     for obj in obj_ids {
         let mut is_out: u32 = 0;
         let mut sz: u32 = std::mem::size_of::<u32>() as u32;
@@ -895,11 +961,42 @@ fn macos_active_output_pids() -> Option<Vec<i32>> {
                 &mut pid as *mut i32 as *mut c_void,
             )
         };
-        if pst == 0 && pid > 0 && pid != my_pid {
-            pids.push(pid);
+        if pst != 0 || pid <= 0 || pid == my_pid {
+            continue;
         }
+        let mut cf_str: *const c_void = std::ptr::null();
+        let mut bsz: u32 = std::mem::size_of::<*const c_void>() as u32;
+        let bst = unsafe {
+            AudioObjectGetPropertyData(
+                obj,
+                &addr_pbid,
+                0,
+                std::ptr::null(),
+                &mut bsz,
+                &mut cf_str as *mut *const c_void as *mut c_void,
+            )
+        };
+        let mut bundle = String::new();
+        if bst == 0 && !cf_str.is_null() {
+            let mut buf = [0i8; 256];
+            let ok = unsafe {
+                CFStringGetCString(
+                    cf_str,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            };
+            if ok {
+                bundle = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+                    .to_string_lossy()
+                    .to_string();
+            }
+            unsafe { CFRelease(cf_str) };
+        }
+        out.push((pid, bundle));
     }
-    Some(pids)
+    Some(out)
 }
 
 /// Fallback detector for macOS desktop video players (mpv, VLC, Movist, Elmedia, domestic video
@@ -1026,19 +1123,32 @@ fn macos_detect_desktop_video_fallback() -> Option<(String, String, String, bool
         return None;
     }
 
-    let active_pids = macos_active_output_pids();
-    if let Some(ref pids) = active_pids {
-        if let Some((_, client, title, wname)) =
-            candidates.iter().find(|(pid, _, _, _)| pids.contains(pid))
-        {
+    let active_procs = macos_active_output_processes();
+    if let Some(ref procs) = active_procs {
+        if let Some((_, client, title, wname)) = candidates.iter().find(|(pid, client, _, _)| {
+            procs.iter().any(|(ap, ab)| {
+                *ap == *pid
+                    || (is_browser_client(client, client)
+                        && browser_owner_matches_client(ab, client, client))
+            })
+        }) {
             return Some((client.clone(), title.clone(), wname.clone(), true));
         }
-        let (_, client, title, wname) = &candidates[0];
-        return Some((client.clone(), title.clone(), wname.clone(), false));
+        // Do not treat an idle/silent browser tab (e.g. reading Xiaohongshu text notes) as paused video
+        if let Some((_, client, title, wname)) =
+            candidates.iter().find(|(_, client, _, _)| !is_browser_client(client, client))
+        {
+            return Some((client.clone(), title.clone(), wname.clone(), false));
+        }
+        return None;
     }
 
-    let (_, client, title, wname) = &candidates[0];
-    Some((client.clone(), title.clone(), wname.clone(), false))
+    if let Some((_, client, title, wname)) =
+        candidates.iter().find(|(_, client, _, _)| !is_browser_client(client, client))
+    {
+        return Some((client.clone(), title.clone(), wname.clone(), false));
+    }
+    None
 }
 
 /// Classify currently playing media into `(media_kind, video_platform)`.
@@ -4825,7 +4935,19 @@ mod tests {
         assert_eq!(parse_macos_desktop_video_window("腾讯视频", "腾讯视频"), None);
         assert_eq!(
             parse_macos_desktop_video_window("Safari", "Anything - YouTube"),
+            Some(("Safari", "Anything - YouTube".into()))
+        );
+        assert_eq!(
+            parse_macos_desktop_video_window("Google Chrome", "桌面改造分享 - 小红书"),
+            Some(("Google Chrome", "桌面改造分享 - 小红书".into()))
+        );
+        assert_eq!(
+            parse_macos_desktop_video_window("Google Chrome", "GitHub - xiaoju-desk-app"),
             None
+        );
+        assert_eq!(
+            parse_win_desktop_media_window("chrome.exe", "桌面改造分享 - 小红书 - Google Chrome"),
+            Some(("Google Chrome", "video", "桌面改造分享 - 小红书".into(), String::new()))
         );
     }
 
