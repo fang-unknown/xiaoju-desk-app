@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $Repo = "fang-unknown/xiaoju-desk-app"
 $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
