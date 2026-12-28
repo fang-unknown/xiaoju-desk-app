@@ -2927,9 +2927,19 @@
             <span id="xj-mode-badge" class="xj-badge">独立模式</span>
             <button id="xj-btn-reconnect-desktop" class="xj-chip active" type="button" style="display:none;padding:3px 10px;font-size:11px;margin-left:4px;">一键连回桌面端</button>
             <button id="xj-btn-sync-desktop" class="xj-chip" type="button" style="display:none;padding:3px 10px;font-size:11px;">同步桌面端配置</button>
+            <button id="xj-btn-check-update" class="xj-chip" type="button" style="display:none;padding:3px 10px;font-size:11px;">检查更新</button>
             <button id="xj-btn-copy-diag" class="xj-chip" type="button" style="padding:3px 10px;font-size:11px;">复制诊断</button>
           </div>
           <button id="xj-btn-close" class="xj-close" type="button">✕</button>
+        </div>
+        <div id="xj-update-bar" style="display:none;padding:8px 14px;border-bottom:1px solid rgba(56,189,248,0.22);background:rgba(14,165,233,0.12);align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <div style="min-width:0;flex:1;">
+            <div id="xj-update-title" style="font-size:12px;font-weight:600;color:#e0f2fe;">检查更新中…</div>
+            <div id="xj-update-sub" style="font-size:11px;color:#94a3b8;margin-top:2px;"></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button id="xj-btn-install-update" class="xj-chip active" type="button" style="display:none;padding:4px 12px;font-size:11px;font-weight:600;">立即下载安装</button>
+          </div>
         </div>
         <div id="xj-desktop-picker" style="display:none;padding:8px 14px;border-bottom:1px solid rgba(255,255,255,0.08);background:rgba(10,132,255,0.08);">
           <div id="xj-desktop-picker-title" style="font-size:11px;color:#94a3b8;margin-bottom:6px;">可用桌面端，点击连接：</div>
@@ -3238,6 +3248,155 @@
       if (btn?.dataset.tab) setSheetTab(btn.dataset.tab);
     });
     document.getElementById('xj-btn-close')?.addEventListener('click', closeSheet);
+
+    // ===== Android Native In-App Update Check & Installer =====
+    (function initNativeUpdaterUi() {
+      const hasNativeUpdater = Boolean(window.XiaoJuNative && typeof window.XiaoJuNative.checkForUpdates === 'function');
+      const btnCheck = document.getElementById('xj-btn-check-update');
+      const bar = document.getElementById('xj-update-bar');
+      const titleEl = document.getElementById('xj-update-title');
+      const subEl = document.getElementById('xj-update-sub');
+      const btnInstall = document.getElementById('xj-btn-install-update');
+      if (!hasNativeUpdater || !btnCheck || !bar) return;
+
+      btnCheck.style.display = '';
+      let latestDownloadUrl = '';
+      let latestVer = '';
+      let currentVer = '';
+      try {
+        currentVer = String(window.XiaoJuNative.getAppVersion?.() || '');
+      } catch (_) {}
+      if (currentVer) {
+        btnCheck.textContent = `v${currentVer} · 更新`;
+      }
+
+      const setTriggerDot = (show) => {
+        if (!triggerBtn) return;
+        triggerBtn.style.boxShadow = show
+          ? '0 0 0 2px rgba(56,189,248,0.85), 0 0 12px rgba(56,189,248,0.65)'
+          : '';
+      };
+
+      const renderUpdateInfo = (info, fromManual = false) => {
+        if (!info || typeof info !== 'object') return;
+        const cur = String(info.current_ver || currentVer || '');
+        const lat = String(info.latest_ver || cur || '');
+        const hasUpd = Boolean(info.has_update);
+        const dlUrl = String(info.download_url || info.release_url || '').trim();
+        const err = info.error ? String(info.error) : '';
+        currentVer = cur || currentVer;
+        latestVer = lat;
+        latestDownloadUrl = dlUrl;
+        btnCheck.disabled = false;
+
+        if (hasUpd) {
+          btnCheck.textContent = `发现 v${lat}`;
+          btnCheck.classList.add('active');
+          setTriggerDot(true);
+          bar.style.display = 'flex';
+          titleEl.textContent = `发现新版本 v${lat}（当前 v${cur}）`;
+          subEl.style.color = '#94a3b8';
+          subEl.textContent = '支持国内镜像加速下载，下载后自动调起系统安装器覆盖升级';
+          if (dlUrl && typeof window.XiaoJuNative?.downloadAndInstallUpdate === 'function') {
+            btnInstall.style.display = '';
+            btnInstall.disabled = false;
+            btnInstall.textContent = '立即下载安装';
+          } else {
+            btnInstall.style.display = 'none';
+          }
+        } else {
+          btnCheck.textContent = cur ? `v${cur} · 更新` : '检查更新';
+          btnCheck.classList.remove('active');
+          setTriggerDot(false);
+          btnInstall.style.display = 'none';
+          if (fromManual) {
+            bar.style.display = 'flex';
+            if (err) {
+              titleEl.textContent = '检查更新失败';
+              subEl.style.color = '#f87171';
+              subEl.textContent = err;
+            } else {
+              titleEl.textContent = `已是最新版本 v${cur}`;
+              subEl.style.color = '#86efac';
+              subEl.textContent = '当前已是最新发行版';
+            }
+          }
+        }
+      };
+
+      let awaitingManual = false;
+      btnCheck.addEventListener('click', () => {
+        awaitingManual = true;
+        btnCheck.disabled = true;
+        btnCheck.textContent = '检查中…';
+        bar.style.display = 'flex';
+        titleEl.textContent = '正在检查最新版本…';
+        subEl.style.color = '#94a3b8';
+        subEl.textContent = '';
+        btnInstall.style.display = 'none';
+        try { window.XiaoJuNative.checkForUpdates(); } catch (_) {}
+      });
+
+      btnInstall?.addEventListener('click', () => {
+        if (!latestDownloadUrl) return;
+        btnInstall.disabled = true;
+        btnInstall.textContent = '准备下载…';
+        subEl.style.color = '#94a3b8';
+        subEl.textContent = '正在连接下载源…';
+        try {
+          window.XiaoJuNative.downloadAndInstallUpdate(latestDownloadUrl);
+        } catch (e) {
+          btnInstall.disabled = false;
+          btnInstall.textContent = '重试下载';
+          subEl.style.color = '#f87171';
+          subEl.textContent = String(e?.message || '启动下载失败');
+        }
+      });
+
+      window.addEventListener('xiaoju-update', (ev) => {
+        const wasManual = awaitingManual;
+        awaitingManual = false;
+        renderUpdateInfo(ev?.detail, wasManual);
+      });
+
+      window.addEventListener('xiaoju-update-progress', (ev) => {
+        const d = ev?.detail || {};
+        const st = String(d.state || '');
+        const pct = Number(d.pct) || 0;
+        const msg = String(d.message || '');
+        bar.style.display = 'flex';
+        if (st === 'downloading') {
+          btnInstall.style.display = '';
+          btnInstall.disabled = true;
+          btnInstall.textContent = pct > 0 ? `下载中 ${pct}%` : '下载中…';
+          subEl.style.color = '#7dd3fc';
+          subEl.textContent = msg;
+        } else if (st === 'installing') {
+          btnInstall.style.display = '';
+          btnInstall.disabled = false;
+          btnInstall.textContent = '重新调起安装';
+          subEl.style.color = '#86efac';
+          subEl.textContent = msg || '请在系统安装界面点击“安装”完成升级';
+        } else if (st === 'need_permission') {
+          btnInstall.style.display = '';
+          btnInstall.disabled = false;
+          btnInstall.textContent = '已授权，继续安装';
+          subEl.style.color = '#fbbf24';
+          subEl.textContent = msg || '请先允许“安装未知应用”权限';
+        } else if (st === 'error') {
+          btnInstall.style.display = '';
+          btnInstall.disabled = false;
+          btnInstall.textContent = '重试下载';
+          subEl.style.color = '#f87171';
+          subEl.textContent = msg || '下载失败，请重试';
+        }
+      });
+
+      try {
+        const cached = window.XiaoJuNative.getUpdateStatus?.();
+        if (cached) renderUpdateInfo(JSON.parse(cached), false);
+      } catch (_) {}
+    })();
     document.getElementById('xj-btn-copy-diag')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       const orig = btn.textContent;

@@ -74,6 +74,7 @@ class XiaoJuNativeBridge(
     private val onGetWeather: ((String) -> String)? = null,
     private val telemetry: TelemetryClient? = null,
     private val onUpdateResult: ((String) -> Unit)? = null,
+    private val onUpdateProgress: ((String) -> Unit)? = null,
 ) {
     private var tts: TextToSpeech? = null
     private var petPlayer: android.media.MediaPlayer? = null
@@ -378,6 +379,16 @@ class XiaoJuNativeBridge(
 
     @JavascriptInterface
     fun getUpdateStatus(): String = telemetry?.getCachedUpdateJson().orEmpty()
+
+    @JavascriptInterface
+    fun getAppVersion(): String = telemetry?.getAppVersion() ?: BuildConfig.VERSION_NAME
+
+    @JavascriptInterface
+    fun downloadAndInstallUpdate(url: String): Boolean {
+        return telemetry?.downloadAndInstallApkAsync(url) { progressJson ->
+            onUpdateProgress?.invoke(progressJson)
+        } ?: false
+    }
 
     @JavascriptInterface
     fun setManualDesktopUrl(url: String) {

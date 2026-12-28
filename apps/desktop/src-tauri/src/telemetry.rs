@@ -110,133 +110,261 @@ fn ensure_install_id() -> String {
     id
 }
 
+const GITHUB_RELEASES_LATEST_API: &str =
+    "https://api.github.com/repos/fang-unknown/xiaoju-desk-app/releases/latest";
+const GH_PROXY_PREFIX: &str = "https://gh-proxy.com/";
+
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let a = parse(latest);
+    let b = parse(current);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let va = *a.get(i).unwrap_or(&0);
+        let vb = *b.get(i).unwrap_or(&0);
+        if va != vb {
+            return va > vb;
+        }
+    }
+    false
+}
+
+fn pick_github_desktop_asset(assets: &[serde_json::Value]) -> Option<String> {
+    let urls: Vec<(String, String)> = assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name")?.as_str()?.to_ascii_lowercase();
+            let url = a.get("browser_download_url")?.as_str()?.to_string();
+            Some((name, url))
+        })
+        .collect();
+
+    #[cfg(target_os = "macos")]
+    {
+        let arch = std::env::consts::ARCH;
+        let is_arm = arch == "aarch64";
+        if let Some((_, u)) = urls.iter().find(|(n, _)| {
+            n.ends_with(".dmg")
+                && if is_arm {
+                    n.contains("aarch64") || n.contains("arm64")
+                } else {
+                    n.contains("x64") || n.contains("x86_64")
+                }
+        }) {
+            return Some(u.clone());
+        }
+        return urls
+            .iter()
+            .find(|(n, _)| n.ends_with(".dmg"))
+            .map(|(_, u)| u.clone());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((_, u)) = urls
+            .iter()
+            .find(|(n, _)| n.ends_with("setup.exe") || n.ends_with(".exe"))
+        {
+            return Some(u.clone());
+        }
+        return urls
+            .iter()
+            .find(|(n, _)| n.ends_with(".msi"))
+            .map(|(_, u)| u.clone());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = urls;
+        None
+    }
+}
+
+async fn check_github_latest_release(cur: &str) -> Result<UpdateCheckResult, String> {
+    let resp = crate::http_client::client()
+        .get(GITHUB_RELEASES_LATEST_API)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "xiaoju-desk-updater")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| format!("GitHub 更新检查失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub 更新检查返回 HTTP {}", resp.status()));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("GitHub 响应解析失败: {}", e))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(cur)
+        .trim();
+    let latest_ver = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(&latest_ver, cur);
+    let assets = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    let download_url = pick_github_desktop_asset(assets).unwrap_or_default();
+    let release_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/fang-unknown/xiaoju-desk-app/releases")
+        .to_string();
+    let changelog = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect::<String>();
+    Ok(UpdateCheckResult {
+        current_ver: cur.to_string(),
+        latest_ver,
+        has_update,
+        force_update: false,
+        download_url,
+        release_url,
+        changelog,
+        checked_at: now_secs(),
+        error: None,
+    })
+}
+
 /// Perform update check (and optional anonymous install heartbeat if enabled).
-/// - `manual == false`: background auto-check (skips if disabled, DNT=1, or already pinged today).
+/// - `manual == false`: background auto-check (heartbeat capped to once per UTC day; GitHub release check runs once per launch).
 /// - `manual == true`: user clicked "检查更新" (always checks; omits `install_id` if telemetry disabled).
+/// Falls back to GitHub Releases when no custom endpoint is configured or when the custom
+/// endpoint has not yet synced the latest GitHub release.
 pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
     let cur = current_app_version().to_string();
     let cfg = config::load_config();
     let telemetry_allowed = cfg.telemetry.enabled && !is_do_not_track();
-
-    let Some(endpoint) = resolve_endpoint(&cfg.telemetry.endpoint) else {
-        let res = UpdateCheckResult {
-            current_ver: cur.clone(),
-            latest_ver: cur,
-            has_update: false,
-            force_update: false,
-            download_url: String::new(),
-            release_url: String::new(),
-            changelog: String::new(),
-            checked_at: now_secs(),
-            error: if manual {
-                Some("未配置更新检查地址（本地开发版默认关闭）".into())
-            } else {
-                None
-            },
-        };
-        if let Ok(mut g) = update_cache().write() {
-            *g = Some(res.clone());
-        }
-        return res;
-    };
-
+    let endpoint_opt = resolve_endpoint(&cfg.telemetry.endpoint);
     let today = utc_day_stamp();
-    if !manual {
-        if !telemetry_allowed || cfg.telemetry.last_ping_day == today {
-            return get_cached_update().unwrap_or(UpdateCheckResult {
-                current_ver: cur.clone(),
-                latest_ver: cur,
-                checked_at: now_secs(),
-                ..Default::default()
+
+    let mut endpoint_res: Option<Result<UpdateCheckResult, String>> = None;
+    if let Some(endpoint) = endpoint_opt {
+        let should_ping = manual || (telemetry_allowed && cfg.telemetry.last_ping_day != today);
+        if should_ping {
+            let install_id = if telemetry_allowed {
+                ensure_install_id()
+            } else {
+                String::new()
+            };
+            let payload = serde_json::json!({
+                "install_id": install_id,
+                "platform": current_platform(),
+                "arch": std::env::consts::ARCH,
+                "app_ver": cur,
+                "os_ver": std::env::consts::OS,
             });
-        }
-    }
+            let r = async {
+                let resp = crate::http_client::client()
+                    .post(&endpoint)
+                    .timeout(Duration::from_secs(6))
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| format!("网络请求失败: {}", e))?;
+                if !resp.status().is_success() {
+                    return Err(format!("更新检查返回 HTTP {}", resp.status()));
+                }
+                let val: serde_json::Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("响应解析失败: {}", e))?;
+                let latest_ver = val
+                    .get("latest_ver")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&cur)
+                    .trim_start_matches(['v', 'V'])
+                    .to_string();
+                let has_update = val
+                    .get("has_update")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| is_newer_version(&latest_ver, &cur));
+                Ok(UpdateCheckResult {
+                    current_ver: cur.clone(),
+                    latest_ver,
+                    has_update,
+                    force_update: val
+                        .get("force_update")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    download_url: val
+                        .get("download_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    release_url: val
+                        .get("release_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    changelog: val
+                        .get("changelog")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    checked_at: now_secs(),
+                    error: None,
+                })
+            }
+            .await;
 
-    let install_id = if telemetry_allowed {
-        ensure_install_id()
-    } else {
-        String::new()
-    };
-
-    let payload = serde_json::json!({
-        "install_id": install_id,
-        "platform": current_platform(),
-        "arch": std::env::consts::ARCH,
-        "app_ver": cur,
-        "os_ver": std::env::consts::OS,
-    });
-    let result = async {
-        let resp = crate::http_client::client()
-            .post(&endpoint)
-            .timeout(Duration::from_secs(6))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("网络请求失败: {}", e))?;
-        if !resp.status().is_success() {
-            return Err(format!("更新检查返回 HTTP {}", resp.status()));
-        }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("响应解析失败: {}", e))?;
-        Ok(UpdateCheckResult {
-            current_ver: cur.clone(),
-            latest_ver: val
-                .get("latest_ver")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&cur)
-                .to_string(),
-            has_update: val
-                .get("has_update")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            force_update: val
-                .get("force_update")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            download_url: val
-                .get("download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            release_url: val
-                .get("release_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            changelog: val
-                .get("changelog")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            checked_at: now_secs(),
-            error: None,
-        })
-    }
-    .await;
-
-    let final_res = match result {
-        Ok(r) => {
-            if telemetry_allowed {
+            if r.is_ok() && telemetry_allowed {
                 let mut latest_cfg = config::load_config();
                 if latest_cfg.telemetry.last_ping_day != today {
                     latest_cfg.telemetry.last_ping_day = today;
                     let _ = config::save_config(&latest_cfg);
                 }
             }
-            r
+            endpoint_res = Some(r);
         }
-        Err(msg) => UpdateCheckResult {
-            current_ver: cur.clone(),
-            latest_ver: cur,
-            has_update: false,
-            force_update: false,
-            download_url: String::new(),
-            release_url: String::new(),
-            changelog: String::new(),
-            checked_at: now_secs(),
-            error: Some(msg),
+    }
+
+    let final_res = match endpoint_res {
+        Some(Ok(r)) if r.has_update && !r.download_url.is_empty() => r,
+        other => match check_github_latest_release(&cur).await {
+            Ok(gh) => gh,
+            Err(gh_err) => match other {
+                Some(Ok(r)) => r,
+                Some(Err(ep_err)) => UpdateCheckResult {
+                    current_ver: cur.clone(),
+                    latest_ver: cur,
+                    has_update: false,
+                    force_update: false,
+                    download_url: String::new(),
+                    release_url: String::new(),
+                    changelog: String::new(),
+                    checked_at: now_secs(),
+                    error: if manual { Some(format!("{}；{}", ep_err, gh_err)) } else { None },
+                },
+                None => UpdateCheckResult {
+                    current_ver: cur.clone(),
+                    latest_ver: cur,
+                    has_update: false,
+                    force_update: false,
+                    download_url: String::new(),
+                    release_url: String::new(),
+                    changelog: String::new(),
+                    checked_at: now_secs(),
+                    error: if manual { Some(gh_err) } else { None },
+                },
+            },
         },
     };
 
@@ -271,6 +399,11 @@ pub fn is_allowed_update_url(url: &str, cfg_endpoint: &str) -> bool {
                 | "release-assets.githubusercontent.com"
                 | "github-releases.githubusercontent.com"
         ) {
+            return true;
+        }
+        if host_lc == "gh-proxy.com"
+            && url.starts_with("https://gh-proxy.com/https://github.com/fang-unknown/xiaoju-desk-app/")
+        {
             return true;
         }
         if let Some(ep) = resolve_endpoint(cfg_endpoint) {
@@ -334,16 +467,43 @@ pub async fn download_and_install_update(
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let installer_path = tmp_dir.join(format!("XiaoJuDesk-update.{}", ext));
 
-    let mut resp = crate::http_client::client()
-        .get(&url)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .await
-        .map_err(|e| format!("下载安装包失败: {}", e))?;
-    if !resp.status().is_success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(format!("下载返回 HTTP {}", resp.status()));
+    // For GitHub release URLs, prefer CN-accessible gh-proxy.com mirror first, then direct GitHub
+    let candidate_urls: Vec<String> = if url.starts_with("https://github.com/fang-unknown/xiaoju-desk-app/") {
+        vec![format!("{}{}", GH_PROXY_PREFIX, url), url.clone()]
+    } else {
+        vec![url.clone()]
+    };
+
+    let mut last_err = String::new();
+    let mut resp_opt = None;
+    for cand in &candidate_urls {
+        match crate::http_client::client()
+            .get(cand)
+            .header("User-Agent", "xiaoju-desk-updater")
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_err = format!("下载返回 HTTP {}", r.status());
+            }
+            Err(e) => {
+                last_err = format!("下载安装包失败: {}", e);
+            }
+        }
     }
+    let Some(mut resp) = resp_opt else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(if last_err.is_empty() {
+            "下载安装包失败".into()
+        } else {
+            last_err
+        });
+    };
 
     {
         use std::io::Write;

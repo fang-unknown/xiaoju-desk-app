@@ -406,6 +406,7 @@ class MainActivity : AppCompatActivity() {
             onGetWeather = { city -> mcpClient.getWeather(city) },
             telemetry = telemetry,
             onUpdateResult = { json -> notifyUpdateToWebView(json) },
+            onUpdateProgress = { json -> notifyUpdateProgressToWebView(json) },
         )
         nativeBridge = bridge
         webView.addJavascriptInterface(bridge, "XiaoJuNative")
@@ -512,7 +513,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         telemetry.checkForUpdatesAsync(manual = false) { json ->
-            notifyUpdateToWebView(json)
+            notifyUpdateToWebView(json, showToastIfAvailable = true)
         }
     }
 
@@ -545,10 +546,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun notifyUpdateToWebView(json: String) {
+    private fun notifyUpdateToWebView(json: String, showToastIfAvailable: Boolean = false) {
         if (json.isBlank()) return
         val js = "window.dispatchEvent(new CustomEvent('xiaoju-update',{detail:$json}));"
-        runOnUiThread { webView.evaluateJavascript(js, null) }
+        runOnUiThread {
+            if (::webView.isInitialized) webView.evaluateJavascript(js, null)
+        }
+        if (showToastIfAvailable) {
+            try {
+                val obj = JSONObject(json)
+                if (obj.optBoolean("has_update", false)) {
+                    val ver = obj.optString("latest_ver", "").trim()
+                    if (ver.isNotEmpty()) {
+                        notifyConnectionToast("发现新版本 v$ver", "点右上角设置 → 立即下载安装")
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun notifyUpdateProgressToWebView(json: String) {
+        if (json.isBlank()) return
+        val js = "window.dispatchEvent(new CustomEvent('xiaoju-update-progress',{detail:$json}));"
+        runOnUiThread {
+            if (::webView.isInitialized) webView.evaluateJavascript(js, null)
+        }
     }
 
     override fun onResume() {
