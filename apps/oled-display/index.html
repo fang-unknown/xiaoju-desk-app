@@ -5626,7 +5626,7 @@ function spawnFireflies(t) {
 function tryCatchFirefly(x, y, now) {
   for (let i = fireflies.length - 1; i >= 0; i--) {
     const f = fireflies[i];
-    if (Math.hypot(x - f.x, y - f.y) <= 40) {
+    if (Math.hypot(x - f.x, y - f.y) <= 56) {
       fireflies.splice(i, 1);
       for (let k = 0; k < 10; k++) {
         const ang = (Math.PI * 2 * k) / 10 + (Math.random() - 0.5) * 0.4;
@@ -6060,13 +6060,15 @@ function drawEyesLockscreen(t, alpha) {
     ? desktopInt.nodImpulse * 6.5 * Math.min(1, typingIntensity + 0.35)
     : 0;
 
+  const canKeepFirefly = !away && !poked && !protesting && !approvalActive && !pomoActive
+    && !workingBusy && !fgFocused && !holidayOverlay.active && !eyeMouse.active;
   const canIdleForFirefly = (forceFirefly && !away && !poked && !protesting && !approvalActive && !pomoActive)
     || (canIdleForMouse && !eyeMouse.active);
   if (canIdleForFirefly) {
     if (fireflies.length === 0 && t >= nextFireflyAt && (forceFirefly || (t - eyeIdleSince) >= 24000)) {
       spawnFireflies(t);
     }
-  } else if (fireflies.length > 0) {
+  } else if (!canKeepFirefly && fireflies.length > 0) {
     fireflies.length = 0;
   }
   let targetFirefly = null;
