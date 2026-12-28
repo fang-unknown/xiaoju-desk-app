@@ -33,7 +33,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 local-ip-address = "0.6"
 dirs = "5"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "multipart", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "multipart", "blocking", "stream"] }
 cpal = "0.15"
 rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3"] }
 pinyin = "0.10"

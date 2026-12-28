@@ -159,9 +159,10 @@ class StandaloneVoiceEngine(
                     )
                 }
                 if (useCnMirror) {
+                    val msRepo = "fengge2024/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
                     sources.add(
-                        "https://hf-mirror.com/$HF_REPO/resolve/main/tokens.txt" to
-                            "https://hf-mirror.com/$HF_REPO/resolve/main/model.int8.onnx",
+                        "https://modelscope.cn/models/$msRepo/resolve/master/tokens.txt" to
+                            "https://modelscope.cn/models/$msRepo/resolve/master/model.int8.onnx",
                     )
                 }
                 sources.add(
