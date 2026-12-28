@@ -94,11 +94,21 @@ class MainActivity : AppCompatActivity() {
         ed.apply()
     }
 
+    private fun normalizeDesktopUrl(raw: String): String {
+        val s = raw.trim().trimEnd('/')
+        if (s.isEmpty()) return ""
+        return if (s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)) {
+            s
+        } else {
+            "http://$s"
+        }
+    }
+
     private fun activateTokenForDesktop(url: String) {
-        val cleanUrl = url.trim().trimEnd('/')
+        val cleanUrl = normalizeDesktopUrl(url)
         if (cleanUrl.isEmpty()) return
         val saved = lanPairTokenMap[cleanUrl]
-        if (!saved.isNullOrEmpty() && saved != lanPairToken) {
+        if (!saved.isNullOrEmpty()) {
             lanPairToken = saved
             val tokEsc = JSONObject.quote(saved)
             runOnUiThread {
@@ -320,7 +330,7 @@ class MainActivity : AppCompatActivity() {
             },
             onDeleteOfflineAsr = { standaloneVoice.deleteOfflineAsrModel() },
             onSetManualDesktopUrl = { raw ->
-                val clean = raw.trim().trimEnd('/')
+                val clean = normalizeDesktopUrl(raw)
                 manualDesktopUrl = clean
                 prefs.edit().putString("manual_desktop_url", clean).apply()
                 if (clean.isNotEmpty()) {
