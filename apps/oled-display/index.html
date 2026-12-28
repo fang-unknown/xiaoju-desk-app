@@ -9088,7 +9088,7 @@ function drawDashboardCardOverlay(t) {
   ctx.restore();
 }
 
-function drawNodeAlertOverlay(t) {
+function drawNodeAlertOverlay(t, showSteam = false) {
   const curList = Array.isArray(D.alerts) ? D.alerts : [];
   const curSig = curList.join('|');
   const dismissed = dismissedAlertSig && curSig === dismissedAlertSig;
@@ -9107,15 +9107,17 @@ function drawNodeAlertOverlay(t) {
 
   const pulse = 0.72 + 0.28 * Math.sin(t * 0.008);
   ctx.save();
-  // 冒烟小蒸汽（猫眼上方轻微飘动）
-  for (let i = 0; i < 3; i++) {
-    const phase = ((t * 0.0009 + i * 0.33) % 1);
-    const sx = W * 0.5 + (i - 1) * 34 + Math.sin(phase * 6 + i) * 6;
-    const sy = H * 0.22 - phase * 26;
-    ctx.fillStyle = `rgba(255, 110, 96, ${((1 - phase) * 0.42).toFixed(3)})`;
-    ctx.beginPath();
-    ctx.arc(sx, sy, 3.5 + phase * 4, 0, Math.PI * 2);
-    ctx.fill();
+  if (showSteam) {
+    // 冒烟小蒸汽（猫眼上方轻微飘动）
+    for (let i = 0; i < 3; i++) {
+      const phase = ((t * 0.0009 + i * 0.33) % 1);
+      const sx = W * 0.5 + (i - 1) * 34 + Math.sin(phase * 6 + i) * 6;
+      const sy = H * 0.22 - phase * 26;
+      ctx.fillStyle = `rgba(255, 110, 96, ${((1 - phase) * 0.42).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3.5 + phase * 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   // 顶部紧凑告警胶囊（轻点即可关闭）
   ctx.font = '700 12px -apple-system, "PingFang SC", sans-serif';
@@ -9338,6 +9340,7 @@ function loop(t) {
   // 3b. 小橘子语音对话专属纯黑舞台（优先级高于喝水提醒，对话中绝不被打断）
   if (isVoiceStageActive(t)) {
     drawVoiceStage(t);
+    drawNodeAlertOverlay(t);
     finishFrame(true);
     return;
   }
@@ -9358,6 +9361,7 @@ function loop(t) {
   // 6. 会议 / 通话中录音棚 ON AIR 勿扰舞台
   if (isOnAirStageActive()) {
     drawOnAirStage(t);
+    drawNodeAlertOverlay(t);
     drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
     finishFrame(true);
@@ -9370,6 +9374,7 @@ function loop(t) {
   // 8a. 复古显像管（CRT）看视频陪伴舞台
   if (!pomoActiveNow && isVideoStageActive()) {
     drawCrtVideoStage(t);
+    drawNodeAlertOverlay(t);
     drawDictationPill(t);
     drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
@@ -9380,6 +9385,7 @@ function loop(t) {
   // 8b. 小橘子音乐播放专属纯黑 OLED 舞台
   if (!pomoActiveNow && isMusicStageActive()) {
     drawMusicStage(t);
+    drawNodeAlertOverlay(t);
     drawDictationPill(t);
     drawActiveDispatchPill(t);
     drawVolumeHudOverlay(t);
@@ -9405,7 +9411,7 @@ function loop(t) {
   }
   if (scene === 'eyes') {
     drawEyesLockscreen(t, 1);
-    drawNodeAlertOverlay(t);
+    drawNodeAlertOverlay(t, true);
     drawDashboardCardOverlay(t);
     drawActiveDispatchPill(t);
     if (!P.dashboard_card) drawFollowupPill();
@@ -9418,6 +9424,7 @@ function loop(t) {
     }
   } else if (scene === 'camp') {
     drawPixelCatCamp(t, 1);
+    drawNodeAlertOverlay(t);
     drawActiveDispatchPill(t);
     drawFollowupPill();
     if ((t - lastInteract) > IDLE_LOCK_MS) {

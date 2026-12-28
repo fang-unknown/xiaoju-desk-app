@@ -669,17 +669,27 @@ fn test_dashboard_card(state: State<AppState>) {
 #[tauri::command]
 fn test_node_alert(state: State<AppState>) {
     let now = now_secs();
+    let alerts = vec!["PVE-Home CPU 96%".to_string(), "NAS 磁盘 94%".to_string()];
     let mut snap = state.get_sys_snapshot();
-    snap["alerts"] = serde_json::json!(["PVE-Home CPU 96%", "NAS 磁盘 94%"]);
+    snap["alerts"] = serde_json::json!(alerts);
     state.set_sys_snapshot(snap);
     state.broadcast(
         "node_alert",
         serde_json::json!({
-            "alerts": ["PVE-Home CPU 96%", "NAS 磁盘 94%"],
+            "alerts": alerts,
             "newly_triggered": ["PVE-Home CPU 96%"],
             "ts": now
         }),
     );
+    let cfg = config::load_config();
+    if cfg.node_alerts.speak_on_alert {
+        let msg = "注意，节点告警测试：PVE-Home CPU 96%，NAS 磁盘 94%".to_string();
+        let vcfg = cfg.voice.clone();
+        let st_bg = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            voice::pipeline::speak_with_stage(&st_bg, &msg, &vcfg).await;
+        });
+    }
 }
 
 #[tauri::command]
