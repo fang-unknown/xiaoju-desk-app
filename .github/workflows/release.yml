@@ -52,10 +52,16 @@ jobs:
           tar -xjf /tmp/sherpa.tar.bz2 -C /tmp/sherpa-extract
           ROOT=$(find /tmp/sherpa-extract -maxdepth 1 -mindepth 1 -type d | head -n 1)
           cp -av "${ROOT}"/lib/*.dylib apps/desktop/src-tauri/libs/
+          ARCH=$([ "${{ matrix.rust_target }}" = "aarch64-apple-darwin" ] && echo "arm64" || echo "x86_64")
+          for f in apps/desktop/src-tauri/libs/*.dylib; do
+            if [ -f "$f" ] && [ ! -L "$f" ] && lipo -info "$f" 2>/dev/null | grep -q "Architectures in the fat file"; then
+              lipo -thin "$ARCH" "$f" -output "${f}.thin" && mv -f "${f}.thin" "$f"
+            fi
+          done
           if [ -f "${ROOT}/include/sherpa-onnx/c-api/c-api.h" ]; then
             cp -f "${ROOT}/include/sherpa-onnx/c-api/c-api.h" apps/desktop/src-tauri/native/sherpa/c-api.h
           fi
-          ls -la apps/desktop/src-tauri/libs/
+          ls -lh apps/desktop/src-tauri/libs/
 
       - name: Fetch sherpa-onnx native runtime & build hook helper (Windows)
         if: matrix.platform == 'windows-latest'
