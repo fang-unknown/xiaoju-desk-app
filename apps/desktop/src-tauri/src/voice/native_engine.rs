@@ -1176,7 +1176,7 @@ mod imp {
                     c_kws_dec.as_ptr(),
                     c_kws_join.as_ptr(),
                     c_kw_file.as_ptr(),
-                    2,
+                    1,
                     1.4,
                     0.30,
                 )

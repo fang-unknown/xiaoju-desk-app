@@ -24,6 +24,21 @@ fn is_noisy_cache_dir(name: &str) -> bool {
             | "blob_storage"
             | "Service Worker"
             | "WebStorage"
+            | "IndexedDB"
+            | "Local Storage"
+            | "Session Storage"
+            | "CachedExtensionVSIXs"
+            | "extensions"
+            | "Backups"
+            | "History"
+            | "steps"
+            | "chunks"
+            | "tasks"
+            | "messages"
+            | "browser_evidence"
+            | "scratch"
+            | ".user_uploaded"
+            | "tempmediaStorage"
     )
 }
 
@@ -37,9 +52,12 @@ fn newest_mtime_in(root: &Path, exts: &[&str], depth: usize) -> Option<(f64, Pat
         Err(_) => return None,
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(dname) = path.file_name().and_then(|n| n.to_str()) {
+        if ft.is_dir() {
+            if let Some(dname) = entry.file_name().to_str() {
                 if is_noisy_cache_dir(dname) {
                     continue;
                 }
@@ -49,7 +67,11 @@ fn newest_mtime_in(root: &Path, exts: &[&str], depth: usize) -> Option<(f64, Pat
                     best = Some(cand);
                 }
             }
-        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        } else if ft.is_file() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
             if !exts.is_empty() && !exts.iter().any(|e| name.ends_with(e)) {
                 continue;
             }
@@ -60,6 +82,37 @@ fn newest_mtime_in(root: &Path, exts: &[&str], depth: usize) -> Option<(f64, Pat
                         if best.as_ref().map(|b| ts > b.0).unwrap_or(true) {
                             best = Some((ts, path));
                         }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Fast O(N_conversations) lookup for Antigravity transcripts without descending into
+/// thousands of `.system_generated/steps/*` subdirectories.
+fn newest_antigravity_transcript(brain_root: &Path) -> Option<(f64, PathBuf)> {
+    let entries = fs::read_dir(brain_root).ok()?;
+    let mut best: Option<(f64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let cand = entry
+            .path()
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if let Ok(meta) = fs::metadata(&cand) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                    let ts = dur.as_secs_f64();
+                    if best.as_ref().map(|b| ts > b.0).unwrap_or(true) {
+                        best = Some((ts, cand));
                     }
                 }
             }
@@ -345,15 +398,37 @@ pub fn spawn_busy_watcher(state: AppState) {
 
         let mut offsets: HashMap<PathBuf, u64> = HashMap::new();
         let mut last_seen_mtime: HashMap<String, f64> = HashMap::new();
-        let mut interval = tokio::time::interval(Duration::from_millis(800));
+        let mut active_paths: HashMap<usize, PathBuf> = HashMap::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(1000));
         let mut tick_count: u64 = 0;
         let mut extra_agents = crate::agent_registry::get_discovered_agents_cached();
         loop {
             interval.tick().await;
             tick_count = tick_count.wrapping_add(1);
             let now = now_secs();
-            for (app, root, exts, depth) in &specs {
-                if let Some((mt, path)) = newest_mtime_in(root, exts, *depth) {
+            let do_rescan = tick_count == 1 || tick_count % 8 == 0;
+            for (idx, (app, root, exts, depth)) in specs.iter().enumerate() {
+                let hit = if do_rescan || !active_paths.contains_key(&idx) {
+                    let found = if *app == "antigravity" {
+                        newest_antigravity_transcript(root)
+                    } else {
+                        newest_mtime_in(root, exts, *depth)
+                    };
+                    if let Some((_, ref p)) = found {
+                        active_paths.insert(idx, p.clone());
+                    }
+                    found
+                } else if let Some(p) = active_paths.get(&idx) {
+                    fs::metadata(p)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs_f64(), p.clone()))
+                } else {
+                    None
+                };
+
+                if let Some((mt, path)) = hit {
                     let prev_mt = last_seen_mtime.get(*app).copied().unwrap_or(0.0);
                     let mtime_advanced = mt > prev_mt + 0.05;
                     if mtime_advanced {
@@ -362,7 +437,7 @@ pub fn spawn_busy_watcher(state: AppState) {
                     if mtime_advanced && (now - mt) <= 8.0 {
                         state.set_app_busy(app, true, 10.0);
                     }
-                    if *app != "gemini" {
+                    if *app != "gemini" && mtime_advanced {
                         let lines = tail_new_lines(&path, &mut offsets);
                         for ln in lines {
                             for (kind, msg) in parse_agent_jsonl_line(app, &ln) {
@@ -373,11 +448,11 @@ pub fn spawn_busy_watcher(state: AppState) {
                 }
             }
 
-            // Refresh discovered domestic/global agents periodically (~60s) and watch their activity (~1.6s)
-            if tick_count % 75 == 0 {
+            // Refresh discovered domestic/global agents periodically (~60s) and watch their activity (~6s)
+            if tick_count % 60 == 0 {
                 extra_agents = crate::agent_registry::get_discovered_agents_cached();
             }
-            if tick_count % 2 == 0 {
+            if tick_count % 6 == 0 {
                 for ag in &extra_agents {
                     // Core 4 already handled above with dedicated parsers
                     if matches!(
