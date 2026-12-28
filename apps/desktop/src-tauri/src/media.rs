@@ -527,22 +527,19 @@ fn classify_media(raw: &RawNowPlaying, art_dims: Option<(u32, u32)>) -> (&'stati
         return ("video", "video");
     }
 
-    let is_browser = is_browser_client(&raw.client_bundle, &raw.client_name);
-
-    if is_browser {
-        if let Some((w, h)) = art_dims {
-            if h > 0 {
-                let ratio = w as f64 / h as f64;
-                // 16:9 / 4:3 landscape or 9:16 portrait thumbnails -> video
-                if ratio >= 1.38 || ratio <= 0.75 {
-                    return ("video", "video");
-                }
+    if let Some((w, h)) = art_dims {
+        if h > 0 {
+            let ratio = w as f64 / h as f64;
+            // 16:9 / 4:3 landscape or 9:16 portrait thumbnails -> video
+            if ratio >= 1.38 || ratio <= 0.75 {
+                return ("video", "video");
             }
-        } else if raw.artist.trim().is_empty() && raw.album.trim().is_empty() {
-            // Browser playback with no artwork, no artist, no album and no web-music hint
-            // is an embedded/webpage video — never misclassify as music or fetch random album art.
-            return ("video", "video");
         }
+    } else if raw.artist.trim().is_empty() && raw.album.trim().is_empty() {
+        // Non-music-whitelist apps (browsers, Electron/IDE/Agent apps like Antigravity,
+        // chat apps like WeChat/Feishu) playing media with no artwork, no artist and no album
+        // are video/clip playback — never misclassify as music or fetch random album art.
+        return ("video", "video");
     }
 
     ("music", "")
