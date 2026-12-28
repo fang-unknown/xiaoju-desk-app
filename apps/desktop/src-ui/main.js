@@ -1909,7 +1909,11 @@ async function refreshPomodoro() {
     const r = await fetch(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, { cache: 'no-store' });
     const p = await r.json();
     if (p && p.active && p.ends_at) {
-      const rem = Math.max(0, Math.round(p.ends_at - Date.now() / 1000));
+      const dur = Math.max(1, Number(p.duration) || 1500);
+      const rawRem = typeof p.remaining_sec === 'number'
+        ? p.remaining_sec
+        : (p.ends_at - Date.now() / 1000);
+      const rem = Math.min(dur, Math.max(0, Math.floor(rawRem)));
       const mm = String(Math.floor(rem / 60)).padStart(2, '0');
       const ss = String(rem % 60).padStart(2, '0');
       el.textContent = `🍅 ${p.label || '专注'} · ${mm}:${ss}`;

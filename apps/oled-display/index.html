@@ -449,7 +449,7 @@ async function fetchStatus() {
     if (j.hw_nas && Object.keys(j.hw_nas).length) D.hwNas = j.hw_nas;
     if (j.hw_ai && Object.keys(j.hw_ai).length) D.hwAi = j.hw_ai;
     if (j.weather && j.weather.kind) D.weather = j.weather;
-    if (j.pomodoro) D.pomodoro = j.pomodoro;
+    if (j.pomodoro) window.setRemotePomodoro(j.pomodoro);
     if (j.daily_report) D.daily_report = j.daily_report;
     if (j.pet_bond && typeof window.onPetBondUpdate === 'function') window.onPetBondUpdate(j.pet_bond);
     if (j.task_flash) handleIncomingTaskFlash(j.task_flash);
@@ -4195,6 +4195,36 @@ function drawCrtVideoStage(t) {
   ctx.restore();
 }
 
+window.setRemotePomodoro = function (p) {
+  if (!p || !p.active) {
+    if (D.pomodoro && D.pomodoro.local) return;
+    D.pomodoro = { active: false };
+    return;
+  }
+  const dur = Math.max(1, Number(p.duration) || 1500);
+  const nowSec = Date.now() / 1000;
+  let rem;
+  if (typeof p.remaining_sec === 'number' && Number.isFinite(p.remaining_sec)) {
+    rem = p.remaining_sec;
+  } else if (typeof p.server_now === 'number' && Number.isFinite(p.server_now) && typeof p.ends_at === 'number') {
+    rem = p.ends_at - p.server_now;
+  } else if (typeof p.ends_at === 'number') {
+    rem = p.ends_at - nowSec;
+  } else {
+    rem = dur;
+  }
+  rem = Math.min(dur, Math.max(0, rem));
+  const localEndsAt = nowSec + rem;
+  D.pomodoro = {
+    ...p,
+    active: rem > 0,
+    duration: dur,
+    started_at: localEndsAt - dur,
+    ends_at: localEndsAt,
+    local: false,
+  };
+};
+
 function getActivePomo() {
   const p = D.pomodoro;
   if (p && p.active && p.ends_at > Date.now() / 1000) return p;
@@ -7358,8 +7388,9 @@ function getPhotorealMoonCanvas(mr, moonPhase) {
 
   // 番茄钟居中（13:12 原版拟物机械计时秒表 + 原版蓝光晕）+ 每隔5分钟猫眼探头偷看
   if (pomoActive) {
-    const rem = Math.max(0, pomo.ends_at - Date.now() / 1000);
-    const frac = Math.min(1, Math.max(0.01, 1 - rem / Math.max(1, pomo.duration || 1500)));
+    const dur = Math.max(1, pomo.duration || 1500);
+    const rem = Math.min(dur, Math.max(0, pomo.ends_at - Date.now() / 1000));
+    const frac = Math.min(1, Math.max(0.01, 1 - rem / dur));
     const { px: clkX, py: clkY, pr: dispPr, bezel: dispBezel, sc } = getPomoClockGeom(driftX, driftY);
     const pr = 44;
     const px = 0;

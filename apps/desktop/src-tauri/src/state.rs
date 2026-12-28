@@ -703,7 +703,9 @@ impl AppState {
                 "label": label,
                 "duration": duration_sec,
                 "started_at": now,
-                "ends_at": now + duration_sec as f64
+                "ends_at": now + duration_sec as f64,
+                "server_now": now,
+                "remaining_sec": duration_sec as f64
             })
         } else {
             serde_json::json!({ "active": false })
@@ -715,10 +717,26 @@ impl AppState {
     }
 
     pub fn get_pomodoro(&self) -> serde_json::Value {
-        self.inner
+        let mut val = self
+            .inner
             .read()
             .map(|g| g.pomodoro.clone())
-            .unwrap_or_else(|_| serde_json::json!({ "active": false }))
+            .unwrap_or_else(|_| serde_json::json!({ "active": false }));
+        if val.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let now = now_secs();
+            let dur = val
+                .get("duration")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1500.0)
+                .max(1.0);
+            let ends = val.get("ends_at").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rem = (ends - now).clamp(0.0, dur);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("server_now".into(), serde_json::json!(now));
+                obj.insert("remaining_sec".into(), serde_json::json!(rem));
+            }
+        }
+        val
     }
 
     pub fn push_task_flash(&self, app: &str, title: &str, ok: bool, summary: &str) {

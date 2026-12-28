@@ -390,7 +390,11 @@
           } else if (msg.type === 'agent_log' && typeof window.pushAgentHudLog === 'function') {
             window.pushAgentHudLog(msg.data);
           } else if (msg.type === 'pomodoro' && typeof window.D === 'object') {
-            window.D.pomodoro = msg.data;
+            if (typeof window.setRemotePomodoro === 'function') {
+              window.setRemotePomodoro(msg.data);
+            } else {
+              window.D.pomodoro = msg.data;
+            }
           } else if (msg.type === 'theme_color' && typeof window.applyThemeColor === 'function') {
             window.applyThemeColor(msg.data?.color || msg.data);
           } else if (msg.type === 'sensing' && typeof window.onSensingUpdate === 'function') {
