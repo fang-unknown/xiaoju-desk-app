@@ -41,15 +41,32 @@ xiaoju-desk-app/
 
 ## 下载与安装
 
-可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows 安装版 / 便携 ZIP、macOS Apple Silicon / Intel DMG、Android APK）。
+### 一键命令安装 / 升级（推荐，免浏览器隔离弹窗）
 
-### macOS 首次打开说明
+- **macOS（自动识别 Apple Silicon / Intel）**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-macos.sh | bash
+  ```
+- **Windows（PowerShell）**：
+  ```powershell
+  irm https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-windows.ps1 | iex
+  ```
+- **Windows（CMD 命令提示符）**：
+  ```cmd
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-windows.ps1 | iex"
+  ```
 
-由于开源版本未使用 Apple 付费开发者证书公证，从浏览器下载的 `.dmg` 会被 macOS 自动打上隔离标记，首次打开可能提示 **「“XiaoJu Desk”已损坏，无法打开」**。将 `XiaoJu Desk.app` 拖入「应用程序」后，在终端执行以下一行命令去掉浏览器下载隔离标记即可正常打开：
+### 手动下载安装包
 
-```bash
-xattr -cr "/Applications/XiaoJu Desk.app"
-```
+也可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows `.msi` / `-setup.exe`、macOS Apple Silicon / Intel `.dmg`、Android `.apk`）。
+
+- **macOS 手动安装说明**：由于开源版本未使用 Apple 付费开发者证书公证，从浏览器下载的 `.dmg` 首次打开可能提示 **「“XiaoJu Desk”已损坏，无法打开」**。将 `XiaoJu Desk.app` 拖入「应用程序」后，在终端执行以下一行命令去掉浏览器下载隔离标记即可正常打开：
+  ```bash
+  xattr -cr "/Applications/XiaoJu Desk.app"
+  ```
+- **Windows 手动安装说明**：浏览器下载首次运行若出现 SmartScreen 蓝框提示，点击 **「更多信息」→「仍要运行」** 即可。
+
+> 装好客户端后，后续版本更新可直接在桌面端设置页点击 **「立即更新」**，由客户端后台下载并原地更新，不再触发浏览器隔离弹窗。
 
 ## 本地构建
 

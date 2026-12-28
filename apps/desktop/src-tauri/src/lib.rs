@@ -141,6 +141,14 @@ fn get_update_status() -> Option<UpdateCheckResult> {
 }
 
 #[tauri::command]
+async fn install_downloaded_update(
+    app: tauri::AppHandle,
+    download_url: String,
+) -> Result<String, String> {
+    telemetry::download_and_install_update(app, download_url).await
+}
+
+#[tauri::command]
 fn save_theme_color(state: State<AppState>, color: String, persist: Option<bool>) -> Result<String, String> {
     let norm = state.set_theme_color(&color);
     if persist.unwrap_or(true) {
@@ -833,6 +841,7 @@ pub fn run() {
             save_telemetry_enabled,
             check_for_updates,
             get_update_status,
+            install_downloaded_update,
             save_theme_color,
             save_sensing_config,
             get_mic_level,

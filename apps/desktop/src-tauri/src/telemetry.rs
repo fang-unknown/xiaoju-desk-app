@@ -161,6 +161,7 @@ pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
     let payload = serde_json::json!({
         "install_id": install_id,
         "platform": current_platform(),
+        "arch": std::env::consts::ARCH,
         "app_ver": cur,
         "os_ver": std::env::consts::OS,
     });
@@ -253,6 +254,217 @@ pub fn spawn_startup_check() {
     });
 }
 
+fn extract_https_host(url: &str) -> Option<&str> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let host_port = rest.split('/').next()?.split('?').next()?;
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+pub fn is_allowed_update_url(url: &str, cfg_endpoint: &str) -> bool {
+    let Some(host) = extract_https_host(url) else {
+        return false;
+    };
+    let host_lc = host.to_ascii_lowercase();
+    if matches!(
+        host_lc.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    ) {
+        return true;
+    }
+    if let Some(ep) = resolve_endpoint(cfg_endpoint) {
+        if let Some(ep_host) = extract_https_host(&ep) {
+            if host_lc == ep_host.to_ascii_lowercase() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn infer_installer_ext(url: &str) -> Option<&'static str> {
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".dmg") {
+        Some("dmg")
+    } else if path.ends_with(".msi") {
+        Some("msi")
+    } else if path.ends_with(".exe") {
+        Some("exe")
+    } else {
+        None
+    }
+}
+
+/// Download installer directly via Rust HTTP client (no browser quarantine / Mark-of-the-Web)
+/// and install/replace the application on macOS & Windows.
+pub async fn download_and_install_update(
+    app: tauri::AppHandle,
+    download_url: String,
+) -> Result<String, String> {
+    let url = download_url.trim().to_string();
+    let cfg = config::load_config();
+    if !is_allowed_update_url(&url, &cfg.telemetry.endpoint) {
+        return Err("更新下载地址不在允许的 HTTPS 来源范围内".into());
+    }
+    let ext = infer_installer_ext(&url)
+        .ok_or_else(|| "当前更新链接不是直链安装包，请点击右侧“手动下载”".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    if ext != "dmg" {
+        return Err("macOS 自动更新仅支持 .dmg 安装包，请点击“手动下载”".into());
+    }
+    #[cfg(target_os = "windows")]
+    if ext != "msi" && ext != "exe" {
+        return Err("Windows 自动更新仅支持 .msi / .exe 安装包，请点击“手动下载”".into());
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("xiaoju-update-{}", now_secs()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    let installer_path = tmp_dir.join(format!("XiaoJuDesk-update.{}", ext));
+
+    let mut resp = crate::http_client::client()
+        .get(&url)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| format!("下载安装包失败: {}", e))?;
+    if !resp.status().is_success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!("下载返回 HTTP {}", resp.status()));
+    }
+
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&installer_path)
+            .map_err(|e| format!("写入临时文件失败: {}", e))?;
+        let mut total: u64 = 0;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("下载中断: {}", e))?
+        {
+            file.write_all(&chunk)
+                .map_err(|e| format!("写入磁盘失败: {}", e))?;
+            total += chunk.len() as u64;
+        }
+        if total < 1024 * 100 {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("下载的安装包体积异常，请改用“手动下载”".into());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mount_dir = tmp_dir.join("mount");
+        std::fs::create_dir_all(&mount_dir).map_err(|e| format!("创建挂载点失败: {}", e))?;
+        let attach = std::process::Command::new("hdiutil")
+            .args([
+                "attach",
+                &installer_path.to_string_lossy(),
+                "-nobrowse",
+                "-readonly",
+                "-quiet",
+                "-mountpoint",
+                &mount_dir.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("挂载镜像失败: {}", e))?;
+        if !attach.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("无法挂载下载的 .dmg 镜像".into());
+        }
+
+        let src_app = std::fs::read_dir(&mount_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+            });
+
+        let Some(src_app) = src_app else {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", &mount_dir.to_string_lossy(), "-quiet"])
+                .status();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("镜像内未找到 .app 应用包".into());
+        };
+
+        let target_app = std::path::PathBuf::from("/Applications/XiaoJu Desk.app");
+        let staged_app = std::path::PathBuf::from("/Applications/XiaoJu Desk.app.new");
+        let _ = std::fs::remove_dir_all(&staged_app);
+
+        let ditto_status = std::process::Command::new("ditto")
+            .args([src_app.as_os_str(), staged_app.as_os_str()])
+            .status();
+
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", &mount_dir.to_string_lossy(), "-quiet"])
+            .status();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let ok = ditto_status.map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&staged_app);
+            return Err("复制到 /Applications 失败（请确认当前账号有权限写入应用程序目录）".into());
+        }
+
+        let _ = std::fs::remove_dir_all(&target_app);
+        if let Err(e) = std::fs::rename(&staged_app, &target_app) {
+            return Err(format!("替换旧版本失败: {}", e));
+        }
+        let _ = std::process::Command::new("xattr")
+            .args(["-cr", "/Applications/XiaoJu Desk.app"])
+            .status();
+
+        let _ = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 1; open '/Applications/XiaoJu Desk.app'"])
+            .spawn();
+
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_exit.exit(0);
+        });
+        return Ok("更新完成，正在重启 XiaoJu Desk…".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path_str = installer_path.to_string_lossy().to_string();
+        let spawn_res = if ext == "msi" {
+            std::process::Command::new("msiexec.exe")
+                .args(["/i", &path_str, "/passive"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        } else {
+            std::process::Command::new(&path_str)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        };
+        if let Err(e) = spawn_res {
+            return Err(format!("启动安装程序失败: {}", e));
+        }
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            app_exit.exit(0);
+        });
+        return Ok("已下载新版，正在启动安装向导并退出当前进程…".into());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Ok(format!("已下载到 {}", installer_path.display()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +484,40 @@ mod tests {
         assert_eq!(
             resolve_endpoint("  https://api.example.com/api/v1/check-update  "),
             Some("https://api.example.com/api/v1/check-update".to_string())
+        );
+    }
+
+    #[test]
+    fn test_allowed_update_url_validates_https_hosts() {
+        assert!(is_allowed_update_url(
+            "https://github.com/fang-unknown/xiaoju-desk-app/releases/download/v0.2.0/app.dmg",
+            ""
+        ));
+        assert!(is_allowed_update_url(
+            "https://objects.githubusercontent.com/some/file.msi",
+            ""
+        ));
+        assert!(!is_allowed_update_url("http://github.com/a/b.dmg", ""));
+        assert!(!is_allowed_update_url("https://evil.example.com/app.dmg", ""));
+        assert!(is_allowed_update_url(
+            "https://mirror.example.com/app.dmg",
+            "https://mirror.example.com/api/v1/check-update"
+        ));
+    }
+
+    #[test]
+    fn test_infer_installer_ext_detects_known_packages() {
+        assert_eq!(
+            infer_installer_ext("https://github.com/x/y/XiaoJu.dmg?token=1"),
+            Some("dmg")
+        );
+        assert_eq!(
+            infer_installer_ext("https://github.com/x/y/XiaoJu.msi"),
+            Some("msi")
+        );
+        assert_eq!(
+            infer_installer_ext("https://github.com/x/y/releases/tag/v0.1.0"),
+            None
         );
     }
 }

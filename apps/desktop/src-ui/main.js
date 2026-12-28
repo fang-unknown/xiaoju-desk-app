@@ -1796,26 +1796,64 @@ document.getElementById('btn-test-clear')?.addEventListener('click', async () =>
   refreshSummary();
 });
 
+let lastUpdateDownloadUrl = '';
+
 function renderUpdateResult(res) {
   const txt = document.getElementById('update-status-text');
   const link = document.getElementById('update-download-link');
+  const installBtn = document.getElementById('btn-install-update');
+  const errEl = document.getElementById('update-inline-err');
+  if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
   if (!txt || !res) return;
   if (res.error) {
     txt.textContent = `当前 v${res.current_ver || '0.1.0'} · ${res.error}`;
     if (link) link.style.display = 'none';
+    if (installBtn) installBtn.style.display = 'none';
     return;
   }
   if (res.has_update) {
     txt.textContent = `发现新版本 v${res.latest_ver}（当前 v${res.current_ver}）`;
-    if (link && (res.download_url || res.release_url)) {
-      link.href = res.download_url || res.release_url;
+    const dlUrl = res.download_url || '';
+    const isDirectPkg = /\.(dmg|msi|exe)(\?|$)/i.test(dlUrl);
+    lastUpdateDownloadUrl = isDirectPkg ? dlUrl : '';
+    if (installBtn) {
+      installBtn.style.display = isDirectPkg ? '' : 'none';
+    }
+    if (link && (dlUrl || res.release_url)) {
+      link.href = dlUrl || res.release_url;
       link.style.display = '';
     }
   } else {
     txt.textContent = `已是最新版本 v${res.current_ver || '0.1.0'}`;
+    lastUpdateDownloadUrl = '';
     if (link) link.style.display = 'none';
+    if (installBtn) installBtn.style.display = 'none';
   }
 }
+
+document.getElementById('btn-install-update')?.addEventListener('click', async (ev) => {
+  if (!invoke || !lastUpdateDownloadUrl) return;
+  const btn = ev.currentTarget;
+  const checkBtn = document.getElementById('btn-check-update');
+  const txt = document.getElementById('update-status-text');
+  const errEl = document.getElementById('update-inline-err');
+  if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
+  btn.disabled = true;
+  if (checkBtn) checkBtn.disabled = true;
+  if (txt) txt.textContent = '正在后台下载新版安装包并准备更新…';
+  try {
+    const msg = await invoke('install_downloaded_update', { downloadUrl: lastUpdateDownloadUrl });
+    if (txt) txt.textContent = String(msg || '更新完成，正在重启…');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = String(err);
+      errEl.style.display = 'block';
+    }
+    if (txt) txt.textContent = '自动更新未完成，可重试或点击“手动下载”';
+    btn.disabled = false;
+    if (checkBtn) checkBtn.disabled = false;
+  }
+});
 
 document.getElementById('telemetry-enabled')?.addEventListener('change', async (ev) => {
   if (!invoke) return;
