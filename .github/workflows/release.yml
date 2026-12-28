@@ -119,9 +119,9 @@ jobs:
           draft: true
 
   build-macos:
-    # Use a single macos-14 runner to build both Apple Silicon & Intel sequentially,
-    # avoiding GitHub free-tier macos-latest queue starvation (15m auto-cancel).
-    runs-on: macos-14
+    # Use a single macos-15-intel runner to build both Apple Silicon & Intel sequentially,
+    # avoiding GitHub free-tier macOS arm64 runner capacity starvation (15m auto-cancel).
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
