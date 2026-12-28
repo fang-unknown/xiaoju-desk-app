@@ -112,7 +112,11 @@ fn ensure_install_id() -> String {
 
 const GITHUB_RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/fang-unknown/xiaoju-desk-app/releases/latest";
-const GH_PROXY_PREFIX: &str = "https://gh-proxy.com/";
+const GH_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://wget.la/",
+];
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     let parse = |s: &str| -> Vec<u32> {
@@ -401,8 +405,8 @@ pub fn is_allowed_update_url(url: &str, cfg_endpoint: &str) -> bool {
         ) {
             return true;
         }
-        if host_lc == "gh-proxy.com"
-            && url.starts_with("https://gh-proxy.com/https://github.com/fang-unknown/xiaoju-desk-app/")
+        if matches!(host_lc.as_str(), "gh-proxy.com" | "ghproxy.net" | "wget.la")
+            && url.contains("/https://github.com/fang-unknown/xiaoju-desk-app/")
         {
             return true;
         }
@@ -467,12 +471,18 @@ pub async fn download_and_install_update(
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let installer_path = tmp_dir.join(format!("XiaoJuDesk-update.{}", ext));
 
-    // For GitHub release URLs, prefer CN-accessible gh-proxy.com mirror first, then direct GitHub
-    let candidate_urls: Vec<String> = if url.starts_with("https://github.com/fang-unknown/xiaoju-desk-app/") {
-        vec![format!("{}{}", GH_PROXY_PREFIX, url), url.clone()]
-    } else {
-        vec![url.clone()]
-    };
+    // For GitHub release URLs, try CN-accessible mirrors in order, then direct GitHub
+    let candidate_urls: Vec<String> =
+        if url.starts_with("https://github.com/fang-unknown/xiaoju-desk-app/") {
+            let mut list: Vec<String> = GH_MIRROR_PREFIXES
+                .iter()
+                .map(|p| format!("{}{}", p, url))
+                .collect();
+            list.push(url.clone());
+            list
+        } else {
+            vec![url.clone()]
+        };
 
     let mut last_err = String::new();
     let mut resp_opt = None;

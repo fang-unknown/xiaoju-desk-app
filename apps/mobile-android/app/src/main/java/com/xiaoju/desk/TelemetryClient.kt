@@ -250,7 +250,7 @@ class TelemetryClient(context: Context) {
                 }
 
                 val candidates = if (rawUrl.startsWith("https://github.com/fang-unknown/xiaoju-desk-app/")) {
-                    listOf("$GH_PROXY_PREFIX$rawUrl", rawUrl)
+                    GH_MIRROR_PREFIXES.map { "$it$rawUrl" } + rawUrl
                 } else {
                     listOf(rawUrl)
                 }
@@ -262,7 +262,13 @@ class TelemetryClient(context: Context) {
                 var downloaded = false
                 var lastErr = "下载失败"
                 for ((idx, cand) in candidates.withIndex()) {
-                    val label = if (idx == 0 && candidates.size > 1) "国内加速镜像" else "GitHub 直连"
+                    val label = if (candidates.size > 1 && idx < GH_MIRROR_PREFIXES.size) {
+                        "国内加速节点 ${idx + 1}"
+                    } else if (candidates.size > 1) {
+                        "GitHub 直连"
+                    } else {
+                        "官方高速通道"
+                    }
                     onProgress(
                         JSONObject()
                             .put("state", "downloading")
@@ -385,6 +391,10 @@ class TelemetryClient(context: Context) {
         private const val KEY_ENDPOINT = "endpoint_override"
         private const val GITHUB_RELEASES_LATEST_API =
             "https://api.github.com/repos/fang-unknown/xiaoju-desk-app/releases/latest"
-        private const val GH_PROXY_PREFIX = "https://gh-proxy.com/"
+        private val GH_MIRROR_PREFIXES = listOf(
+            "https://gh-proxy.com/",
+            "https://ghproxy.net/",
+            "https://wget.la/",
+        )
     }
 }
