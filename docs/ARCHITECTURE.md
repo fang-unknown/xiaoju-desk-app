@@ -21,7 +21,7 @@ flowchart LR
 
 ### 三态能力矩阵
 
-| 能力模块 | 单机伴侣（只装手机 App） | 电脑端 + 手机网页扫码（PWA / 桌面小窗） | 电脑端 + 手机 App（完全体合体） |
+| 能力模块 | 单机伴侣（只装手机 App） | 电脑端 + 手机网页扫码（PWA） | 电脑端 + 手机 App（完全体合体） |
 | :--- | :--- | :--- | :--- |
 | OLED 桌宠 / 番茄钟 / 护屏 | 完整支持（含物理亮度） | 完整支持（手机 PWA 或电脑置顶小窗） | 完整支持 + 跨设备在座息屏 |
 | 语音助手「小橘子」 | 手机麦 + 本地唤醒 + OpenAI 兼容 | 电脑麦 + 本地唤醒 + OpenAI 兼容 | 自动协同 + 手机无线拾音直推电脑 |
@@ -41,7 +41,7 @@ flowchart LR
 | 模块 | 职责说明 |
 | :--- | :--- |
 | `main.rs` | 主程序入口；同时支持 `xiaoju-desk hook <event>` 子命令，给外部 CLI 做毫秒级（< 5ms）回调入口，彻底淘汰 Python Hook 脚本 |
-| `tray.rs` | 系统托盘菜单、开机自启（`tauri-plugin-autostart`）、单实例锁；默认不建设置窗口，点开才动态创建并在关闭时销毁；另提供可选的「桌面置顶迷你 OLED 小窗」给没有旧手机的用户 |
+| `tray.rs` | 系统托盘菜单、开机自启（`tauri-plugin-autostart`）、单实例锁；默认不建设置窗口，点开才动态创建并在关闭时销毁 |
 | `server/` | 内嵌 `axum` HTTP + WebSocket 服务与 mDNS 广播，通过 `rust-embed` 托管 `apps/oled-display`，生成局域网扫码配对二维码 |
 | `agents/busy.rs` | 用 `notify` 原生文件系统事件监听 AI 工具活跃状态，配合进程与通知中心兜底 |
 | `agents/quota.rs` | 读取本机 Codex / Claude / Antigravity 用量与重置倒计时，推送给 VR 5H 光环与营地监控页 |
@@ -64,7 +64,7 @@ flowchart LR
 
 ### 路线 2：电脑端 + iPhone / iPad 浏览器扫码（免装手机 App，3 分钟完成）
 1. **系统权限授权**：麦克风、系统音频录制（免驱 FFT 律动）、辅助功能/输入监控（在座检测与输入法避让）。
-2. **手机扫码连副屏（或开电脑迷你小窗）**：同 Wi-Fi 浏览器扫码并添加到主屏幕（PWA）。
+2. **手机扫码连副屏**：同 Wi-Fi 浏览器扫码并添加到主屏幕（PWA）。
 3. **一键接入 AI 工具**：勾选本机 Claude Code / Codex / Antigravity，点自动安装 Hooks。
 4. **开启语音与插件（按需）**：填 OpenAI 兼容 API Key、自动拉取离线语音包（~220MB）、在 MCP 页导入 `mcp.json`。
 
