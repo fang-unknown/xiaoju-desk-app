@@ -538,6 +538,10 @@ fn classify_media(raw: &RawNowPlaying, art_dims: Option<(u32, u32)>) -> (&'stati
                     return ("video", "video");
                 }
             }
+        } else if raw.artist.trim().is_empty() && raw.album.trim().is_empty() {
+            // Browser playback with no artwork, no artist, no album and no web-music hint
+            // is an embedded/webpage video — never misclassify as music or fetch random album art.
+            return ("video", "video");
         }
     }
 
