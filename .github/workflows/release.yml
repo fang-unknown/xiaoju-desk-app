@@ -127,6 +127,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           XIAOJU_UPDATE_ENDPOINT: ${{ secrets.XIAOJU_UPDATE_ENDPOINT }}
+          RUSTFLAGS: ${{ matrix.rust_target == 'x86_64-apple-darwin' && '-C link-arg=-Wl,-adhoc_codesign' || '' }}
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
