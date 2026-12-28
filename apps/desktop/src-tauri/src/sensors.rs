@@ -1106,29 +1106,7 @@ pub fn parse_window_title_unread(title: &str) -> u32 {
 async fn sample_unread_badges() -> UnreadBadgesState {
     crate::win_native::spawn_im_unread_thread();
     let items = tokio::task::spawn_blocking(|| {
-        use std::ffi::c_void;
-        #[link(name = "user32")]
-        extern "system" {
-            fn EnumWindows(
-                lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
-                l_param: isize,
-            ) -> i32;
-            fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
-        }
-        unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
-            let mut buf = [0u16; 256];
-            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if len > 0 {
-                let title = String::from_utf16_lossy(&buf[..len as usize]);
-                let vec = &mut *(lparam as *mut Vec<String>);
-                vec.push(title);
-            }
-            1
-        }
-        let mut titles: Vec<String> = Vec::new();
-        unsafe {
-            EnumWindows(cb, &mut titles as *mut Vec<String> as isize);
-        }
+        let titles = crate::win_native::scan_im_windows_single_pass();
         let rules: &[(&[&str], &str, &str)] = &[
             (&["微信", "wechat"], "微信", "#22c55e"),
             (&["qq"], "QQ", "#38bdf8"),
@@ -1162,7 +1140,7 @@ async fn sample_unread_badges() -> UnreadBadgesState {
                 }
             }
         }
-        // 2. Native WASAPI notification chime counts for WeChat 3.x/4.0, QQ, WeCom, Feishu, DingTalk
+        // 2. Native WASAPI notification chime + muted bottom-right popup counts
         for (label, count, color) in crate::win_native::latest_im_unread_counts() {
             if seen.contains(label) {
                 continue;

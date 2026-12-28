@@ -18,7 +18,7 @@ use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
     BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
 };
-use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, LPARAM};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HGLOBAL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
     GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -50,9 +50,9 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW,
-    GetWindowThreadProcessId, SetProcessDPIAware, DI_NORMAL, HICON, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOWNORMAL,
+    DestroyIcon, DrawIconEx, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetProcessDPIAware, DI_NORMAL,
+    HICON, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL,
 };
 use xiaoju_core::LiveBeat;
 
@@ -1398,10 +1398,10 @@ fn im_unread_store() -> &'static Mutex<std::collections::HashMap<&'static str, (
 fn classify_win_im_exe(exe_lower: &str) -> Option<(&'static str, &'static str)> {
     match exe_lower {
         "wechat.exe" | "weixin.exe" | "wechatappex.exe" => Some(("微信", "#22c55e")),
-        "qq.exe" | "tim.exe" => Some(("QQ", "#38bdf8")),
-        "wxwork.exe" => Some(("企微", "#60a5fa")),
+        "qq.exe" | "qqnt.exe" | "tim.exe" => Some(("QQ", "#38bdf8")),
+        "wxwork.exe" | "wxworkweb.exe" => Some(("企微", "#60a5fa")),
         "feishu.exe" | "lark.exe" => Some(("飞书", "#38bdf8")),
-        "dingtalk.exe" => Some(("钉钉", "#3b82f6")),
+        "dingtalk.exe" | "dingtalklauncher.exe" => Some(("钉钉", "#3b82f6")),
         "slack.exe" => Some(("Slack", "#e879f9")),
         "teams.exe" | "ms-teams.exe" => Some(("Teams", "#818cf8")),
         _ => None,
@@ -1569,4 +1569,89 @@ pub fn latest_im_unread_counts() -> Vec<(&'static str, u32, &'static str)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+struct ImWindowScanCtx {
+    fg_hwnd: HWND,
+    fg_label: Option<&'static str>,
+    scr_w: i32,
+    scr_h: i32,
+    titles: Vec<String>,
+    popup_hits: Vec<(&'static str, &'static str)>,
+}
+
+unsafe extern "system" fn enum_im_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut ImWindowScanCtx);
+    let mut buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    if len > 0 {
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        ctx.titles.push(title);
+    }
+
+    // Zero-overhead muted fallback: detect visible bottom-right IM toast/bubble popups
+    // (small floating windows owned by WeChat/QQ/Feishu/DingTalk/WeCom when not foreground).
+    if hwnd != ctx.fg_hwnd && IsWindowVisible(hwnd).as_bool() && ctx.scr_w > 0 && ctx.scr_h > 0 {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let is_corner_popup = (160..=520).contains(&w)
+                && (48..=280).contains(&h)
+                && rect.left >= ctx.scr_w / 2
+                && rect.top >= ctx.scr_h / 2;
+            if is_corner_popup {
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 {
+                    if let Some(exe) = process_exe_basename(pid) {
+                        if let Some((label, color)) = classify_win_im_exe(&exe) {
+                            if Some(label) != ctx.fg_label
+                                && !ctx.popup_hits.iter().any(|(l, _)| *l == label)
+                            {
+                                ctx.popup_hits.push((label, color));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+/// Single-pass `EnumWindows` scan returning `(all_window_titles, bottom_right_im_popups)`.
+/// Also records any detected muted IM popups into `im_unread_store()` so they persist
+/// until the user switches to that IM window.
+pub fn scan_im_windows_single_pass() -> Vec<String> {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_label = foreground_exe_basename()
+        .and_then(|e| classify_win_im_exe(&e))
+        .map(|(l, _)| l);
+    let (scr_w, scr_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut ctx = ImWindowScanCtx {
+        fg_hwnd,
+        fg_label,
+        scr_w,
+        scr_h,
+        titles: Vec::new(),
+        popup_hits: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_im_windows_cb),
+            LPARAM((&mut ctx as *mut ImWindowScanCtx) as isize),
+        );
+    }
+    if !ctx.popup_hits.is_empty() {
+        if let Ok(mut map) = im_unread_store().lock() {
+            for (label, color) in ctx.popup_hits {
+                let entry = map.entry(label).or_insert((0, color));
+                if entry.0 == 0 {
+                    entry.0 = 1;
+                }
+            }
+        }
+    }
+    ctx.titles
 }
