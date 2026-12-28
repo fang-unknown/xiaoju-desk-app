@@ -903,21 +903,61 @@ async function captureVisionFrame(reqId, camera = 'user') {
   }
 }
 
+function applyRemoteVoiceState(j) {
+  if (!j || !j.phase) return;
+  V = j;
+  const active = j.phase === 'listening' || j.phase === 'looking' || j.phase === 'thinking' || j.phase === 'speaking';
+  if (active) {
+    hydrateActive = false;
+    localWakeUntil = Math.max(localWakeUntil, performance.now() + 60000);
+    if (scene === 'camp' || scene === 'opening' || scene === 'closing') {
+      scene = 'eyes';
+    }
+  }
+  if (j.phase === 'speaking' && j.utterance_id && j.utterance_id !== seenUtteranceId) {
+    seenUtteranceId = j.utterance_id;
+    voiceSubHideAt = performance.now() + Math.max(5500, (j.text || '').length * 240 + 2500);
+  }
+  if (j.vision_req && j.vision_req.id && j.vision_req.id !== seenVisionReqId && !visionBusy) {
+    seenVisionReqId = j.vision_req.id;
+    captureVisionFrame(j.vision_req.id, j.vision_req.camera || 'user');
+  }
+}
+
+window.onVoiceStateUpdate = function (vs) {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
+  if (!vs || typeof vs !== 'object') return;
+  const st = String(vs.status || '');
+  let phase = 'idle';
+  let text = '';
+  if (st === 'listening') {
+    phase = 'listening';
+    text = vs.last_transcript ? String(vs.last_transcript) : '我在听，请说…';
+  } else if (st === 'followup_window') {
+    phase = 'listening';
+    text = vs.last_transcript ? String(vs.last_transcript) : '继续说，我在听…';
+  } else if (st === 'thinking') {
+    phase = 'thinking';
+    text = String(vs.last_transcript || '');
+  } else if (st === 'speaking') {
+    phase = 'speaking';
+    text = String(vs.last_reply || '');
+  }
+  const ts = Number(vs.ts) || (Date.now() / 1000);
+  applyRemoteVoiceState({
+    phase,
+    text,
+    ts,
+    utterance_id: Math.floor(ts * 1000),
+  });
+};
+
 async function fetchVoiceState() {
   if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/voice_state', { cache: 'no-store' })).json();
     if (window.XiaoJuBridge?.isStandalone?.()) return;
-    if (!j || !j.phase) return;
-    V = j;
-    if (j.phase === 'speaking' && j.utterance_id && j.utterance_id !== seenUtteranceId) {
-      seenUtteranceId = j.utterance_id;
-      voiceSubHideAt = performance.now() + Math.max(5500, (j.text || '').length * 240 + 2500);
-    }
-    if (j.vision_req && j.vision_req.id && j.vision_req.id !== seenVisionReqId && !visionBusy) {
-      seenVisionReqId = j.vision_req.id;
-      captureVisionFrame(j.vision_req.id, j.vision_req.camera || 'user');
-    }
+    applyRemoteVoiceState(j);
   } catch (e) {}
 }
 setInterval(fetchVoiceState, 350);

@@ -699,24 +699,138 @@ async fn run_mac_control(action: &str, value: u64, text: &str) -> String {
     }
 }
 
-async fn run_web_search(query: &str) -> String {
-    let q = query.trim();
-    if q.is_empty() {
-        return json!({ "ok": false, "error": "搜索关键词为空" }).to_string();
-    }
-    let url = format!("https://cn.bing.com/search?format=rss&q={}", url_encode_query(q));
-    let resp = match crate::http_client::client()
-        .get(&url)
-        .timeout(Duration::from_secs(8))
+async fn fetch_baidu_hot_news() -> Vec<Value> {
+    let url = "https://top.baidu.com/api/board?platform=wise&tab=realtime";
+    let Ok(resp) = crate::http_client::client()
+        .get(url)
+        .timeout(Duration::from_secs(6))
         .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return json!({ "ok": false, "error": "联网搜索请求失败" }).to_string(),
+    else {
+        return Vec::new();
     };
     if !resp.status().is_success() {
-        return json!({ "ok": false, "error": "搜索引擎暂不可用" }).to_string();
+        return Vec::new();
+    }
+    let Ok(root) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = root
+        .pointer("/data/cards/0/content/0/content")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(6) {
+        let title = item.get("word").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let desc = item.get("desc").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !title.is_empty() {
+            let snippet: String = desc.chars().take(140).collect();
+            out.push(json!({ "title": title, "snippet": snippet }));
+        }
+    }
+    out
+}
+
+async fn fetch_toutiao_hot_news() -> Vec<Value> {
+    let url = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc";
+    let Ok(resp) = crate::http_client::client()
+        .get(url)
+        .timeout(Duration::from_secs(6))
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(root) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(6) {
+        let title = item.get("Title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !title.is_empty() {
+            out.push(json!({ "title": title, "snippet": "" }));
+        }
+    }
+    out
+}
+
+async fn fetch_wikipedia_zh(query: &str) -> Vec<Value> {
+    let url = format!(
+        "https://zh.wikipedia.org/w/api.php?action=query&list=search&srlimit=4&format=json&utf8=1&srsearch={}",
+        url_encode_query(query)
+    );
+    let Ok(resp) = crate::http_client::client()
+        .get(&url)
+        .timeout(Duration::from_secs(6))
+        .header(reqwest::header::USER_AGENT, "XiaoJuDesk/1.0")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(root) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = root.pointer("/query/search").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(4) {
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let raw_snip = item.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+        let mut clean = String::with_capacity(raw_snip.len());
+        let mut in_tag = false;
+        for ch in raw_snip.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => clean.push(ch),
+                _ => {}
+            }
+        }
+        let snippet: String = clean
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+            .trim()
+            .chars()
+            .take(160)
+            .collect();
+        if !title.is_empty() {
+            out.push(json!({ "title": title, "snippet": snippet }));
+        }
+    }
+    out
+}
+
+async fn fetch_bing_rss(query: &str) -> Vec<Value> {
+    let url = format!("https://cn.bing.com/search?format=rss&q={}", url_encode_query(query));
+    let Ok(resp) = crate::http_client::client()
+        .get(&url)
+        .timeout(Duration::from_secs(6))
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
     }
     let xml = resp.text().await.unwrap_or_default();
     let mut results = Vec::new();
@@ -727,7 +841,48 @@ async fn run_web_search(query: &str) -> String {
             results.push(json!({ "title": title, "snippet": desc }));
         }
     }
-    json!({ "ok": true, "query": q, "results": results }).to_string()
+    results
+}
+
+async fn run_web_search(query: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() {
+        return json!({ "ok": false, "error": "搜索关键词为空" }).to_string();
+    }
+    let q_lower = q.to_lowercase();
+    let is_news = ["新闻", "头条", "热点", "热搜", "资讯", "大事", "时事", "今日", "今天", "最新", "news", "headline"]
+        .iter()
+        .any(|k| q_lower.contains(k));
+
+    if is_news {
+        let mut results = fetch_baidu_hot_news().await;
+        if results.is_empty() {
+            results = fetch_toutiao_hot_news().await;
+        }
+        if !results.is_empty() {
+            return json!({ "ok": true, "query": q, "source": "实时热榜", "results": results }).to_string();
+        }
+    }
+
+    let bing_res = fetch_bing_rss(q).await;
+    if !bing_res.is_empty() {
+        return json!({ "ok": true, "query": q, "source": "必应搜索", "results": bing_res }).to_string();
+    }
+
+    let wiki_res = fetch_wikipedia_zh(q).await;
+    if !wiki_res.is_empty() {
+        return json!({ "ok": true, "query": q, "source": "维基百科", "results": wiki_res }).to_string();
+    }
+
+    let mut hot_fallback = fetch_baidu_hot_news().await;
+    if hot_fallback.is_empty() {
+        hot_fallback = fetch_toutiao_hot_news().await;
+    }
+    if !hot_fallback.is_empty() {
+        return json!({ "ok": true, "query": q, "source": "实时热榜", "results": hot_fallback }).to_string();
+    }
+
+    json!({ "ok": false, "error": "暂未查到相关实时结果" }).to_string()
 }
 
 async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> String {

@@ -458,8 +458,11 @@
             if (msg.data?.active) window.XiaoJuBridge?.haptic('light');
           } else if (msg.type === 'active_dispatch' && typeof window.P === 'object') {
             window.P.active_dispatch = msg.data;
-          } else if (msg.type === 'voice_state' && typeof window.P === 'object') {
-            window.P.voice_state = msg.data;
+          } else if (msg.type === 'voice_state') {
+            if (typeof window.P === 'object') window.P.voice_state = msg.data;
+            if (typeof window.onVoiceStateUpdate === 'function') {
+              window.onVoiceStateUpdate(msg.data);
+            }
           } else if (msg.type === 'camera_request' && window.XiaoJuNative?.captureCameraFrame) {
             try {
               const imgB64 = window.XiaoJuNative.captureCameraFrame();
