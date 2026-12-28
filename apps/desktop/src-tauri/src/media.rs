@@ -431,6 +431,616 @@ fn resolve_media_classification(
     (kind, plat)
 }
 
+/// Parse a Windows desktop player window title + exe basename into
+/// `(client_name, media_type, title, artist)`.
+/// Returns `None` if the exe is not a known fallback player or the window is idle/auxiliary.
+#[allow(dead_code)]
+pub(crate) fn parse_win_desktop_media_window(
+    exe_lower: &str,
+    raw_title: &str,
+) -> Option<(&'static str, &'static str, String, String)> {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "msctfime ui"
+            | "default ime"
+            | "desktoplyrics"
+            | "桌面歌词"
+            | "mini"
+            | "playlist"
+            | "播放列表"
+            | "settings"
+            | "设置"
+            | "preferences"
+            | "首选项"
+    ) {
+        return None;
+    }
+
+    // 1. Desktop music players (require "title - artist" / "artist - title" format)
+    let music_spec = match exe_lower {
+        "cloudmusic.exe" => Some(("网易云音乐", false)),
+        "qqmusic.exe" => Some(("QQ音乐", false)),
+        "kugou.exe" => Some(("酷狗音乐", false)),
+        "kwmusic.exe" => Some(("酷我音乐", false)),
+        "sodamusic.exe" => Some(("汽水音乐", false)),
+        "spotify.exe" => Some(("Spotify", true)),
+        _ => None,
+    };
+    if let Some((client_name, artist_first)) = music_spec {
+        if matches!(
+            lower.as_str(),
+            "网易云音乐" | "qq音乐" | "酷狗音乐" | "酷我音乐" | "汽水音乐"
+                | "spotify" | "spotify free" | "spotify premium"
+        ) {
+            return None;
+        }
+        let cleaned = trimmed
+            .trim_end_matches(" - 网易云音乐")
+            .trim_end_matches(" - QQ音乐")
+            .trim_end_matches(" - 酷狗音乐")
+            .trim_end_matches(" - 酷我音乐")
+            .trim_end_matches(" - 汽水音乐")
+            .trim();
+        let (title, artist) = if let Some((left, right)) = cleaned.split_once(" - ") {
+            if artist_first {
+                (right.trim().to_string(), left.trim().to_string())
+            } else {
+                (left.trim().to_string(), right.trim().to_string())
+            }
+        } else if let Some((left, right)) = cleaned.split_once(" – ") {
+            if artist_first {
+                (right.trim().to_string(), left.trim().to_string())
+            } else {
+                (left.trim().to_string(), right.trim().to_string())
+            }
+        } else {
+            return None;
+        };
+        if !title.is_empty() {
+            return Some((client_name, "music", title, artist));
+        }
+        return None;
+    }
+
+    // 2. Desktop video / cinema players (PotPlayer, VLC, mpv, MPC-HC/BE, domestic video apps, etc.)
+    let video_spec: Option<(&'static str, &[&str], &[&str])> = match exe_lower {
+        "potplayermini64.exe"
+        | "potplayermini.exe"
+        | "potplayer64.exe"
+        | "potplayer.exe" => Some((
+            "PotPlayer",
+            &[" - potplayer", " - potplayer64", " - potplayermini", " - potplayermini64"],
+            &["potplayer", "potplayer64", "potplayermini", "potplayermini64", "daum potplayer"],
+        )),
+        "vlc.exe" => Some((
+            "VLC",
+            &[" - vlc media player", " - vlc 媒体播放器", " - vlc"],
+            &["vlc media player", "vlc 媒体播放器", "vlc"],
+        )),
+        "mpv.exe" | "mpvnet.exe" => Some((
+            "mpv",
+            &[" - mpv", " - mpv.net"],
+            &["mpv", "mpv.net", "no file - mpv"],
+        )),
+        "mpc-hc64.exe" | "mpc-hc.exe" => Some((
+            "MPC-HC",
+            &[" - mpc-hc", " - media player classic home cinema"],
+            &["mpc-hc", "media player classic home cinema", "media player classic"],
+        )),
+        "mpc-be64.exe" | "mpc-be.exe" => Some((
+            "MPC-BE",
+            &[" - mpc-be", " - media player classic - be"],
+            &["mpc-be", "media player classic - be", "media player classic"],
+        )),
+        "kmplayer.exe" | "kmplayer64.exe" => Some((
+            "KMPlayer",
+            &[" - kmplayer", " - kmplayer 64x"],
+            &["kmplayer", "kmplayer 64x"],
+        )),
+        "stellarplayer.exe" => Some((
+            "恒星播放器",
+            &[" - 恒星播放器", " - stellarplayer"],
+            &["恒星播放器", "stellarplayer"],
+        )),
+        "qqplayer.exe" => Some((
+            "QQ影音",
+            &[" - qq影音", " - qqplayer"],
+            &["qq影音", "qqplayer"],
+        )),
+        "xmp.exe" => Some((
+            "迅雷影音",
+            &[" - 迅雷影音"],
+            &["迅雷影音"],
+        )),
+        "stormplayer.exe" => Some((
+            "暴风影音",
+            &[" - 暴风影音"],
+            &["暴风影音"],
+        )),
+        "kodi.exe" => Some(("Kodi", &[" - kodi"], &["kodi"])),
+        "jellyfinmediaplayer.exe" => Some(("Jellyfin", &[" - jellyfin"], &["jellyfin", "jellyfin media player"])),
+        "plex.exe" | "plexhtpc.exe" => Some(("Plex", &[" - plex"], &["plex", "plex htpc"])),
+        "emby.theater.exe" => Some(("Emby", &[" - emby"], &["emby", "emby theater"])),
+        "bilibili.exe" => Some((
+            "哔哩哔哩",
+            &["_哔哩哔哩_bilibili", " - 哔哩哔哩", " - bilibili"],
+            &["哔哩哔哩", "bilibili"],
+        )),
+        "qqlive.exe" => Some((
+            "腾讯视频",
+            &[" - 腾讯视频", "_腾讯视频"],
+            &["腾讯视频", "qqlive"],
+        )),
+        "qyplayer.exe" | "iqiyiclient.exe" | "iqiyi.exe" => Some((
+            "爱奇艺",
+            &[" - 爱奇艺", "-爱奇艺"],
+            &["爱奇艺", "iqiyi"],
+        )),
+        "youkumediacenter.exe" | "youkudesktop.exe" | "youku.exe" => Some((
+            "优酷",
+            &[" - 优酷", "—优酷"],
+            &["优酷", "优酷视频", "youku"],
+        )),
+        "douyin.exe" => Some((
+            "抖音",
+            &[" - 抖音"],
+            &["抖音", "douyin"],
+        )),
+        "" => {
+            // Fallback when exe basename cannot be queried (e.g. elevated/admin player process):
+            // only match unambiguous desktop player window title suffixes.
+            if lower.ends_with(" - potplayer")
+                || lower.ends_with(" - potplayer64")
+                || lower.ends_with(" - potplayermini")
+                || lower.ends_with(" - potplayermini64")
+            {
+                Some((
+                    "PotPlayer",
+                    &[" - potplayer", " - potplayer64", " - potplayermini", " - potplayermini64"],
+                    &["potplayer", "potplayer64", "potplayermini", "potplayermini64"],
+                ))
+            } else if lower.ends_with(" - vlc media player") || lower.ends_with(" - vlc 媒体播放器") {
+                Some((
+                    "VLC",
+                    &[" - vlc media player", " - vlc 媒体播放器"],
+                    &["vlc media player", "vlc 媒体播放器"],
+                ))
+            } else if lower.ends_with(" - mpc-hc") || lower.ends_with(" - media player classic home cinema") {
+                Some((
+                    "MPC-HC",
+                    &[" - mpc-hc", " - media player classic home cinema"],
+                    &["mpc-hc", "media player classic home cinema"],
+                ))
+            } else if lower.ends_with(" - mpc-be") || lower.ends_with(" - media player classic - be") {
+                Some((
+                    "MPC-BE",
+                    &[" - mpc-be", " - media player classic - be"],
+                    &["mpc-be", "media player classic - be"],
+                ))
+            } else if lower.ends_with(" - mpv") || lower.ends_with(" - mpv.net") {
+                Some(("mpv", &[" - mpv", " - mpv.net"], &["mpv", "mpv.net", "no file - mpv"]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((client_name, suffixes, idle_titles)) = video_spec {
+        if idle_titles.iter().any(|idle| lower == *idle) {
+            return None;
+        }
+        let mut cleaned = trimmed.to_string();
+        let cleaned_lower = cleaned.to_lowercase();
+        for suf in suffixes {
+            if cleaned_lower.ends_with(suf) && cleaned.len() > suf.len() {
+                cleaned.truncate(cleaned.len() - suf.len());
+                break;
+            }
+        }
+        // Strip leading "[00:12/01:30] " or "[暂停] " prefix that PotPlayer may prepend
+        let mut title = cleaned.trim().to_string();
+        if title.starts_with('[') {
+            if let Some(end_idx) = title.find(']') {
+                let rest = title[end_idx + 1..].trim();
+                if !rest.is_empty() {
+                    title = rest.to_string();
+                }
+            }
+        }
+        if title.is_empty() || idle_titles.iter().any(|idle| title.to_lowercase() == *idle) {
+            return None;
+        }
+        return Some((client_name, "video", title, String::new()));
+    }
+
+    None
+}
+
+/// Parse a macOS desktop video player's owner name + window title into
+/// `(client_name, video_title)`. Returns `None` if not a recognized video player
+/// or the window is idle/auxiliary.
+#[allow(dead_code)]
+pub(crate) fn parse_macos_desktop_video_window(
+    owner: &str,
+    raw_title: &str,
+) -> Option<(&'static str, String)> {
+    let o = owner.trim().to_lowercase();
+    let trimmed = raw_title.trim();
+    if o.is_empty() || trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "preferences"
+            | "settings"
+            | "设置"
+            | "偏好设置"
+            | "playlist"
+            | "播放列表"
+            | "open file"
+            | "open..."
+            | "inspector"
+            | "检查器"
+            | "about"
+            | "关于"
+            | "window"
+    ) {
+        return None;
+    }
+
+    let spec: Option<(&'static str, &[&str], &[&str])> = if o == "iina" {
+        Some(("IINA", &[" - iina"], &["iina", "welcome", "欢迎"]))
+    } else if o == "vlc" || o.contains("vlc media player") {
+        Some((
+            "VLC",
+            &[" - vlc media player", " - vlc 媒体播放器", " - vlc"],
+            &["vlc", "vlc media player", "vlc 媒体播放器"],
+        ))
+    } else if o == "mpv" {
+        Some(("mpv", &[" - mpv"], &["mpv", "no file - mpv"]))
+    } else if o == "infuse" {
+        Some(("Infuse", &[" - infuse"], &["infuse"]))
+    } else if o == "quicktime player" {
+        Some((
+            "QuickTime Player",
+            &[" - quicktime player"],
+            &["quicktime player"],
+        ))
+    } else if o.starts_with("movist") {
+        Some((
+            "Movist",
+            &[" - movist pro", " - movist"],
+            &["movist", "movist pro"],
+        ))
+    } else if o.contains("elmedia") {
+        Some((
+            "Elmedia",
+            &[" - elmedia video player", " - elmedia player"],
+            &["elmedia", "elmedia video player", "elmedia player"],
+        ))
+    } else if o.contains("omniplayer") {
+        Some(("OmniPlayer", &[" - omniplayer"], &["omniplayer"]))
+    } else if o.contains("mplayerx") {
+        Some(("MPlayerX", &[" - mplayerx"], &["mplayerx"]))
+    } else if o == "nplayer" {
+        Some(("nPlayer", &[" - nplayer"], &["nplayer"]))
+    } else if o.contains("potplayer") {
+        Some(("PotPlayer", &[" - potplayer"], &["potplayer"]))
+    } else if o == "kodi" {
+        Some(("Kodi", &[" - kodi"], &["kodi"]))
+    } else if o.contains("jellyfin") {
+        Some(("Jellyfin", &[" - jellyfin"], &["jellyfin", "jellyfin media player"]))
+    } else if o.starts_with("plex") {
+        Some(("Plex", &[" - plex"], &["plex", "plex htpc"]))
+    } else if o.contains("emby") {
+        Some(("Emby", &[" - emby"], &["emby", "emby theater"]))
+    } else if o.contains("bilibili") || o.contains("哔哩哔哩") {
+        Some((
+            "哔哩哔哩",
+            &["_哔哩哔哩_bilibili", " - 哔哩哔哩", " - bilibili"],
+            &["哔哩哔哩", "bilibili"],
+        ))
+    } else if o.contains("tencentvideo") || o.contains("qqlive") || o.contains("腾讯视频") {
+        Some(("腾讯视频", &[" - 腾讯视频", "_腾讯视频"], &["腾讯视频", "tencentvideo", "qqlive"]))
+    } else if o.contains("iqiyi") || o.contains("爱奇艺") {
+        Some(("爱奇艺", &[" - 爱奇艺", "-爱奇艺"], &["爱奇艺", "iqiyi"]))
+    } else if o.contains("youku") || o.contains("优酷") {
+        Some(("优酷", &[" - 优酷", "—优酷"], &["优酷", "优酷视频", "youku"]))
+    } else if o.contains("douyin") || o.contains("抖音") {
+        Some(("抖音", &[" - 抖音"], &["抖音", "douyin"]))
+    } else {
+        None
+    };
+
+    let (client_name, suffixes, idle_titles) = spec?;
+    if idle_titles.iter().any(|idle| lower == *idle) {
+        return None;
+    }
+
+    let mut cleaned = trimmed.to_string();
+    let cleaned_lower = cleaned.to_lowercase();
+    for suf in suffixes {
+        if cleaned_lower.ends_with(suf) && cleaned.len() > suf.len() {
+            cleaned.truncate(cleaned.len() - suf.len());
+            break;
+        }
+    }
+    let mut title = cleaned.trim().to_string();
+    if title.starts_with('[') {
+        if let Some(end_idx) = title.find(']') {
+            let rest = title[end_idx + 1..].trim();
+            if !rest.is_empty() {
+                title = rest.to_string();
+            }
+        }
+    }
+    if title.is_empty() || idle_titles.iter().any(|idle| title.to_lowercase() == *idle) {
+        return None;
+    }
+    Some((client_name, title))
+}
+
+/// Query macOS CoreAudio per-process output status (`kAudioHardwarePropertyProcessObjectList` +
+/// `kAudioProcessPropertyIsRunningOutput`, macOS 14.2+). Returns active audio-outputting PIDs.
+#[cfg(target_os = "macos")]
+fn macos_active_output_pids() -> Option<Vec<i32>> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    let glob = u32::from_be_bytes(*b"glob");
+    let addr_list = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"prs#"),
+        scope: glob,
+        element: 0,
+    };
+    let mut size: u32 = 0;
+    let s1 = unsafe {
+        AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr_list,
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    };
+    if s1 != 0 || size == 0 {
+        return None;
+    }
+    let count = (size as usize) / std::mem::size_of::<u32>();
+    let mut obj_ids = vec![0u32; count];
+    let s2 = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr_list,
+            0,
+            std::ptr::null(),
+            &mut size,
+            obj_ids.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if s2 != 0 {
+        return None;
+    }
+
+    let my_pid = std::process::id() as i32;
+    let addr_piro = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"piro"),
+        scope: glob,
+        element: 0,
+    };
+    let addr_ppid = AudioObjectPropertyAddress {
+        selector: u32::from_be_bytes(*b"ppid"),
+        scope: glob,
+        element: 0,
+    };
+
+    let mut pids = Vec::new();
+    for obj in obj_ids {
+        let mut is_out: u32 = 0;
+        let mut sz: u32 = std::mem::size_of::<u32>() as u32;
+        let st = unsafe {
+            AudioObjectGetPropertyData(
+                obj,
+                &addr_piro,
+                0,
+                std::ptr::null(),
+                &mut sz,
+                &mut is_out as *mut u32 as *mut c_void,
+            )
+        };
+        if st != 0 || is_out == 0 {
+            continue;
+        }
+        let mut pid: i32 = 0;
+        let mut psz: u32 = std::mem::size_of::<i32>() as u32;
+        let pst = unsafe {
+            AudioObjectGetPropertyData(
+                obj,
+                &addr_ppid,
+                0,
+                std::ptr::null(),
+                &mut psz,
+                &mut pid as *mut i32 as *mut c_void,
+            )
+        };
+        if pst == 0 && pid > 0 && pid != my_pid {
+            pids.push(pid);
+        }
+    }
+    Some(pids)
+}
+
+/// Fallback detector for macOS desktop video players (mpv, VLC, Movist, Elmedia, domestic video
+/// apps, etc.) that do not publish playback metadata to MediaRemote.
+/// Returns `(client_name, video_title, raw_window_title, is_audio_active)`.
+#[cfg(target_os = "macos")]
+fn macos_detect_desktop_video_fallback() -> Option<(String, String, String, bool)> {
+    use std::ffi::{c_char, c_void, CStr};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+
+    let mut candidates: Vec<(i32, String, String, String)> = Vec::new();
+    unsafe {
+        let arr = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_EXCLUDE_DESKTOP, 0);
+        if arr.is_null() {
+            return None;
+        }
+        let k_owner = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowOwnerName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let k_name = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowName\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let k_pid = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"kCGWindowOwnerPID\0".as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+
+        let count = CFArrayGetCount(arr);
+        let mut owner_buf = [0i8; 256];
+        let mut name_buf = [0i8; 1024];
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr, i);
+            if dict.is_null() {
+                continue;
+            }
+            let owner_ref = CFDictionaryGetValue(dict, k_owner);
+            if owner_ref.is_null()
+                || !CFStringGetCString(
+                    owner_ref,
+                    owner_buf.as_mut_ptr() as *mut c_char,
+                    owner_buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            {
+                continue;
+            }
+            let owner = CStr::from_ptr(owner_buf.as_ptr() as *const c_char).to_string_lossy();
+            let name_ref = CFDictionaryGetValue(dict, k_name);
+            if name_ref.is_null()
+                || !CFStringGetCString(
+                    name_ref,
+                    name_buf.as_mut_ptr() as *mut c_char,
+                    name_buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                )
+            {
+                continue;
+            }
+            let wname = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if let Some((client_name, title)) = parse_macos_desktop_video_window(&owner, &wname) {
+                let mut pid: i32 = 0;
+                let pid_ref = CFDictionaryGetValue(dict, k_pid);
+                if !pid_ref.is_null() {
+                    let _ = CFNumberGetValue(
+                        pid_ref,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        &mut pid as *mut i32 as *mut c_void,
+                    );
+                }
+                if !candidates.iter().any(|(p, c, t, _)| *p == pid && c == client_name && t == &title) {
+                    candidates.push((pid, client_name.to_string(), title, wname));
+                }
+            }
+        }
+
+        if !k_owner.is_null() {
+            CFRelease(k_owner);
+        }
+        if !k_name.is_null() {
+            CFRelease(k_name);
+        }
+        if !k_pid.is_null() {
+            CFRelease(k_pid);
+        }
+        CFRelease(arr);
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let active_pids = macos_active_output_pids();
+    if let Some(ref pids) = active_pids {
+        if let Some((_, client, title, wname)) =
+            candidates.iter().find(|(pid, _, _, _)| pids.contains(pid))
+        {
+            return Some((client.clone(), title.clone(), wname.clone(), true));
+        }
+        let (_, client, title, wname) = &candidates[0];
+        return Some((client.clone(), title.clone(), wname.clone(), false));
+    }
+
+    let (_, client, title, wname) = &candidates[0];
+    Some((client.clone(), title.clone(), wname.clone(), false))
+}
+
 /// Classify currently playing media into `(media_kind, video_platform)`.
 /// `media_kind`: `"music"` | `"video"`
 /// `video_platform`: `"bilibili"` | `"youtube"` | `"douyin"` | `"iqiyi"` | `"tencent"` |
@@ -488,6 +1098,17 @@ fn classify_media(raw: &RawNowPlaying, art_dims: Option<(u32, u32)>) -> (&'stati
         "vlc",
         "mpv",
         "potplayer",
+        "mpc-hc",
+        "mpc-be",
+        "kmplayer",
+        "stellarplayer",
+        "恒星播放器",
+        "qqplayer",
+        "qq影音",
+        "xmp",
+        "迅雷影音",
+        "stormplayer",
+        "暴风影音",
         "infuse",
         "quicktime",
         "jellyfin",
@@ -496,6 +1117,9 @@ fn classify_media(raw: &RawNowPlaying, art_dims: Option<(u32, u32)>) -> (&'stati
         "emby",
         "movist",
         "elmedia",
+        "omniplayer",
+        "mplayerx",
+        "nplayer",
         "mplayer",
     ];
     if cinema_apps.iter().any(|k| client.contains(k)) {
@@ -3334,6 +3958,14 @@ pub fn spawn_media_watchers(state: AppState) {
         let mut last_art_dims: Option<(u32, u32)> = None;
         let mut last_track_key = String::new();
         let mut cached_media_class: Option<(String, &'static str, &'static str)> = None;
+        #[cfg(target_os = "macos")]
+        let mut mac_fb_key = String::new();
+        #[cfg(target_os = "macos")]
+        let mut mac_fb_elapsed: f64 = 0.0;
+        #[cfg(target_os = "macos")]
+        let mut mac_fb_last_tick = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut mac_fb_last_sound_at: Option<std::time::Instant> = None;
         let lyric_slot: Arc<Mutex<(String, Vec<(f64, String)>)>> =
             Arc::new(Mutex::new((String::new(), Vec::new())));
         let meta_slot: Arc<Mutex<(String, Option<f64>, Option<(String, Vec<u8>)>)>> =
@@ -3349,7 +3981,8 @@ pub fn spawn_media_watchers(state: AppState) {
             }
             let now = now_secs();
 
-            let maybe_raw_and_art: Option<(RawNowPlaying, Option<Vec<u8>>)> = {
+            #[allow(unused_mut)]
+            let mut maybe_raw_and_art: Option<(RawNowPlaying, Option<Vec<u8>>)> = {
                 #[cfg(target_os = "windows")]
                 {
                     crate::win_native::latest_now_playing().map(|s| (s.raw, s.art_bytes))
@@ -3363,10 +3996,119 @@ pub fn spawn_media_watchers(state: AppState) {
                 }
             };
 
+            #[cfg(target_os = "macos")]
+            {
+                let mr_playing = maybe_raw_and_art
+                    .as_ref()
+                    .map(|(r, _)| {
+                        let stale = r.updated_at > 0.0 && (now - r.updated_at) > 30.0;
+                        let has_sig = !r.title.trim().is_empty()
+                            || (!r.client_name.trim().is_empty()
+                                || !r.client_bundle.trim().is_empty()
+                                || !r.media_type.trim().is_empty());
+                        has_sig && !stale && r.is_playing
+                    })
+                    .unwrap_or(false);
+                if !mr_playing {
+                    if let Some((client, title, wname, raw_active)) =
+                        macos_detect_desktop_video_fallback()
+                    {
+                        let cur_key = format!("{}|{}", client, title);
+                        if cur_key != mac_fb_key {
+                            mac_fb_key = cur_key;
+                            mac_fb_elapsed = 0.0;
+                            mac_fb_last_sound_at = if raw_active {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                        } else if raw_active {
+                            mac_fb_last_sound_at = Some(std::time::Instant::now());
+                        }
+                        let active = if raw_active {
+                            true
+                        } else {
+                            mac_fb_last_sound_at
+                                .map(|t0| t0.elapsed() < Duration::from_millis(3500))
+                                .unwrap_or(false)
+                        };
+                        let mr_has_track = maybe_raw_and_art
+                            .as_ref()
+                            .map(|(r, _)| {
+                                let stale = r.updated_at > 0.0 && (now - r.updated_at) > 30.0;
+                                let has_sig = !r.title.trim().is_empty()
+                                    || ((r.is_playing || r.duration > 0.0)
+                                        && (!r.client_name.trim().is_empty()
+                                            || !r.client_bundle.trim().is_empty()
+                                            || !r.media_type.trim().is_empty()));
+                                has_sig && !stale
+                            })
+                            .unwrap_or(false);
+                        if active || !mr_has_track {
+                            let dt = mac_fb_last_tick.elapsed().as_secs_f64().clamp(0.0, 3.0);
+                            mac_fb_last_tick = std::time::Instant::now();
+                            if active {
+                                mac_fb_elapsed += dt;
+                            }
+                            maybe_raw_and_art = Some((
+                                RawNowPlaying {
+                                    is_playing: active,
+                                    title,
+                                    artist: String::new(),
+                                    album: String::new(),
+                                    duration: 0.0,
+                                    elapsed: mac_fb_elapsed,
+                                    rate: if active { 1.0 } else { 0.0 },
+                                    ts: now,
+                                    art_hash: String::new(),
+                                    client_bundle: client.clone(),
+                                    client_name: client,
+                                    media_type: "video".into(),
+                                    window_title: wname,
+                                    updated_at: now,
+                                },
+                                None,
+                            ));
+                        }
+                    } else {
+                        mac_fb_last_sound_at = None;
+                        mac_fb_last_tick = std::time::Instant::now();
+                    }
+                } else {
+                    mac_fb_key.clear();
+                    mac_fb_elapsed = 0.0;
+                    mac_fb_last_sound_at = None;
+                    mac_fb_last_tick = std::time::Instant::now();
+                }
+            }
+
             if let Some((mut raw, native_art_bytes)) = maybe_raw_and_art {
                 {
                     let stale = raw.updated_at > 0.0 && (now - raw.updated_at) > 30.0;
-                    let has_track = !raw.title.trim().is_empty() && !stale;
+                    let has_media_signal = !raw.title.trim().is_empty()
+                        || ((raw.is_playing || raw.duration > 0.0)
+                            && (!raw.client_name.trim().is_empty()
+                                || !raw.client_bundle.trim().is_empty()
+                                || !raw.media_type.trim().is_empty()));
+                    let has_track = has_media_signal && !stale;
+                    if has_track && raw.title.trim().is_empty() {
+                        #[cfg(target_os = "macos")]
+                        if let Some((_, fb_title, fb_wname, _)) = macos_detect_desktop_video_fallback() {
+                            if !fb_title.trim().is_empty() {
+                                raw.title = fb_title;
+                            }
+                            if raw.window_title.trim().is_empty() && !fb_wname.trim().is_empty() {
+                                raw.window_title = fb_wname;
+                            }
+                        }
+                        if raw.title.trim().is_empty() {
+                            if !raw.client_name.trim().is_empty() {
+                                raw.title = raw.client_name.trim().to_string();
+                            } else {
+                                raw.title = "正在播放".into();
+                            }
+                        }
+                    }
                     if has_track
                         && raw.window_title.trim().is_empty()
                         && is_browser_client(&raw.client_bundle, &raw.client_name)
@@ -3998,6 +4740,92 @@ mod tests {
         assert_eq!(
             resolve_media_classification(&next_video, Some((1280, 720)), &mut cache),
             ("video", "video")
+        );
+    }
+
+    #[test]
+    fn test_parse_win_desktop_media_window_potplayer_and_others() {
+        // PotPlayer playing a movie (with and without timecode prefix)
+        assert_eq!(
+            parse_win_desktop_media_window("potplayermini64.exe", "Interstellar.2014.4K.mkv - PotPlayer"),
+            Some(("PotPlayer", "video", "Interstellar.2014.4K.mkv".into(), String::new()))
+        );
+        assert_eq!(
+            parse_win_desktop_media_window("potplayer64.exe", "[00:12/02:49] Dune.Part.Two.mp4 - PotPlayer"),
+            Some(("PotPlayer", "video", "Dune.Part.Two.mp4".into(), String::new()))
+        );
+        // Idle PotPlayer window should NOT trigger video mode
+        assert_eq!(parse_win_desktop_media_window("potplayermini64.exe", "PotPlayer"), None);
+        // Elevated PotPlayer where exe basename is unavailable -> fallback by window suffix
+        assert_eq!(
+            parse_win_desktop_media_window("", "Avatar.2009.mkv - PotPlayer"),
+            Some(("PotPlayer", "video", "Avatar.2009.mkv".into(), String::new()))
+        );
+
+        // VLC & MPC-HC
+        assert_eq!(
+            parse_win_desktop_media_window("vlc.exe", "demo.mp4 - VLC media player"),
+            Some(("VLC", "video", "demo.mp4".into(), String::new()))
+        );
+        assert_eq!(parse_win_desktop_media_window("vlc.exe", "VLC media player"), None);
+        assert_eq!(
+            parse_win_desktop_media_window("mpc-hc64.exe", "Episode01.mkv - MPC-HC"),
+            Some(("MPC-HC", "video", "Episode01.mkv".into(), String::new()))
+        );
+
+        // Domestic desktop video clients
+        assert_eq!(
+            parse_win_desktop_media_window("bilibili.exe", "用废旧手机做桌宠_哔哩哔哩_bilibili"),
+            Some(("哔哩哔哩", "video", "用废旧手机做桌宠".into(), String::new()))
+        );
+        assert_eq!(parse_win_desktop_media_window("qqlive.exe", "腾讯视频"), None);
+        assert_eq!(
+            parse_win_desktop_media_window("qqlive.exe", "三体 第1集 - 腾讯视频"),
+            Some(("腾讯视频", "video", "三体 第1集".into(), String::new()))
+        );
+
+        // Music player still parsed properly
+        assert_eq!(
+            parse_win_desktop_media_window("cloudmusic.exe", "晴天 - 周杰伦 - 网易云音乐"),
+            Some(("网易云音乐", "music", "晴天".into(), "周杰伦".into()))
+        );
+
+        // Verify classify_media maps PotPlayer to ("video", "cinema")
+        let pot = RawNowPlaying {
+            client_name: "PotPlayer".into(),
+            client_bundle: "PotPlayer".into(),
+            media_type: "video".into(),
+            title: "Interstellar.2014.4K.mkv".into(),
+            window_title: "Interstellar.2014.4K.mkv - PotPlayer".into(),
+            ..Default::default()
+        };
+        assert_eq!(classify_media(&pot, None), ("video", "cinema"));
+    }
+
+    #[test]
+    fn test_parse_macos_desktop_video_window() {
+        assert_eq!(
+            parse_macos_desktop_video_window("mpv", "Oppenheimer.2023.mkv - mpv"),
+            Some(("mpv", "Oppenheimer.2023.mkv".into()))
+        );
+        assert_eq!(parse_macos_desktop_video_window("mpv", "No file - mpv"), None);
+        assert_eq!(
+            parse_macos_desktop_video_window("VLC", "demo.mp4 - VLC media player"),
+            Some(("VLC", "demo.mp4".into()))
+        );
+        assert_eq!(parse_macos_desktop_video_window("VLC", "VLC media player"), None);
+        assert_eq!(
+            parse_macos_desktop_video_window("Movist Pro", "Blade.Runner.2049.mkv"),
+            Some(("Movist", "Blade.Runner.2049.mkv".into()))
+        );
+        assert_eq!(
+            parse_macos_desktop_video_window("腾讯视频", "庆余年 第2集 - 腾讯视频"),
+            Some(("腾讯视频", "庆余年 第2集".into()))
+        );
+        assert_eq!(parse_macos_desktop_video_window("腾讯视频", "腾讯视频"), None);
+        assert_eq!(
+            parse_macos_desktop_video_window("Safari", "Anything - YouTube"),
+            None
         );
     }
 

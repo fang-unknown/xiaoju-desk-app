@@ -169,11 +169,14 @@ fn process_exe_basename(pid: u32) -> Option<String> {
     }
 }
 
-struct MusicWindowCandidate {
+struct MediaWindowCandidate {
+    pid: u32,
     exe_name: String,
     client_name: String,
+    media_type: &'static str,
     title: String,
     artist: String,
+    raw_window_title: String,
 }
 
 /// Enumerates executable basenames (e.g. `wemeetapp.exe`) of processes that currently hold an
@@ -236,55 +239,75 @@ pub fn list_active_capture_process_names() -> Vec<String> {
     names
 }
 
-/// Checks via WASAPI `IAudioSessionManager2` + `IAudioMeterInformation` whether the specific
-/// player executable (e.g. `cloudmusic.exe`) is actively outputting audio right now.
+/// Checks via WASAPI `IAudioSessionManager2` + `IAudioMeterInformation` across ALL active
+/// render endpoints whether the specific player process (matched by PID or exe name) is
+/// actively outputting audio right now.
 /// Prevents TTS from `xiaoju-desk-app.exe`, system notifications, or browser sounds from
-/// falsely marking a paused background music player as playing.
-fn is_exe_audio_active(target_exe: &str) -> bool {
-    let target = target_exe.trim().to_lowercase();
-    if target.is_empty() {
+/// falsely marking a paused background player as playing.
+fn is_media_candidate_audio_active(cand: &MediaWindowCandidate) -> bool {
+    let target_exe = cand.exe_name.trim().to_lowercase();
+    let target_pid = cand.pid;
+    if target_exe.is_empty() && target_pid == 0 {
         return false;
     }
+    let is_video = cand.media_type == "video";
     unsafe {
-        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
             return false;
         };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
             return false;
         };
-        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-            return false;
-        };
-        let Ok(sessions) = mgr.GetSessionEnumerator() else {
-            return false;
-        };
-        let Ok(count) = sessions.GetCount() else {
-            return false;
-        };
-        for i in 0..count {
-            let Ok(ctrl) = sessions.GetSession(i) else {
+        let dev_count = collection.GetCount().unwrap_or(0);
+        for d in 0..dev_count {
+            let Ok(device) = collection.Item(d) else {
                 continue;
             };
-            if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
-                continue;
-            }
-            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
                 continue;
             };
-            let Ok(pid) = ctrl2.GetProcessId() else {
+            let Ok(sessions) = mgr.GetSessionEnumerator() else {
                 continue;
             };
-            if pid == 0 {
+            let Ok(count) = sessions.GetCount() else {
                 continue;
-            }
-            if process_exe_basename(pid).as_deref() != Some(target.as_str()) {
-                continue;
-            }
-            if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
-                if let Ok(peak) = meter.GetPeakValue() {
-                    if peak > 0.002 {
-                        return true;
+            };
+            for i in 0..count {
+                let Ok(ctrl) = sessions.GetSession(i) else {
+                    continue;
+                };
+                if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let Ok(pid) = ctrl2.GetProcessId() else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                let pid_match = target_pid != 0 && pid == target_pid;
+                let exe_match = !target_exe.is_empty()
+                    && process_exe_basename(pid).as_deref() == Some(target_exe.as_str());
+                if !pid_match && !exe_match {
+                    continue;
+                }
+                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                    if let Ok(peak) = meter.GetPeakValue() {
+                        if peak > 0.0005 {
+                            return true;
+                        }
                     }
+                }
+                // Some desktop video players (e.g. PotPlayer under certain audio renderers or
+                // quiet movie scenes) keep their WASAPI session in AudioSessionStateActive only
+                // while playing and transition to Inactive on pause, even when meter peak is 0.
+                if is_video {
+                    return true;
                 }
             }
         }
@@ -292,11 +315,8 @@ fn is_exe_audio_active(target_exe: &str) -> bool {
     }
 }
 
-unsafe extern "system" fn enum_music_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let out = &mut *(lparam.0 as *mut Option<MusicWindowCandidate>);
-    if out.is_some() {
-        return BOOL(0);
-    }
+unsafe extern "system" fn enum_media_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<MediaWindowCandidate>);
     let mut buf = [0u16; 512];
     let len = GetWindowTextW(hwnd, &mut buf);
     if len <= 0 {
@@ -307,77 +327,31 @@ unsafe extern "system" fn enum_music_windows_cb(hwnd: HWND, lparam: LPARAM) -> B
     if trimmed.is_empty() {
         return BOOL(1);
     }
-    let lower = trimmed.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "网易云音乐"
-            | "qq音乐"
-            | "酷狗音乐"
-            | "酷我音乐"
-            | "汽水音乐"
-            | "spotify"
-            | "spotify free"
-            | "spotify premium"
-            | "desktoplyrics"
-            | "桌面歌词"
-            | "msctfime ui"
-            | "default ime"
-    ) {
-        return BOOL(1);
-    }
 
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
         return BOOL(1);
     }
-    let Some(exe) = process_exe_basename(pid) else {
-        return BOOL(1);
-    };
+    let exe = process_exe_basename(pid).unwrap_or_default();
 
-    let (client_name, artist_first) = match exe.as_str() {
-        "cloudmusic.exe" => ("网易云音乐", false),
-        "qqmusic.exe" => ("QQ音乐", false),
-        "kugou.exe" => ("酷狗音乐", false),
-        "kwmusic.exe" => ("酷我音乐", false),
-        "sodamusic.exe" => ("汽水音乐", false),
-        "spotify.exe" => ("Spotify", true),
-        _ => return BOOL(1),
-    };
-
-    // Domestic music clients set main window title to "歌名 - 歌手" (or "歌名 - 歌手 - 网易云音乐").
-    let cleaned = trimmed
-        .trim_end_matches(" - 网易云音乐")
-        .trim_end_matches(" - QQ音乐")
-        .trim_end_matches(" - 酷狗音乐")
-        .trim_end_matches(" - 酷我音乐")
-        .trim_end_matches(" - 汽水音乐")
-        .trim();
-
-    let (title, artist) = if let Some((left, right)) = cleaned.split_once(" - ") {
-        if artist_first {
-            (right.trim().to_string(), left.trim().to_string())
-        } else {
-            (left.trim().to_string(), right.trim().to_string())
+    if let Some((client_name, media_type, title, artist)) =
+        crate::media::parse_win_desktop_media_window(&exe, trimmed)
+    {
+        if !out
+            .iter()
+            .any(|c| c.pid == pid && c.client_name == client_name && c.title == title)
+        {
+            out.push(MediaWindowCandidate {
+                pid,
+                exe_name: exe,
+                client_name: client_name.to_string(),
+                media_type,
+                title,
+                artist,
+                raw_window_title: trimmed.to_string(),
+            });
         }
-    } else if let Some((left, right)) = cleaned.split_once(" – ") {
-        if artist_first {
-            (right.trim().to_string(), left.trim().to_string())
-        } else {
-            (left.trim().to_string(), right.trim().to_string())
-        }
-    } else {
-        return BOOL(1);
-    };
-
-    if !title.is_empty() {
-        *out = Some(MusicWindowCandidate {
-            exe_name: exe,
-            client_name: client_name.to_string(),
-            title,
-            artist,
-        });
-        return BOOL(0);
     }
     BOOL(1)
 }
@@ -427,12 +401,12 @@ fn find_browser_window_title_for_media(client: &str, media_title: &str) -> Strin
     crate::media::pick_best_browser_window_title(&ctx.candidates, media_title)
 }
 
-fn detect_music_from_windows() -> Option<MusicWindowCandidate> {
-    let mut found: Option<MusicWindowCandidate> = None;
+fn detect_media_candidates_from_windows() -> Vec<MediaWindowCandidate> {
+    let mut found: Vec<MediaWindowCandidate> = Vec::new();
     unsafe {
         let _ = EnumWindows(
-            Some(enum_music_windows_cb),
-            LPARAM((&mut found as *mut Option<MusicWindowCandidate>) as isize),
+            Some(enum_media_windows_cb),
+            LPARAM((&mut found as *mut Vec<MediaWindowCandidate>) as isize),
         );
     }
     found
@@ -455,6 +429,7 @@ pub fn spawn_nowplaying_thread() {
             let mut fb_track_key = String::new();
             let mut fb_elapsed: f64 = 0.0;
             let mut fb_last_tick = Instant::now();
+            let mut fb_last_sound_at: Option<Instant> = None;
             let mut smtc_track_key = String::new();
             let mut smtc_elapsed: f64 = 0.0;
             let mut smtc_last_tick = Instant::now();
@@ -593,12 +568,19 @@ pub fn spawn_nowplaying_thread() {
                                     }
                                 }
 
-                                if !title.trim().is_empty() {
+                                if !title.trim().is_empty() || is_playing || duration > 0.0 {
+                                    let effective_title = if !title.trim().is_empty() {
+                                        title
+                                    } else if !client.trim().is_empty() {
+                                        client.clone()
+                                    } else {
+                                        "正在播放".into()
+                                    };
                                     // Many Windows players (QQMusic / NetEase / Electron / web players) report
                                     // SMTC Position=0 while refreshing LastUpdatedTime every ~2-3s, causing
                                     // adjusted_pos to loop 0->1->2->3->0. Keep a local monotonic clock per track
                                     // and only snap to SMTC when raw Position genuinely moves to a non-zero seek.
-                                    let cur_key = format!("{}|{}|{}", client, artist, title);
+                                    let cur_key = format!("{}|{}|{}", client, artist, effective_title);
                                     if cur_key != smtc_track_key {
                                         smtc_track_key = cur_key;
                                         smtc_elapsed = adjusted_pos;
@@ -646,7 +628,7 @@ pub fn spawn_nowplaying_thread() {
                                     let resolved_win_title =
                                         if crate::media::is_browser_client(&client, &client) {
                                             let matched =
-                                                find_browser_window_title_for_media(&client, &title);
+                                                find_browser_window_title_for_media(&client, &effective_title);
                                             if !matched.is_empty() {
                                                 matched
                                             } else {
@@ -658,7 +640,7 @@ pub fn spawn_nowplaying_thread() {
                                     smtc_snap = Some(NativeNowPlayingSnapshot {
                                         raw: RawNowPlaying {
                                             is_playing,
-                                            title,
+                                            title: effective_title,
                                             artist,
                                             album,
                                             duration,
@@ -680,30 +662,49 @@ pub fn spawn_nowplaying_thread() {
                     }
                 }
 
-                // Fallback for domestic desktop music players (NetEase CloudMusic, QQMusic, KuGou, etc.)
-                // that don't always publish to Windows SMTC unless manually enabled in settings.
+                // Fallback for desktop music & video players (PotPlayer, VLC, mpv, MPC-HC/BE,
+                // NetEase CloudMusic, QQMusic, Bilibili/Tencent/iQIYI desktop apps, etc.)
+                // that don't always publish to Windows SMTC.
                 let smtc_playing = smtc_snap.as_ref().map(|s| s.raw.is_playing).unwrap_or(false);
                 if !smtc_playing {
-                    if let Some(cand) = detect_music_from_windows() {
-                        // Only treat the fallback music player as playing when THAT exact
-                        // player's own WASAPI audio session is actively outputting sound
-                        // (never triggered by XiaoJu's own TTS or other apps).
-                        let active = is_exe_audio_active(&cand.exe_name);
+                    let candidates = detect_media_candidates_from_windows();
+                    let picked = candidates
+                        .iter()
+                        .find(|c| is_media_candidate_audio_active(c))
+                        .map(|c| (c, true))
+                        .or_else(|| candidates.first().map(|c| (c, false)));
+
+                    if let Some((cand, raw_active)) = picked {
+                        let cur_key = format!("{}|{}|{}", cand.client_name, cand.artist, cand.title);
+                        if cur_key != fb_track_key {
+                            fb_track_key = cur_key;
+                            fb_elapsed = 0.0;
+                            fb_last_sound_at = if raw_active { Some(Instant::now()) } else { None };
+                        } else if raw_active {
+                            fb_last_sound_at = Some(Instant::now());
+                        }
+                        // Video dialogue often has 1-3s quiet pauses; keep active for 3.5s after last audio peak
+                        // so the CRT video stage doesn't flicker back to idle during quiet movie scenes.
+                        let active = if raw_active {
+                            true
+                        } else if cand.media_type == "video" {
+                            fb_last_sound_at
+                                .map(|t0| t0.elapsed() < Duration::from_millis(3500))
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
                         if active || smtc_snap.is_none() {
-                            let cur_key = format!("{}|{}", cand.artist, cand.title);
                             let dt = fb_last_tick.elapsed().as_secs_f64().clamp(0.0, 3.0);
                             fb_last_tick = Instant::now();
-                            if cur_key != fb_track_key {
-                                fb_track_key = cur_key;
-                                fb_elapsed = 0.0;
-                            } else if active {
+                            if active {
                                 fb_elapsed += dt;
                             }
                             smtc_snap = Some(NativeNowPlayingSnapshot {
                                 raw: RawNowPlaying {
                                     is_playing: active,
-                                    title: cand.title,
-                                    artist: cand.artist,
+                                    title: cand.title.clone(),
+                                    artist: cand.artist.clone(),
                                     album: String::new(),
                                     duration: 0.0,
                                     elapsed: fb_elapsed,
@@ -711,20 +712,22 @@ pub fn spawn_nowplaying_thread() {
                                     ts: now,
                                     art_hash: String::new(),
                                     client_bundle: cand.client_name.clone(),
-                                    client_name: cand.client_name,
-                                    media_type: "music".into(),
-                                    window_title: win_title.clone(),
+                                    client_name: cand.client_name.clone(),
+                                    media_type: cand.media_type.into(),
+                                    window_title: cand.raw_window_title.clone(),
                                     updated_at: now,
                                 },
                                 art_bytes: None,
                             });
                         }
                     } else {
+                        fb_last_sound_at = None;
                         fb_last_tick = Instant::now();
                     }
                 } else {
                     fb_track_key.clear();
                     fb_elapsed = 0.0;
+                    fb_last_sound_at = None;
                     fb_last_tick = Instant::now();
                 }
 
