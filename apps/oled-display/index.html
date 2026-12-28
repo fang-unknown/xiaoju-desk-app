@@ -5282,8 +5282,13 @@ function onDown(x, y) {
   ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
   eyeTappedEye = false;
   eyeTappedPomo = false;
+  eyeCaughtFirefly = false;
   eyeDragMode = '';
   if (hydrateActive || holidayOverlay.active || (P.approval && P.approval.id)) {
+    return;
+  }
+  if (isEyesInteractive() && tryCatchFirefly(x, y, performance.now())) {
+    eyeCaughtFirefly = true;
     return;
   }
   // 右侧边缘（自适应宽度并避开安全区）上下滑动直接调节电脑系统音量（仅合体/桌面模式）
@@ -5511,7 +5516,8 @@ function onUp(x, y) {
         triggerPomoPeek(now);
         return;
       }
-      if (tryCatchFirefly(x, y, now)) {
+      if (eyeCaughtFirefly || tryCatchFirefly(x, y, now)) {
+        eyeCaughtFirefly = false;
         return;
       }
       if (isDouble) {
@@ -5627,7 +5633,7 @@ function spawnFireflies(t) {
 function tryCatchFirefly(x, y, now) {
   for (let i = fireflies.length - 1; i >= 0; i--) {
     const f = fireflies[i];
-    if (Math.hypot(x - f.x, y - f.y) <= 56) {
+    if (Math.hypot(x - f.x, y - f.y) <= 68) {
       fireflies.splice(i, 1);
       for (let k = 0; k < 10; k++) {
         const ang = (Math.PI * 2 * k) / 10 + (Math.random() - 0.5) * 0.4;
@@ -5691,7 +5697,7 @@ window.onDesktopInteractionUpdate = function (d) {
 };
 let eyeBlinkAt = 0, eyeNextBlink = 2200, eyeMood = 'idle', eyeMoodUntil = 0;
 let eyeDodgeX = 0, eyeDodgeY = 0, eyeDodgeTgtX = 0, eyeDodgeTgtY = 0;
-let eyePokeSide = 0, eyePokeUntil = 0, eyePokeCount = 0, eyeLastPokeAt = 0, eyeTappedEye = false;
+let eyePokeSide = 0, eyePokeUntil = 0, eyePokeCount = 0, eyeLastPokeAt = 0, eyeTappedEye = false, eyeCaughtFirefly = false;
 let eyeBlackoutStart = 0, eyeBlackoutUntil = 0;
 let eyeNextYawnAt = 16000, eyeYawnUntil = 0, lastLateVoiceAt = 0;
 let eyeMouse = { active: false, state: 'scurry', x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, dir: 1, ph: 0, until: 0, nextAt: performance.now() + 45000 + Math.random() * 20000, coolUntil: 0, alertUntil: 0, nextMoveAt: 0, orbitDir: 1, gazeLagX: 0, gazeLagY: 0 };
