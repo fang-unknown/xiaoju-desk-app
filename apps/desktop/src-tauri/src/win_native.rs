@@ -1508,7 +1508,7 @@ pub fn spawn_im_unread_thread() {
                 }
 
                 // Skip chime detection if user is currently in a mic call with that IM
-                let mic_exes = active_capture_process_names();
+                let mic_exes = list_active_capture_process_names();
                 let mic_labels: Vec<&'static str> = mic_exes
                     .iter()
                     .filter_map(|e| classify_win_im_exe(e).map(|(l, _)| l))
