@@ -1035,11 +1035,13 @@ async fn sample_unread_badges() -> UnreadBadgesState {
     // Use Bundle IDs so lsappinfo works identically across Chinese / English macOS locales
     let targets: &[(&str, &str, &str)] = &[
         ("com.tencent.xinWeChat", "微信", "#22c55e"),
+        ("com.tencent.qq", "QQ", "#38bdf8"),
         ("com.electron.lark", "飞书", "#38bdf8"),
         ("com.bytedance.lark", "飞书", "#38bdf8"),
         ("com.alibaba.DingTalkMac", "钉钉", "#3b82f6"),
         ("com.tinyspeck.slackmacgap", "Slack", "#e879f9"),
         ("com.tencent.WeWorkMac", "企微", "#60a5fa"),
+        ("com.microsoft.teams2", "Teams", "#818cf8"),
         ("com.apple.mail", "邮件", "#60a5fa"),
         ("com.apple.MobileSMS", "信息", "#34d399"),
     ];
@@ -1102,6 +1104,7 @@ pub fn parse_window_title_unread(title: &str) -> u32 {
 
 #[cfg(target_os = "windows")]
 async fn sample_unread_badges() -> UnreadBadgesState {
+    crate::win_native::spawn_im_unread_thread();
     let items = tokio::task::spawn_blocking(|| {
         use std::ffi::c_void;
         #[link(name = "user32")]
@@ -1110,13 +1113,9 @@ async fn sample_unread_badges() -> UnreadBadgesState {
                 lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
                 l_param: isize,
             ) -> i32;
-            fn IsWindowVisible(hwnd: *mut c_void) -> i32;
             fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
         }
         unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
             let mut buf = [0u16; 256];
             let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if len > 0 {
@@ -1132,14 +1131,17 @@ async fn sample_unread_badges() -> UnreadBadgesState {
         }
         let rules: &[(&[&str], &str, &str)] = &[
             (&["微信", "wechat"], "微信", "#22c55e"),
+            (&["qq"], "QQ", "#38bdf8"),
+            (&["企业微信", "wxwork"], "企微", "#60a5fa"),
             (&["飞书", "feishu", "lark"], "飞书", "#38bdf8"),
             (&["钉钉", "dingtalk"], "钉钉", "#3b82f6"),
             (&["slack"], "Slack", "#e879f9"),
             (&["teams"], "Teams", "#818cf8"),
             (&["outlook", "mail"], "邮件", "#60a5fa"),
         ];
-        let mut out = Vec::new();
+        let mut out: Vec<UnreadBadgeItem> = Vec::new();
         let mut seen = HashSet::new();
+        // 1. Exact unread counts parsed from window titles (including minimized windows)
         for t in titles {
             let low = t.to_lowercase();
             for &(keys, label, color) in rules {
@@ -1159,6 +1161,19 @@ async fn sample_unread_badges() -> UnreadBadgesState {
                     }
                 }
             }
+        }
+        // 2. Native WASAPI notification chime counts for WeChat 3.x/4.0, QQ, WeCom, Feishu, DingTalk
+        for (label, count, color) in crate::win_native::latest_im_unread_counts() {
+            if seen.contains(label) {
+                continue;
+            }
+            seen.insert(label);
+            out.push(UnreadBadgeItem {
+                app: label.into(),
+                label: label.into(),
+                count,
+                color: color.into(),
+            });
         }
         out
     })
@@ -1647,14 +1662,15 @@ pub fn spawn_ambient_sensors(state: AppState) {
         }
     });
 
-    // E. Calendar Next Meeting + Unread App Badges + Display Dark Mode (every 15s / 30s)
+    // E. Calendar Next Meeting + Unread App Badges (3s) + Display Dark Mode (30s)
     let st_cal = state.clone();
     tokio::spawn(async move {
         let mut ticks: u32 = 0;
         let mut alerted_5m: HashSet<String> = HashSet::new();
         let mut alerted_1m: HashSet<String> = HashSet::new();
+        let mut prev_unread: HashMap<String, u32> = HashMap::new();
         let mut last_dark: Option<bool> = None;
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
         loop {
             interval.tick().await;
             ticks = ticks.wrapping_add(1);
@@ -1663,9 +1679,30 @@ pub fn spawn_ambient_sensors(state: AppState) {
 
             if sensing.calendar_unread {
                 let badges = sample_unread_badges().await;
+                let mut cur_map: HashMap<String, u32> = HashMap::new();
+                for it in &badges.items {
+                    cur_map.insert(it.label.clone(), it.count);
+                    let prev_c = prev_unread.get(&it.label).copied().unwrap_or(0);
+                    if it.count > prev_c {
+                        st_cal.emit_ambient_notice(AmbientNotice {
+                            id: format!("im-{}-{}", it.label, now as i64),
+                            kind: "im_unread".into(),
+                            priority: 1,
+                            title: format!("{} · 新消息", it.label),
+                            subtitle: format!("{} 条未读", it.count),
+                            action_kind: String::new(),
+                            action_payload: String::new(),
+                            ttl_ms: 6000,
+                            cooldown_key: format!("im:{}", it.label),
+                            cooldown_sec: 12,
+                            ts: now,
+                        });
+                    }
+                }
+                prev_unread = cur_map;
                 st_cal.set_unread_badges(badges, true);
 
-                if ticks % 2 == 1 {
+                if ticks % 10 == 1 {
                     let cal = sample_next_calendar_meeting().await;
                     if cal.has_next {
                         let key = format!("{}@{}", cal.title, cal.start_ts as i64);
@@ -1713,7 +1750,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
                 }
             }
 
-            if sensing.auto_brightness_sync && ticks % 2 == 1 {
+            if sensing.auto_brightness_sync && ticks % 10 == 1 {
                 let env = sample_display_env().await;
                 let changed = last_dark.map(|d| d != env.dark_mode).unwrap_or(true);
                 last_dark = Some(env.dark_mode);

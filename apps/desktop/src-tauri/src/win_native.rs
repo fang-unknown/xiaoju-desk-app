@@ -1377,3 +1377,173 @@ pub fn extract_exe_icon_png(exe_path: &std::path::Path, out_png: &std::path::Pat
         ok
     }
 }
+
+// =============================================================================
+// Native Windows IM New-Message Detector (WeChat 3.x/4.0, QQ, WeCom, Feishu, DingTalk)
+// =============================================================================
+// Windows desktop WeChat (`WeChat.exe` / `Weixin.exe`) never puts `(3)` in its window title
+// and hides to the system tray. We monitor per-process WASAPI audio peaks every 400ms:
+// when a background IM process (not in foreground and not actively using the microphone)
+// plays a notification chime, we increment its unread badge until the user switches to that IM.
+
+static IM_UNREAD_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static IM_UNREAD_MAP: OnceLock<Mutex<std::collections::HashMap<&'static str, (u32, &'static str)>>> =
+    OnceLock::new();
+
+fn im_unread_store() -> &'static Mutex<std::collections::HashMap<&'static str, (u32, &'static str)>>
+{
+    IM_UNREAD_MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn classify_win_im_exe(exe_lower: &str) -> Option<(&'static str, &'static str)> {
+    match exe_lower {
+        "wechat.exe" | "weixin.exe" | "wechatappex.exe" => Some(("微信", "#22c55e")),
+        "qq.exe" | "tim.exe" => Some(("QQ", "#38bdf8")),
+        "wxwork.exe" => Some(("企微", "#60a5fa")),
+        "feishu.exe" | "lark.exe" => Some(("飞书", "#38bdf8")),
+        "dingtalk.exe" => Some(("钉钉", "#3b82f6")),
+        "slack.exe" => Some(("Slack", "#e879f9")),
+        "teams.exe" | "ms-teams.exe" => Some(("Teams", "#818cf8")),
+        _ => None,
+    }
+}
+
+fn foreground_exe_basename() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        process_exe_basename(pid)
+    }
+}
+
+fn active_im_chime_labels() -> Vec<(&'static str, &'static str)> {
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return found;
+        };
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return found;
+        };
+        let dev_count = collection.GetCount().unwrap_or(0);
+        for d in 0..dev_count {
+            let Ok(device) = collection.Item(d) else {
+                continue;
+            };
+            let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(sessions) = mgr.GetSessionEnumerator() else {
+                continue;
+            };
+            let Ok(count) = sessions.GetCount() else {
+                continue;
+            };
+            for i in 0..count {
+                let Ok(ctrl) = sessions.GetSession(i) else {
+                    continue;
+                };
+                if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let Ok(pid) = ctrl2.GetProcessId() else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                let Some(exe) = process_exe_basename(pid) else {
+                    continue;
+                };
+                let Some((label, color)) = classify_win_im_exe(&exe) else {
+                    continue;
+                };
+                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
+                    if let Ok(peak) = meter.GetPeakValue() {
+                        if peak > 0.002 && !found.iter().any(|(l, _)| *l == label) {
+                            found.push((label, color));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+pub fn spawn_im_unread_thread() {
+    if IM_UNREAD_THREAD_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("win-im-unread".into())
+        .spawn(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut last_chime: std::collections::HashMap<&'static str, Instant> =
+                std::collections::HashMap::new();
+            loop {
+                let fg_label = foreground_exe_basename()
+                    .and_then(|e| classify_win_im_exe(&e))
+                    .map(|(l, _)| l);
+
+                // Clear unread count as soon as the user switches to that IM window
+                if let Some(fg) = fg_label {
+                    if let Ok(mut map) = im_unread_store().lock() {
+                        map.remove(fg);
+                    }
+                }
+
+                // Skip chime detection if user is currently in a mic call with that IM
+                let mic_exes = active_capture_process_names();
+                let mic_labels: Vec<&'static str> = mic_exes
+                    .iter()
+                    .filter_map(|e| classify_win_im_exe(e).map(|(l, _)| l))
+                    .collect();
+
+                for (label, color) in active_im_chime_labels() {
+                    if Some(label) == fg_label || mic_labels.contains(&label) {
+                        continue;
+                    }
+                    let cooled = last_chime
+                        .get(label)
+                        .map(|t0| t0.elapsed() >= Duration::from_millis(2500))
+                        .unwrap_or(true);
+                    if cooled {
+                        last_chime.insert(label, Instant::now());
+                        if let Ok(mut map) = im_unread_store().lock() {
+                            let entry = map.entry(label).or_insert((0, color));
+                            entry.0 = (entry.0 + 1).min(99);
+                        }
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+}
+
+pub fn latest_im_unread_counts() -> Vec<(&'static str, u32, &'static str)> {
+    im_unread_store()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, (c, _))| *c > 0)
+                .map(|(label, (c, color))| (*label, *c, *color))
+                .collect()
+        })
+        .unwrap_or_default()
+}
