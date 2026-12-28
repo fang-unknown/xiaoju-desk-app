@@ -3271,8 +3271,8 @@
       }
 
       const setTriggerDot = (show) => {
-        if (!triggerBtn) return;
-        triggerBtn.style.boxShadow = show
+        if (!triggerEl) return;
+        triggerEl.style.boxShadow = show
           ? '0 0 0 2px rgba(56,189,248,0.85), 0 0 12px rgba(56,189,248,0.65)'
           : '';
       };
