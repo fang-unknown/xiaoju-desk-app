@@ -128,6 +128,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
               post("setLanToken", clean);
             },
             scanPairingQr() { post("scanPairingQr", true); },
+            copyToClipboard(text) { post("copyToClipboard", String(text || "")); return true; },
             speakText(text) { post("speakText", String(text || "")); },
             speakStandaloneVoice(text, cfgJson) {
               post("speakStandaloneVoice", { text: String(text || ""), cfg: String(cfgJson || "{}") });
@@ -191,6 +192,11 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
                 gen.impactOccurred()
             case "playPetSound":
                 AudioServicesPlaySystemSound(1104)
+            case "copyToClipboard":
+                let text = (body["payload"] as? String) ?? ""
+                if !text.isEmpty {
+                    UIPasteboard.general.string = text
+                }
             case "startAmbientFft":
                 _ = self.onStartAmbientFft()
             case "stopAmbientFft":

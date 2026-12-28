@@ -441,6 +441,20 @@ class XiaoJuNativeBridge(
         onGetWeather?.invoke(city) ?: """{"ok":false,"error":"不支持天气查询"}"""
 
     @JavascriptInterface
+    fun copyToClipboard(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        return try {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                ?: return false
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("XiaoJu Desk", clean))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JavascriptInterface
     fun speakText(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return

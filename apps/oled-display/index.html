@@ -2329,6 +2329,37 @@ function closeClipboardQrOverlay() {
   }
 }
 
+async function copyTextUniversal(text) {
+  const val = String(text || '');
+  if (!val) return false;
+  try {
+    if (window.XiaoJuNative && typeof window.XiaoJuNative.copyToClipboard === 'function') {
+      const ok = window.XiaoJuNative.copyToClipboard(val);
+      if (ok !== false) return true;
+    }
+  } catch (_) {}
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(val);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
+}
+
 function openClipboardQrOverlay() {
   fetch('/api/clipboard_relay', { cache: 'no-store' })
     .then(r => r.ok ? r.json() : null)
@@ -2341,7 +2372,7 @@ function openClipboardQrOverlay() {
         'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;' +
         'padding:20px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#f8fafc;';
       const title = document.createElement('div');
-      title.textContent = d.kind === 'otp' ? '验证码' : (d.kind === 'url' ? '扫码打开链接' : '扫码获取剪贴板文本');
+      title.textContent = d.kind === 'otp' ? '验证码' : (d.kind === 'url' ? '扫码或直接复制链接' : '扫码或复制剪贴板文本');
       title.style.cssText = 'font-size:14px;font-weight:600;color:#38bdf8;letter-spacing:0.5px;';
       wrap.appendChild(title);
 
@@ -2357,13 +2388,42 @@ function openClipboardQrOverlay() {
         wrap.appendChild(qrBox);
       }
 
+      const fullCopyText = String(d.full_text || d.preview || '').trim();
       const sub = document.createElement('div');
-      sub.textContent = d.preview || '';
+      sub.textContent = d.preview || fullCopyText;
       sub.style.cssText = 'max-width:86vw;font-size:12px;color:rgba(226,232,240,0.78);text-align:center;word-break:break-all;';
       wrap.appendChild(sub);
 
+      if (fullCopyText) {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        const defaultLabel = d.kind === 'otp' ? '复制验证码' : (d.kind === 'url' ? '复制链接' : '复制内容');
+        copyBtn.textContent = defaultLabel;
+        copyBtn.style.cssText =
+          'margin-top:2px;height:36px;padding:0 22px;border-radius:999px;' +
+          'border:1px solid rgba(56,189,248,0.65);background:rgba(14,165,233,0.22);' +
+          'color:#e0f2fe;font-size:13px;font-weight:600;letter-spacing:0.4px;' +
+          'display:inline-flex;align-items:center;justify-content:center;cursor:pointer;';
+        copyBtn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          const ok = await copyTextUniversal(fullCopyText);
+          try { window.XiaoJuNative?.haptic?.('light'); } catch (_) {}
+          if (ok) {
+            copyBtn.textContent = '已复制 ✓';
+            copyBtn.style.borderColor = 'rgba(52,211,153,0.75)';
+            copyBtn.style.background = 'rgba(16,185,129,0.28)';
+            copyBtn.style.color = '#d1fae5';
+          } else {
+            copyBtn.textContent = '复制失败';
+          }
+          if (clipboardQrAutoHideTimer) clearTimeout(clipboardQrAutoHideTimer);
+          clipboardQrAutoHideTimer = setTimeout(closeClipboardQrOverlay, 15000);
+        });
+        wrap.appendChild(copyBtn);
+      }
+
       const hint = document.createElement('div');
-      hint.textContent = '轻触任意处关闭';
+      hint.textContent = '轻触空白处关闭';
       hint.style.cssText = 'font-size:11px;color:rgba(148,163,184,0.65);margin-top:2px;';
       wrap.appendChild(hint);
 
