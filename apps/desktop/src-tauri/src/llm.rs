@@ -331,8 +331,21 @@ pub fn builtin_react_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "xiaoju_get_weather",
+                "description": "查询当前所在城市或指定城市的实时天气与今明预报。用户问天气但没说城市名时，直接传空字符串即可自动定位用户当前城市，绝不要反问用户在哪个城市。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string", "description": "城市名（可选，留空自动定位用户当前所在城市）" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "xiaoju_web_search",
-                "description": "联网搜索实时新闻、天气、百科或技术资料",
+                "description": "联网搜索实时新闻、热点事件详情、百科或技术资料（国内直连）",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -929,46 +942,6 @@ async fn fetch_thepaper_news(query: &str) -> Vec<Value> {
     out
 }
 
-async fn fetch_google_news_rss(query: &str) -> Vec<Value> {
-    let url = format!(
-        "https://news.google.com/rss/search?q={}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
-        url_encode_query(query)
-    );
-    let Ok(resp) = crate::http_client::client()
-        .get(&url)
-        .timeout(Duration::from_secs(5))
-        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    let xml = resp.text().await.unwrap_or_default();
-    let mut results = Vec::new();
-    for item in xml.split("<item>").skip(1).take(5) {
-        let title = strip_html_tags(&extract_xml_tag(item, "title"));
-        let desc = strip_html_tags(&extract_xml_tag(item, "description"));
-        let pub_date = extract_xml_tag(item, "pubDate");
-        if !title.is_empty() {
-            let snippet: String = if !pub_date.is_empty() && !desc.is_empty() {
-                format!("[{}] {}", pub_date, desc)
-            } else if !desc.is_empty() {
-                desc
-            } else {
-                pub_date
-            }
-            .chars()
-            .take(220)
-            .collect();
-            results.push(json!({ "title": title, "snippet": snippet }));
-        }
-    }
-    results
-}
-
 async fn run_web_search(query: &str) -> String {
     let q = query.trim();
     if q.is_empty() {
@@ -980,7 +953,7 @@ async fn run_web_search(query: &str) -> String {
         .any(|k| q_lower.contains(k));
     let topic = extract_specific_search_topic(q);
 
-    // 1. Generic "what's in the news today" -> realtime hot boards
+    // 1. Generic "what's in the news today" -> CN-direct realtime hot boards
     if is_news && topic.chars().count() < 2 {
         let mut results = fetch_baidu_hot_news().await;
         if results.is_empty() {
@@ -993,20 +966,10 @@ async fn run_web_search(query: &str) -> String {
 
     let search_q = if !topic.is_empty() { topic.as_str() } else { q };
 
-    // 2. Specific news / topic query -> Google News RSS + ThePaper (domestic direct)
-    let (gnews, thepaper) = tokio::join!(
-        fetch_google_news_rss(search_q),
-        fetch_thepaper_news(search_q)
-    );
-    let mut combined = Vec::new();
-    for item in gnews.into_iter().take(3) {
-        combined.push(item);
-    }
-    for item in thepaper.into_iter().take(3) {
-        combined.push(item);
-    }
-    if !combined.is_empty() {
-        return json!({ "ok": true, "query": q, "source": "实时新闻搜索", "results": combined }).to_string();
+    // 2. Specific news / topic query -> CN-direct ThePaper News API (title + summary + pubTime)
+    let thepaper = fetch_thepaper_news(search_q).await;
+    if !thepaper.is_empty() {
+        return json!({ "ok": true, "query": q, "source": "实时新闻搜索", "results": thepaper }).to_string();
     }
 
     // 3. Fallback to Bing RSS & Zh-Wikipedia
@@ -1142,6 +1105,10 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
             let val = args.get("value").and_then(|v| v.as_u64()).unwrap_or(50).min(100);
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             run_mac_control(action, val, text).await
+        }
+        "xiaoju_get_weather" => {
+            let city = args.get("city").and_then(|v| v.as_str());
+            crate::sysmon::query_weather_detail(city).await.to_string()
         }
         "xiaoju_web_search" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");

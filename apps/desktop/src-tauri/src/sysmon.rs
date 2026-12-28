@@ -287,9 +287,10 @@ fn url_encode_weather_city(s: &str) -> String {
     out
 }
 
-/// Detect the real local city via a domestic CN-direct endpoint so rule-based proxies/VPNs
-/// don't mislocate weather to an overseas proxy exit node.
+/// Detect the real local city via domestic CN-direct endpoints (bypassing proxies/VPNs)
+/// so weather never mislocates to an overseas proxy exit node.
 async fn detect_real_local_city(curl_bin: &str) -> Option<String> {
+    // 1. Primary: myip.ipip.net/json (domestic CN-direct)
     let mut cmd = Command::new(curl_bin);
     cmd.args(["-fsSL", "--noproxy", "*", "--max-time", "4", "https://myip.ipip.net/json"])
         .stdout(Stdio::piped())
@@ -298,24 +299,156 @@ async fn detect_real_local_city(curl_bin: &str) -> Option<String> {
     {
         cmd.creation_flags(0x08000000);
     }
-    let out = cmd.output().await.ok()?;
-    if !out.status.success() {
-        return None;
+    if let Ok(out) = cmd.output().await {
+        if out.status.success() {
+            if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                if let Some(locs) = val.pointer("/data/location").and_then(|v| v.as_array()) {
+                    let city = locs
+                        .get(2)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            locs.get(1)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(c) = city {
+                        return Some(c.to_string());
+                    }
+                }
+            }
+        }
     }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let locs = val.pointer("/data/location")?.as_array()?;
-    let city = locs
-        .get(2)
+
+    // 2. Fallback: whois.pconline.com.cn (domestic CN-direct)
+    let mut cmd2 = Command::new(curl_bin);
+    cmd2.args([
+        "-fsSL",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "4",
+        "https://whois.pconline.com.cn/ipJson.jsp?json=true",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd2.creation_flags(0x08000000);
+    }
+    if let Ok(out2) = cmd2.output().await {
+        if out2.status.success() {
+            let raw = String::from_utf8_lossy(&out2.stdout);
+            if let (Some(s), Some(e)) = (raw.find('{'), raw.rfind('}')) {
+                if e > s {
+                    if let Ok(j) = serde_json::from_str::<Value>(&raw[s..=e]) {
+                        let city = j
+                            .get("city")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|c| !c.is_empty())
+                            .or_else(|| {
+                                j.get("pro")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|c| !c.is_empty())
+                            })
+                            .map(|c| c.trim_end_matches('市').trim_end_matches('省').to_string());
+                        if let Some(c) = city {
+                            if !c.is_empty() {
+                                return Some(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Query real-time weather & forecast for a city (or auto-detect user's real local city
+/// via CN-direct IP lookup when `city_opt` is empty or a placeholder like "本地").
+pub async fn query_weather_detail(city_opt: Option<&str>) -> Value {
+    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
+    let raw_city = city_opt.unwrap_or("").trim();
+    let low = raw_city.to_lowercase();
+    let is_local = raw_city.is_empty()
+        || matches!(
+            low.as_str(),
+            "本地" | "当地" | "当前" | "当前城市" | "这里" | "我这里" | "我这" | "local" | "current" | "here"
+        );
+    let target_city = if is_local {
+        detect_real_local_city(curl_bin).await
+    } else {
+        Some(raw_city.to_string())
+    };
+    let url = match target_city.as_deref() {
+        Some(c) if !c.is_empty() => format!(
+            "https://wttr.in/{}?format=j1&lang=zh",
+            url_encode_weather_city(c)
+        ),
+        _ => "https://wttr.in/?format=j1&lang=zh".to_string(),
+    };
+    let mut cmd = Command::new(curl_bin);
+    cmd.args(["-fsSL", "--max-time", "7", &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    let Ok(out) = cmd.output().await else {
+        return json!({ "ok": false, "error": "天气接口连接失败" });
+    };
+    if !out.status.success() {
+        return json!({ "ok": false, "error": "天气服务暂不可用" });
+    }
+    let Ok(root) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return json!({ "ok": false, "error": "天气数据解析失败" });
+    };
+    let Some(cur) = root.pointer("/current_condition/0") else {
+        return json!({ "ok": false, "error": "未获取到天气实况" });
+    };
+    let temp = cur.get("temp_C").and_then(|v| v.as_str()).unwrap_or("");
+    let feels = cur.get("FeelsLikeC").and_then(|v| v.as_str()).unwrap_or("");
+    let humidity = cur.get("humidity").and_then(|v| v.as_str()).unwrap_or("");
+    let desc = cur
+        .pointer("/lang_zh/0/value")
+        .or_else(|| cur.pointer("/weatherDesc/0/value"))
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            locs.get(1)
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })?;
-    Some(city.to_string())
+        .unwrap_or("多云");
+    let city = target_city.unwrap_or_else(|| {
+        root.pointer("/nearest_area/0/areaName/0/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("本地")
+            .to_string()
+    });
+    let today_min = root.pointer("/weather/0/mintempC").and_then(|v| v.as_str()).unwrap_or("");
+    let today_max = root.pointer("/weather/0/maxtempC").and_then(|v| v.as_str()).unwrap_or("");
+    let tomorrow_min = root.pointer("/weather/1/mintempC").and_then(|v| v.as_str()).unwrap_or("");
+    let tomorrow_max = root.pointer("/weather/1/maxtempC").and_then(|v| v.as_str()).unwrap_or("");
+    let tomorrow_desc = root
+        .pointer("/weather/1/hourly/4/lang_zh/0/value")
+        .or_else(|| root.pointer("/weather/1/hourly/4/weatherDesc/0/value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    json!({
+        "ok": true,
+        "city": city,
+        "temp_c": temp,
+        "feels_like_c": feels,
+        "humidity_pct": humidity,
+        "desc": desc,
+        "today_range_c": format!("{}~{}°C", today_min, today_max),
+        "tomorrow": {
+            "range_c": format!("{}~{}°C", tomorrow_min, tomorrow_max),
+            "desc": tomorrow_desc
+        }
+    })
 }
 
 async fn fetch_weather() -> Option<Value> {
