@@ -488,6 +488,57 @@ fn read_file_tail_string(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn parse_codex_rate_limits(
+    rl: &serde_json::Value,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    // Skip auxiliary empty buckets like `premium` where limit_id != "codex"
+    if let Some(lid) = rl.get("limit_id").and_then(|x| x.as_str()) {
+        if lid != "codex" {
+            return None;
+        }
+    }
+
+    let mut m = serde_json::Map::new();
+    let slots = [
+        ("primary", false),
+        ("secondary", true),
+    ];
+    for (slot, default_is_7d) in slots {
+        let Some(bucket) = rl.get(slot).and_then(|x| x.as_object()) else {
+            continue;
+        };
+        let Some(used) = bucket.get("used_percent").and_then(|x| x.as_f64()) else {
+            continue;
+        };
+        let rem = (100.0 - used).clamp(0.0, 100.0).round();
+        let reset = bucket.get("resets_at").and_then(|x| x.as_f64());
+        // Some plans only expose a weekly window (or place a multi-day window in `primary`).
+        // Classify by `window_minutes` when present (>= 24h => 7D), otherwise by slot role.
+        let is_7d = bucket
+            .get("window_minutes")
+            .and_then(|x| x.as_f64())
+            .map(|mins| mins >= 1440.0)
+            .unwrap_or(default_is_7d);
+        if is_7d {
+            m.insert("rem_7d".into(), serde_json::json!(rem));
+            if let Some(r) = reset {
+                m.insert("reset_7d".into(), serde_json::json!(r));
+            }
+        } else {
+            m.insert("rem_5h".into(), serde_json::json!(rem));
+            if let Some(r) = reset {
+                m.insert("reset_5h".into(), serde_json::json!(r));
+            }
+        }
+    }
+
+    if m.is_empty() {
+        None
+    } else {
+        Some(m)
+    }
+}
+
 fn read_codex_quota(home: &Path) -> Option<serde_json::Value> {
     let root = home.join(".codex").join("sessions");
     let (_, latest_file) = newest_mtime_in(&root, &[".jsonl"], 5)?;
@@ -505,31 +556,9 @@ fn read_codex_quota(home: &Path) -> Option<serde_json::Value> {
                     .pointer("/payload/rate_limits")
                     .or_else(|| v.pointer("/rate_limits"));
                 if let Some(rl) = rl {
-                    // Skip auxiliary empty buckets like `premium` where primary/secondary are null
-                    if let Some(lid) = rl.get("limit_id").and_then(|x| x.as_str()) {
-                        if lid != "codex" {
-                            continue;
-                        }
+                    if let Some(m) = parse_codex_rate_limits(rl) {
+                        return Some(serde_json::Value::Object(m));
                     }
-                    let Some(used_5h) = rl.pointer("/primary/used_percent").and_then(|x| x.as_f64()) else {
-                        continue;
-                    };
-                    let used_7d = rl
-                        .pointer("/secondary/used_percent")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0);
-                    let reset_5h = rl.pointer("/primary/resets_at").and_then(|x| x.as_f64());
-                    let reset_7d = rl.pointer("/secondary/resets_at").and_then(|x| x.as_f64());
-                    let mut m = serde_json::Map::new();
-                    m.insert("rem_5h".into(), serde_json::json!((100.0 - used_5h).clamp(0.0, 100.0).round()));
-                    m.insert("rem_7d".into(), serde_json::json!((100.0 - used_7d).clamp(0.0, 100.0).round()));
-                    if let Some(r) = reset_5h {
-                        m.insert("reset_5h".into(), serde_json::json!(r));
-                    }
-                    if let Some(r) = reset_7d {
-                        m.insert("reset_7d".into(), serde_json::json!(r));
-                    }
-                    return Some(serde_json::Value::Object(m));
                 }
             }
         }
@@ -1167,5 +1196,46 @@ mod tests {
         let (a5, _) = evaluate_quota_recoveries(&q5, now + 60.0, &mut depleted);
         assert_eq!(a5.len(), 1);
         assert_eq!(a5[0].agent, "antigravity");
+    }
+
+    #[test]
+    fn test_parse_codex_rate_limits_handles_missing_5h_and_window_minutes() {
+        // 1. Standard 5H + 7D
+        let std_rl = serde_json::json!({
+            "limit_id": "codex",
+            "primary": { "used_percent": 30.0, "window_minutes": 300, "resets_at": 1000.0 },
+            "secondary": { "used_percent": 15.0, "window_minutes": 10080, "resets_at": 2000.0 }
+        });
+        let m1 = parse_codex_rate_limits(&std_rl).unwrap();
+        assert_eq!(m1.get("rem_5h").and_then(|v| v.as_f64()), Some(70.0));
+        assert_eq!(m1.get("rem_7d").and_then(|v| v.as_f64()), Some(85.0));
+
+        // 2. Plan without 5H limit (primary is null, only secondary 7D exists)
+        let weekly_only = serde_json::json!({
+            "limit_id": "codex",
+            "primary": null,
+            "secondary": { "used_percent": 40.0, "window_minutes": 10080, "resets_at": 3000.0 }
+        });
+        let m2 = parse_codex_rate_limits(&weekly_only).unwrap();
+        assert!(m2.get("rem_5h").is_none());
+        assert_eq!(m2.get("rem_7d").and_then(|v| v.as_f64()), Some(60.0));
+
+        // 3. Plan where primary itself is a 7D window (window_minutes = 10080)
+        let primary_weekly = serde_json::json!({
+            "limit_id": "codex",
+            "primary": { "used_percent": 25.0, "window_minutes": 10080, "resets_at": 4000.0 }
+        });
+        let m3 = parse_codex_rate_limits(&primary_weekly).unwrap();
+        assert!(m3.get("rem_5h").is_none());
+        assert_eq!(m3.get("rem_7d").and_then(|v| v.as_f64()), Some(75.0));
+
+        // 4. Plan with only 5H does not fabricate a fake 100% 7D bar
+        let only_5h = serde_json::json!({
+            "limit_id": "codex",
+            "primary": { "used_percent": 20.0, "window_minutes": 300 }
+        });
+        let m4 = parse_codex_rate_limits(&only_5h).unwrap();
+        assert_eq!(m4.get("rem_5h").and_then(|v| v.as_f64()), Some(80.0));
+        assert!(m4.get("rem_7d").is_none());
     }
 }

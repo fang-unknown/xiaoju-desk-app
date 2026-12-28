@@ -6527,10 +6527,15 @@ function drawEyesLockscreen(t, alpha) {
         }
         ctx.restore();
 
-        // 5H 剩余额度极简光环（无文字干扰，<20% 琥珀，<10% 呼吸红）
+        // 剩余额度极简光环（优先 5H，无 5H 限制的套餐自动退回 7D；<20% 琥珀，<10% 呼吸红）
         const qInfo = P.ai_quotas && P.ai_quotas[appKey];
-        if (qInfo && typeof qInfo.rem_5h === 'number') {
-          const pct = Math.max(0, Math.min(100, qInfo.rem_5h)) / 100;
+        const qRem = qInfo
+          ? (typeof qInfo.rem_5h === 'number'
+              ? qInfo.rem_5h
+              : (typeof qInfo.rem_7d === 'number' ? qInfo.rem_7d : null))
+          : null;
+        if (qRem !== null) {
+          const pct = Math.max(0, Math.min(100, qRem)) / 100;
           const rCol = pct < 0.10 ? '#ff3b5c' : pct < 0.20 ? '#fbbf24' : accent;
           const rAlpha = pct < 0.10 ? (0.48 + 0.45 * Math.sin(t * 0.009)) : 0.88;
           ctx.save();
@@ -8404,24 +8409,64 @@ function drawPixelCatCamp(t, alpha) {
     const qCol = (rem) => rem == null ? '#64748b' : rem < 10 ? '#ff5252' : rem < 25 ? '#fbbf24' : '#22d3ee';
     const cx5 = typeof cx.rem_5h === 'number' ? cx.rem_5h : null;
     const cx7 = typeof cx.rem_7d === 'number' ? cx.rem_7d : null;
-    rpgBar('CODEX 5H', cx5 != null ? `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置 (${cx.plan || 'plus'})` : '等待同步…', cx5 ?? 0, qCol(cx5), 76);
-    rpgBar('CODEX 7D', cx7 != null ? `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置` : '--', cx7 ?? 0, cx7 != null && cx7 < 20 ? '#fbbf24' : '#38bdf8', 118);
-
     const cl5 = typeof cl.rem_5h === 'number' ? cl.rem_5h : null;
     const cl7 = typeof cl.rem_7d === 'number' ? cl.rem_7d : null;
-    rpgBar('CLAUDE 5H', cl5 != null ? `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}` : '等待同步…', cl5 ?? 0, cl5 != null && cl5 < 20 ? '#fbbf24' : '#ff7b47', 174);
-    rpgBar('CLAUDE 7D', cl7 != null ? `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}` : '--', cl7 ?? 0, '#fb923c', 216);
-
     const ag5 = typeof ag.rem_5h === 'number' ? ag.rem_5h : null;
     const ag7 = typeof ag.rem_7d === 'number' ? ag.rem_7d : null;
+
+    let qy = 76;
+    const stepBar = 42;
+    const stepGap = 14;
+    let shownAny = false;
+
+    if (cx5 != null || cx7 != null) {
+      shownAny = true;
+      if (cx5 != null) {
+        rpgBar('CODEX 5H', `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置${cx.plan ? ` (${cx.plan})` : ''}`, cx5, qCol(cx5), qy);
+        qy += stepBar;
+      }
+      if (cx7 != null) {
+        rpgBar('CODEX 7D', `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置`, cx7, cx7 < 20 ? '#fbbf24' : '#38bdf8', qy);
+        qy += stepBar;
+      }
+      qy += stepGap;
+    }
+
+    if (cl5 != null || cl7 != null) {
+      shownAny = true;
+      if (cl5 != null) {
+        rpgBar('CLAUDE 5H', `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}`, cl5, cl5 < 20 ? '#fbbf24' : '#ff7b47', qy);
+        qy += stepBar;
+      }
+      if (cl7 != null) {
+        rpgBar('CLAUDE 7D', `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}`, cl7, '#fb923c', qy);
+        qy += stepBar;
+      }
+      qy += stepGap;
+    }
+
     if (ag5 != null || ag7 != null) {
-      rpgBar('AGY 5H', ag5 != null ? `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次` : '--', ag5 ?? 0, ag5 != null && ag5 < 20 ? '#fbbf24' : '#4285f4', 272);
-      rpgBar('AGY 7D', ag7 != null ? `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟` : '--', ag7 ?? 0, '#60a5fa', 314);
-    } else {
+      shownAny = true;
+      if (ag5 != null) {
+        rpgBar('AGY 5H', `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次`, ag5, ag5 < 20 ? '#fbbf24' : '#4285f4', qy);
+        qy += stepBar;
+      }
+      if (ag7 != null) {
+        rpgBar('AGY 7D', `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟`, ag7, '#60a5fa', qy);
+        qy += stepBar;
+      }
+    } else if ((ag.runs_today ?? 0) > 0 || (ag.mins_today ?? 0) > 0) {
+      shownAny = true;
       ctx.fillStyle = '#ffe57f'; ctx.font = '700 11px monospace';
-      ctx.fillText('♦ ANTIGRAVITY TODAY', rx, 274);
+      ctx.fillText('♦ ANTIGRAVITY TODAY', rx, qy);
       ctx.fillStyle = '#93c5fd'; ctx.font = '600 13px monospace';
-      ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, 298);
+      ctx.fillText(`运行 ${ag.runs_today ?? 0} 次  ·  累计 ${ag.mins_today ?? 0} 分钟`, rx, qy + 22);
+    }
+
+    if (!shownAny) {
+      ctx.fillStyle = 'rgba(148,163,184,0.75)';
+      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.fillText('当前未检测到带额度窗口的订阅会话', rx, 96);
     }
   }
 
