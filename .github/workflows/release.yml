@@ -109,9 +109,8 @@ jobs:
           foreach ($f in Get-ChildItem "apps/desktop/src-tauri/libs" -Filter "*.dll" -ErrorAction SilentlyContinue) {
             $res["libs/$($f.Name)"] = $f.Name
           }
-          if (Test-Path "apps/desktop/src-tauri/helpers/xiaoju-desk-hook.exe") {
-            $res["helpers/xiaoju-desk-hook.exe"] = "xiaoju-desk-hook.exe"
-          }
+          # Note: Tauri automatically bundles the [[bin]] target xiaoju-desk-hook.exe alongside the main exe;
+          # adding it again under bundle.resources triggers WiX ICE30 duplicate component error.
           $cfg.bundle.resources = $res
           $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $p -Encoding UTF8
 
