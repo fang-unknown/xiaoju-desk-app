@@ -928,6 +928,44 @@ impl AppState {
         self.approval_notify.notify_waiters();
     }
 
+    /// Dismiss a pending approval when the desktop hook disconnects (e.g. user approved/denied
+    /// directly on the computer) or times out, without inflating phone-approval stats.
+    pub fn dismiss_approval(&self, id: &str) {
+        let mut removed = false;
+        let next_front = if let Ok(mut guard) = self.inner.write() {
+            if let Some(pos) = guard.approval_queue.iter().position(|p| p.id == id) {
+                guard.approval_queue.remove(pos);
+                removed = true;
+            }
+            if removed {
+                let now = now_secs();
+                guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0);
+                let len = guard.approval_queue.len();
+                guard.approval_queue.front().cloned().map(|mut ap| {
+                    ap.queue_len = len;
+                    ap
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !removed {
+            return;
+        }
+        match next_front {
+            Some(ap) => {
+                if let Ok(v) = serde_json::to_value(&ap) {
+                    self.broadcast("approval", v);
+                }
+            }
+            None => {
+                self.broadcast("approval", serde_json::Value::Null);
+            }
+        }
+    }
+
     pub fn clear_all_approvals(&self) {
         if let Ok(mut guard) = self.inner.write() {
             guard.approval_queue.clear();

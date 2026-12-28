@@ -665,18 +665,38 @@ struct ApprovalWaitQuery {
     wait: Option<u64>,
 }
 
+struct ApprovalWaitGuard {
+    st: AppState,
+    id: String,
+    resolved: bool,
+}
+
+impl Drop for ApprovalWaitGuard {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.st.dismiss_approval(&self.id);
+        }
+    }
+}
+
 async fn get_approval_wait(
     State(st): State<AppState>,
     Query(q): Query<ApprovalWaitQuery>,
 ) -> Json<serde_json::Value> {
     let wait_sec = q.wait.unwrap_or(60).clamp(1, 90);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_sec);
+    let mut guard = ApprovalWaitGuard {
+        st: st.clone(),
+        id: q.id.clone(),
+        resolved: false,
+    };
     loop {
         let notified = st.approval_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if let Ok(guard) = st.inner.read() {
-            if let Some(dec) = guard.approval_decisions.get(&q.id) {
+        if let Ok(inner) = st.inner.read() {
+            if let Some(dec) = inner.approval_decisions.get(&q.id) {
+                guard.resolved = true;
                 return Json(serde_json::to_value(dec).unwrap_or_default());
             }
         }
