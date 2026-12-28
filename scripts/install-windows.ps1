@@ -9,9 +9,9 @@ $Headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "xiaoju-d
 $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers
 $Tag = $Release.tag_name
 
-$Asset = $Release.assets | Where-Object { $_.name -match '\.msi$' } | Select-Object -First 1
+$Asset = $Release.assets | Where-Object { $_.name -match 'setup\.exe$|\.exe$' } | Select-Object -First 1
 if (-not $Asset) {
-    $Asset = $Release.assets | Where-Object { $_.name -match 'setup\.exe$|\.exe$' } | Select-Object -First 1
+    $Asset = $Release.assets | Where-Object { $_.name -match '\.msi$' } | Select-Object -First 1
 }
 
 if (-not $Asset) {

@@ -58,7 +58,7 @@ xiaoju-desk-app/
 
 ### 手动下载安装包
 
-也可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows `.msi` / `-setup.exe`、macOS Apple Silicon / Intel `.dmg`、Android `.apk`）。
+也可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows `.exe` 安装包、macOS Apple Silicon / Intel `.dmg`、Android `.apk`）。
 
 - **macOS 手动安装说明**：由于开源版本未使用 Apple 付费开发者证书公证，从浏览器下载的 `.dmg` 首次打开可能提示 **「“XiaoJu Desk”已损坏，无法打开」**。将 `XiaoJu Desk.app` 拖入「应用程序」后，在终端执行以下一行命令去掉浏览器下载隔离标记即可正常打开：
   ```bash
