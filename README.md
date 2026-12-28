@@ -39,6 +39,18 @@ xiaoju-desk-app/
     └── mobile-ios/             # iOS Swift 极薄原生壳
 ```
 
+## 下载与安装
+
+可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows 安装版 / 便携 ZIP、macOS Apple Silicon / Intel DMG、Android APK）。
+
+### macOS 首次打开说明
+
+由于开源版本未使用 Apple 付费开发者证书公证，从浏览器下载的 `.dmg` 会被 macOS 自动打上隔离标记，首次打开可能提示 **「“XiaoJu Desk”已损坏，无法打开」**。将 `XiaoJu Desk.app` 拖入「应用程序」后，在终端执行以下一行命令去掉浏览器下载隔离标记即可正常打开：
+
+```bash
+xattr -cr "/Applications/XiaoJu Desk.app"
+```
+
 ## 本地构建
 
 ### 桌面端（macOS / Windows）

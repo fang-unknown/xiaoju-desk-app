@@ -90,7 +90,9 @@ jobs:
           p = "apps/desktop/src-tauri/tauri.conf.json"
           cfg = json.load(open(p))
           mac = cfg.setdefault("bundle", {}).setdefault("macOS", {})
-          mac.pop("signingIdentity", None)
+          # Use ad-hoc bundle signing ("-") so macOS TCC binds permissions to the .app bundle
+          # (CFBundleIdentifier + AppIcon.icns) instead of showing a bare exec icon.
+          mac["signingIdentity"] = "-"
           dylibs = sorted(glob.glob("apps/desktop/src-tauri/libs/*.dylib"))
           if dylibs:
               mac["frameworks"] = ["libs/" + os.path.basename(f) for f in dylibs]
@@ -123,7 +125,14 @@ jobs:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
           releaseName: "XiaoJu Desk ${{ github.ref_name }}"
-          releaseBody: "XiaoJu Desk 桌面端（Windows x64 安装版/便携版、macOS Apple Silicon / Intel）与 Android 手机端发行版。"
+          releaseBody: |
+            XiaoJu Desk 桌面端（Windows x64 安装版/便携版、macOS Apple Silicon / Intel）与 Android 手机端发行版。
+
+            > **macOS 首次打开提示「已损坏，无法打开」？**
+            > 开源版本未购买 Apple 付费开发者公证，浏览器下载会自动附加隔离标记。将 App 拖入「应用程序」后，在终端执行一行命令即可正常打开：
+            > ```bash
+            > xattr -cr "/Applications/XiaoJu Desk.app"
+            > ```
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
