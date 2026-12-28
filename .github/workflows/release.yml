@@ -94,7 +94,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ github.ref_name }}"
+          $tag = ("${{ github.ref_name }}" -replace '[^a-zA-Z0-9._-]', '-')
           if (-not $tag -or $tag -eq "main") { $tag = "dev" }
           $stage = Join-Path $env:RUNNER_TEMP "xiaoju-win-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -286,7 +286,7 @@ jobs:
 
       - name: Rename APK with version tag
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG=$(echo "${{ github.ref_name }}" | tr '/ ' '--')
           if [ -z "$TAG" ] || [ "$TAG" = "main" ]; then TAG="dev"; fi
           cp apps/mobile-android/app/build/outputs/apk/release/app-release.apk "XiaoJu-Desk-${TAG}-android.apk"
           ls -lh "XiaoJu-Desk-${TAG}-android.apk"
