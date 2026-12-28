@@ -23,10 +23,15 @@ case "$ARCH" in
 esac
 echo "    检测到: $ARCH_LABEL"
 
-echo "==> 正在查询 GitHub Releases 最新版本..."
-RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/latest")"
+if [[ -n "${XIAOJU_DMG_URL:-}" ]]; then
+  DOWNLOAD_URL="$XIAOJU_DMG_URL"
+  TAG_NAME="${XIAOJU_TAG_NAME:-local-test}"
+  echo "==> 使用指定测试镜像: ${DOWNLOAD_URL}"
+else
+  echo "==> 正在查询 GitHub Releases 最新版本..."
+  RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${REPO}/releases/latest")"
 
-DOWNLOAD_URL="$(python3 -c '
+  DOWNLOAD_URL="$(python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 arch = sys.argv[1]
@@ -45,7 +50,8 @@ for a in assets:
         sys.exit(0)
 ' "$ARCH_PATTERN" <<< "$RELEASE_JSON")"
 
-TAG_NAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("tag_name", ""))' <<< "$RELEASE_JSON")"
+  TAG_NAME="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("tag_name", ""))' <<< "$RELEASE_JSON")"
+fi
 
 if [[ -z "$DOWNLOAD_URL" ]]; then
   echo "未在最新 Release (${TAG_NAME:-unknown}) 中找到适合 ${ARCH_LABEL} 的 .dmg 安装包。" >&2

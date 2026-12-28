@@ -254,31 +254,40 @@ pub fn spawn_startup_check() {
     });
 }
 
-fn extract_https_host(url: &str) -> Option<&str> {
-    let rest = url.trim().strip_prefix("https://")?;
+fn extract_host_with_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let rest = url.trim().strip_prefix(scheme)?;
     let host_port = rest.split('/').next()?.split('?').next()?;
     let host = host_port.split(':').next()?.trim();
     if host.is_empty() { None } else { Some(host) }
 }
 
 pub fn is_allowed_update_url(url: &str, cfg_endpoint: &str) -> bool {
-    let Some(host) = extract_https_host(url) else {
+    if let Some(host) = extract_host_with_scheme(url, "https://") {
+        let host_lc = host.to_ascii_lowercase();
+        if matches!(
+            host_lc.as_str(),
+            "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+        ) {
+            return true;
+        }
+        if let Some(ep) = resolve_endpoint(cfg_endpoint) {
+            if let Some(ep_host) = extract_host_with_scheme(&ep, "https://") {
+                if host_lc == ep_host.to_ascii_lowercase() {
+                    return true;
+                }
+            }
+        }
         return false;
-    };
-    let host_lc = host.to_ascii_lowercase();
-    if matches!(
-        host_lc.as_str(),
-        "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    ) {
-        return true;
     }
-    if let Some(ep) = resolve_endpoint(cfg_endpoint) {
-        if let Some(ep_host) = extract_https_host(&ep) {
-            if host_lc == ep_host.to_ascii_lowercase() {
-                return true;
+    // Allow local loopback http:// ONLY when the user explicitly configured a loopback endpoint for local testing.
+    if let Some(host) = extract_host_with_scheme(url, "http://") {
+        let host_lc = host.to_ascii_lowercase();
+        if host_lc == "127.0.0.1" || host_lc == "localhost" {
+            if let Some(ep_host) = extract_host_with_scheme(cfg_endpoint, "http://") {
+                return ep_host.eq_ignore_ascii_case(&host_lc);
             }
         }
     }

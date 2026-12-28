@@ -1819,9 +1819,10 @@ function renderUpdateResult(res) {
     if (installBtn) {
       installBtn.style.display = isDirectPkg ? '' : 'none';
     }
-    if (link && (dlUrl || res.release_url)) {
-      link.href = dlUrl || res.release_url;
-      link.style.display = '';
+    if (link) {
+      link.href = dlUrl || res.release_url || '';
+      // 直链支持“立即更新”时不堆砌第三个按钮，仅在非直链或自动更新失败时显示“手动下载”
+      link.style.display = (!isDirectPkg && (dlUrl || res.release_url)) ? '' : 'none';
     }
   } else {
     txt.textContent = `已是最新版本 v${res.current_ver || '0.1.0'}`;
@@ -1835,6 +1836,7 @@ document.getElementById('btn-install-update')?.addEventListener('click', async (
   if (!invoke || !lastUpdateDownloadUrl) return;
   const btn = ev.currentTarget;
   const checkBtn = document.getElementById('btn-check-update');
+  const link = document.getElementById('update-download-link');
   const txt = document.getElementById('update-status-text');
   const errEl = document.getElementById('update-inline-err');
   if (errEl) { errEl.textContent = ''; errEl.style.display = 'none'; }
@@ -1850,6 +1852,7 @@ document.getElementById('btn-install-update')?.addEventListener('click', async (
       errEl.style.display = 'block';
     }
     if (txt) txt.textContent = '自动更新未完成，可重试或点击“手动下载”';
+    if (link && link.href) link.style.display = '';
     btn.disabled = false;
     if (checkBtn) checkBtn.disabled = false;
   }
