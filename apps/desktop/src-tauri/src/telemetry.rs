@@ -261,83 +261,81 @@ pub async fn check_for_updates(manual: bool) -> UpdateCheckResult {
 
     let mut endpoint_res: Option<Result<UpdateCheckResult, String>> = None;
     if let Some(endpoint) = endpoint_opt {
-        let should_ping = manual || (telemetry_allowed && cfg.telemetry.last_ping_day != today);
-        if should_ping {
-            let install_id = if telemetry_allowed {
-                ensure_install_id()
-            } else {
-                String::new()
-            };
-            let payload = serde_json::json!({
-                "install_id": install_id,
-                "platform": current_platform(),
-                "arch": std::env::consts::ARCH,
-                "app_ver": cur,
-                "os_ver": std::env::consts::OS,
-            });
-            let r = async {
-                let resp = crate::http_client::client()
-                    .post(&endpoint)
-                    .timeout(Duration::from_secs(6))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| format!("网络请求失败: {}", e))?;
-                if !resp.status().is_success() {
-                    return Err(format!("更新检查返回 HTTP {}", resp.status()));
-                }
-                let val: serde_json::Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("响应解析失败: {}", e))?;
-                let latest_ver = val
-                    .get("latest_ver")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&cur)
-                    .trim_start_matches(['v', 'V'])
-                    .to_string();
-                let has_update = val
-                    .get("has_update")
+        let should_record_heartbeat = telemetry_allowed && cfg.telemetry.last_ping_day != today;
+        let install_id = if should_record_heartbeat {
+            ensure_install_id()
+        } else {
+            String::new()
+        };
+        let payload = serde_json::json!({
+            "install_id": install_id,
+            "platform": current_platform(),
+            "arch": std::env::consts::ARCH,
+            "app_ver": cur,
+            "os_ver": std::env::consts::OS,
+        });
+        let r = async {
+            let resp = crate::http_client::client()
+                .post(&endpoint)
+                .timeout(Duration::from_secs(6))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("网络请求失败: {}", e))?;
+            if !resp.status().is_success() {
+                return Err(format!("更新检查返回 HTTP {}", resp.status()));
+            }
+            let val: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("响应解析失败: {}", e))?;
+            let latest_ver = val
+                .get("latest_ver")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&cur)
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            let has_update = val
+                .get("has_update")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| is_newer_version(&latest_ver, &cur));
+            Ok(UpdateCheckResult {
+                current_ver: cur.clone(),
+                latest_ver,
+                has_update,
+                force_update: val
+                    .get("force_update")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| is_newer_version(&latest_ver, &cur));
-                Ok(UpdateCheckResult {
-                    current_ver: cur.clone(),
-                    latest_ver,
-                    has_update,
-                    force_update: val
-                        .get("force_update")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    download_url: val
-                        .get("download_url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    release_url: val
-                        .get("release_url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    changelog: val
-                        .get("changelog")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    checked_at: now_secs(),
-                    error: None,
-                })
-            }
-            .await;
-
-            if r.is_ok() && telemetry_allowed {
-                let mut latest_cfg = config::load_config();
-                if latest_cfg.telemetry.last_ping_day != today {
-                    latest_cfg.telemetry.last_ping_day = today;
-                    let _ = config::save_config(&latest_cfg);
-                }
-            }
-            endpoint_res = Some(r);
+                    .unwrap_or(false),
+                download_url: val
+                    .get("download_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                release_url: val
+                    .get("release_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                changelog: val
+                    .get("changelog")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                checked_at: now_secs(),
+                error: None,
+            })
         }
+        .await;
+
+        if r.is_ok() && should_record_heartbeat {
+            let mut latest_cfg = config::load_config();
+            if latest_cfg.telemetry.last_ping_day != today {
+                latest_cfg.telemetry.last_ping_day = today;
+                let _ = config::save_config(&latest_cfg);
+            }
+        }
+        endpoint_res = Some(r);
     }
 
     let final_res = match endpoint_res {

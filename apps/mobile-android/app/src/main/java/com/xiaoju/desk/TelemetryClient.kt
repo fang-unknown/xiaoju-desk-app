@@ -136,8 +136,9 @@ class TelemetryClient(context: Context) {
             var endpointObj: JSONObject? = null
             var endpointErr: String? = null
 
-            if (endpoint.isNotEmpty() && (manual || (allowed && prefs.getString(KEY_LAST_PING_DAY, "") != today))) {
-                val installId = if (allowed) ensureInstallId() else ""
+            if (endpoint.isNotEmpty()) {
+                val shouldRecordHeartbeat = allowed && prefs.getString(KEY_LAST_PING_DAY, "") != today
+                val installId = if (shouldRecordHeartbeat) ensureInstallId() else ""
                 val payload = JSONObject()
                     .put("install_id", installId)
                     .put("platform", "android")
