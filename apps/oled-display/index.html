@@ -903,8 +903,16 @@ async function captureVisionFrame(reqId, camera = 'user') {
   }
 }
 
+let voicePhaseChangedAt = 0;
+let lastVoicePhaseKey = '';
+
 function applyRemoteVoiceState(j) {
   if (!j || !j.phase) return;
+  const key = `${j.phase}|${j.text || ''}`;
+  if (key !== lastVoicePhaseKey) {
+    lastVoicePhaseKey = key;
+    voicePhaseChangedAt = performance.now();
+  }
   V = j;
   const active = j.phase === 'listening' || j.phase === 'looking' || j.phase === 'thinking' || j.phase === 'speaking';
   if (active) {
@@ -913,6 +921,8 @@ function applyRemoteVoiceState(j) {
     if (scene === 'camp' || scene === 'opening' || scene === 'closing') {
       scene = 'eyes';
     }
+  } else {
+    voiceSubHideAt = 0;
   }
   if (j.phase === 'speaking' && j.utterance_id && j.utterance_id !== seenUtteranceId) {
     seenUtteranceId = j.utterance_id;
@@ -985,7 +995,25 @@ window.returnToEyesScene = function (onlyIfOpening) {
 };
 
 function isVoiceStageActive(t) {
-  return V.phase === 'listening' || V.phase === 'looking' || V.phase === 'thinking' || V.phase === 'speaking' || (t < voiceSubHideAt && !!V.text);
+  const phase = V.phase;
+  if (phase === 'speaking') {
+    const maxSpeakMs = Math.max(15000, (V.text || '').length * 350 + 6000);
+    if (voicePhaseChangedAt > 0 && (t - voicePhaseChangedAt) > maxSpeakMs) {
+      V.phase = 'idle';
+      voiceSubHideAt = 0;
+      return false;
+    }
+    return true;
+  }
+  if (phase === 'listening' || phase === 'looking' || phase === 'thinking') {
+    if (voicePhaseChangedAt > 0 && (t - voicePhaseChangedAt) > 35000) {
+      V.phase = 'idle';
+      voiceSubHideAt = 0;
+      return false;
+    }
+    return true;
+  }
+  return (t < voiceSubHideAt && !!V.text);
 }
 
 function wrapVoiceLines(text, maxW, maxLines) {

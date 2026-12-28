@@ -250,7 +250,12 @@ pub async fn speak_with_system_tts(text: &str, cfg: &VoiceConfig) {
         return;
     }
     let _serial = tts_serial_lock().lock().await;
-    speak_tts_inner(text, cfg).await;
+    let max_secs = ((text.chars().count() as u64) / 3 + 12).clamp(15, 45);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(max_secs),
+        speak_tts_inner(text, cfg),
+    )
+    .await;
 }
 
 /// Speak proactively while syncing the OLED voice stage (speaking animation + subtitle),
@@ -290,7 +295,12 @@ async fn speak_with_stage_ex(
     speaking_vs.ts = now_secs();
     state.set_voice_state(speaking_vs);
 
-    speak_tts_inner(clean, cfg).await;
+    let max_secs = ((clean.chars().count() as u64) / 3 + 12).clamp(15, 45);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(max_secs),
+        speak_tts_inner(clean, cfg),
+    )
+    .await;
 
     let cur = state.get_voice_state();
     if cur.status != "speaking" {

@@ -327,24 +327,81 @@ class StandaloneMcpClient {
         return out
     }
 
+    private fun fetchThePaperNews(query: String): JSONArray {
+        val out = JSONArray()
+        try {
+            val payload = JSONObject()
+                .put("word", query)
+                .put("pageNum", 1)
+                .put("pageSize", 5)
+                .put("orderType", 3)
+                .toString()
+            val req = Request.Builder()
+                .url("https://api.thepaper.cn/search/web/news")
+                .header("User-Agent", "Mozilla/5.0")
+                .post(payload.toRequestBody(JSON_MEDIA))
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return out
+                val list = JSONObject(resp.body?.string().orEmpty())
+                    .optJSONObject("data")
+                    ?.optJSONArray("list") ?: return out
+                for (i in 0 until list.length().coerceAtMost(5)) {
+                    val it = list.optJSONObject(i) ?: continue
+                    val title = it.optString("name", "").replace(Regex("<[^>]+>"), "").trim()
+                    val summary = it.optString("summary", "").replace(Regex("<[^>]+>"), "").trim()
+                    val pubTime = it.optString("pubTime", "").trim()
+                    if (title.isNotEmpty()) {
+                        val snip = if (pubTime.isNotEmpty() && summary.isNotEmpty()) "[$pubTime] $summary" else summary
+                        out.put(JSONObject().put("title", title).put("snippet", snip.take(220)))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "fetchThePaperNews failed: ${e.message}")
+        }
+        return out
+    }
+
+    private fun extractSpecificTopic(query: String): String {
+        var s = query.trim()
+        val fillers = listOf(
+            "帮我查一下", "帮我查", "查一下", "搜索一下", "查一查", "了解一下", "告诉我",
+            "具体内容", "详细内容", "怎么回事", "什么情况", "最新消息", "今日新闻", "今天新闻",
+            "最新新闻", "实时新闻", "热点新闻", "头条新闻", "新闻内容", "新闻详情",
+            "今天", "今日", "最新", "实时", "热点", "热搜", "头条", "新闻", "资讯", "大事", "时事",
+            "有什么", "有哪些", "展开讲讲", "说说", "讲讲", "具体", "详情", "内容", "一下", "的"
+        )
+        for (f in fillers) s = s.replace(f, " ")
+        return s.replace(Regex("\\s+"), " ").trim()
+    }
+
     fun webSearch(query: String): String {
         val q = query.trim()
         if (q.isEmpty()) return """{"ok":false,"error":"搜索关键词为空"}"""
-        val isNews = Regex("新闻|头条|热点|热搜|资讯|大事|时事|今日|今天").containsMatchIn(q)
-        if (isNews) {
+        val isNews = Regex("新闻|头条|热点|热搜|资讯|大事|时事|今日|今天|最新").containsMatchIn(q)
+        val topic = extractSpecificTopic(q)
+        if (isNews && topic.length < 2) {
             var res = fetchBaiduHotNews()
             if (res.length() == 0) res = fetchToutiaoHotNews()
             if (res.length() > 0) {
                 return JSONObject().put("ok", true).put("query", q).put("source", "实时热榜").put("results", res).toString()
             }
         }
-        val wikiRes = searchWikipediaZh(q)
+        val searchQ = topic.ifEmpty { q }
+        val paperRes = fetchThePaperNews(searchQ)
+        if (paperRes.length() > 0) {
+            return JSONObject().put("ok", true).put("query", q).put("source", "实时新闻搜索").put("results", paperRes).toString()
+        }
+        val wikiRes = searchWikipediaZh(searchQ)
         if (wikiRes.length() > 0) {
             return JSONObject().put("ok", true).put("query", q).put("source", "维基百科").put("results", wikiRes).toString()
         }
-        val hotFallback = fetchBaiduHotNews()
-        if (hotFallback.length() > 0) {
-            return JSONObject().put("ok", true).put("query", q).put("source", "实时热榜").put("results", hotFallback).toString()
+        if (isNews) {
+            val hotFallback = fetchBaiduHotNews()
+            if (hotFallback.length() > 0) {
+                return JSONObject().put("ok", true).put("query", q).put("source", "实时热榜").put("results", hotFallback).toString()
+            }
         }
         return JSONObject().put("ok", false).put("error", "暂未查到相关实时结果").toString()
     }

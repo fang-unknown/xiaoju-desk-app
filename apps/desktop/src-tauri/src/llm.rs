@@ -844,6 +844,131 @@ async fn fetch_bing_rss(query: &str) -> Vec<Value> {
     results
 }
 
+fn strip_html_tags(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => clean.push(ch),
+            _ => {}
+        }
+    }
+    clean
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+/// Strip generic "today's news" filler words to see if the user asked about a specific topic/story.
+fn extract_specific_search_topic(query: &str) -> String {
+    let mut s = query.trim().to_string();
+    for filler in [
+        "帮我查一下", "帮我查", "查一下", "搜索一下", "查一查", "了解一下", "告诉我",
+        "具体内容", "详细内容", "怎么回事", "什么情况", "最新消息", "今日新闻", "今天新闻",
+        "最新新闻", "实时新闻", "热点新闻", "头条新闻", "新闻内容", "新闻详情",
+        "今天", "今日", "最新", "实时", "热点", "热搜", "头条", "新闻", "资讯", "大事", "时事",
+        "有什么", "有哪些", "展开讲讲", "说说", "讲讲", "具体", "详情", "内容", "一下", "的",
+        "news", "headline", "headlines", "today", "latest",
+    ] {
+        s = s.replace(filler, " ");
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn fetch_thepaper_news(query: &str) -> Vec<Value> {
+    let url = "https://api.thepaper.cn/search/web/news";
+    let body = json!({
+        "word": query,
+        "pageNum": 1,
+        "pageSize": 5,
+        "orderType": 3
+    });
+    let Ok(resp) = crate::http_client::client()
+        .post(url)
+        .timeout(Duration::from_secs(6))
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .json(&body)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(root) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = root.pointer("/data/list").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(5) {
+        let title = strip_html_tags(item.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+        let summary = strip_html_tags(item.get("summary").and_then(|v| v.as_str()).unwrap_or(""));
+        let pub_time = item.get("pubTime").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !title.is_empty() {
+            let mut snippet = summary;
+            if !pub_time.is_empty() {
+                snippet = if snippet.is_empty() {
+                    format!("发布时间: {}", pub_time)
+                } else {
+                    format!("[{}] {}", pub_time, snippet)
+                };
+            }
+            let snippet: String = snippet.chars().take(220).collect();
+            out.push(json!({ "title": title, "snippet": snippet }));
+        }
+    }
+    out
+}
+
+async fn fetch_google_news_rss(query: &str) -> Vec<Value> {
+    let url = format!(
+        "https://news.google.com/rss/search?q={}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+        url_encode_query(query)
+    );
+    let Ok(resp) = crate::http_client::client()
+        .get(&url)
+        .timeout(Duration::from_secs(5))
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let xml = resp.text().await.unwrap_or_default();
+    let mut results = Vec::new();
+    for item in xml.split("<item>").skip(1).take(5) {
+        let title = strip_html_tags(&extract_xml_tag(item, "title"));
+        let desc = strip_html_tags(&extract_xml_tag(item, "description"));
+        let pub_date = extract_xml_tag(item, "pubDate");
+        if !title.is_empty() {
+            let snippet: String = if !pub_date.is_empty() && !desc.is_empty() {
+                format!("[{}] {}", pub_date, desc)
+            } else if !desc.is_empty() {
+                desc
+            } else {
+                pub_date
+            }
+            .chars()
+            .take(220)
+            .collect();
+            results.push(json!({ "title": title, "snippet": snippet }));
+        }
+    }
+    results
+}
+
 async fn run_web_search(query: &str) -> String {
     let q = query.trim();
     if q.is_empty() {
@@ -853,8 +978,10 @@ async fn run_web_search(query: &str) -> String {
     let is_news = ["新闻", "头条", "热点", "热搜", "资讯", "大事", "时事", "今日", "今天", "最新", "news", "headline"]
         .iter()
         .any(|k| q_lower.contains(k));
+    let topic = extract_specific_search_topic(q);
 
-    if is_news {
+    // 1. Generic "what's in the news today" -> realtime hot boards
+    if is_news && topic.chars().count() < 2 {
         let mut results = fetch_baidu_hot_news().await;
         if results.is_empty() {
             results = fetch_toutiao_hot_news().await;
@@ -864,22 +991,44 @@ async fn run_web_search(query: &str) -> String {
         }
     }
 
-    let bing_res = fetch_bing_rss(q).await;
+    let search_q = if !topic.is_empty() { topic.as_str() } else { q };
+
+    // 2. Specific news / topic query -> Google News RSS + ThePaper (domestic direct)
+    let (gnews, thepaper) = tokio::join!(
+        fetch_google_news_rss(search_q),
+        fetch_thepaper_news(search_q)
+    );
+    let mut combined = Vec::new();
+    for item in gnews.into_iter().take(3) {
+        combined.push(item);
+    }
+    for item in thepaper.into_iter().take(3) {
+        combined.push(item);
+    }
+    if !combined.is_empty() {
+        return json!({ "ok": true, "query": q, "source": "实时新闻搜索", "results": combined }).to_string();
+    }
+
+    // 3. Fallback to Bing RSS & Zh-Wikipedia
+    let bing_res = fetch_bing_rss(search_q).await;
     if !bing_res.is_empty() {
         return json!({ "ok": true, "query": q, "source": "必应搜索", "results": bing_res }).to_string();
     }
 
-    let wiki_res = fetch_wikipedia_zh(q).await;
+    let wiki_res = fetch_wikipedia_zh(search_q).await;
     if !wiki_res.is_empty() {
         return json!({ "ok": true, "query": q, "source": "维基百科", "results": wiki_res }).to_string();
     }
 
-    let mut hot_fallback = fetch_baidu_hot_news().await;
-    if hot_fallback.is_empty() {
-        hot_fallback = fetch_toutiao_hot_news().await;
-    }
-    if !hot_fallback.is_empty() {
-        return json!({ "ok": true, "query": q, "source": "实时热榜", "results": hot_fallback }).to_string();
+    // 4. Last resort: hot news board when user asked for news
+    if is_news {
+        let mut hot_fallback = fetch_baidu_hot_news().await;
+        if hot_fallback.is_empty() {
+            hot_fallback = fetch_toutiao_hot_news().await;
+        }
+        if !hot_fallback.is_empty() {
+            return json!({ "ok": true, "query": q, "source": "实时热榜", "results": hot_fallback }).to_string();
+        }
     }
 
     json!({ "ok": false, "error": "暂未查到相关实时结果" }).to_string()
