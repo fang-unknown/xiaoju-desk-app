@@ -1423,8 +1423,10 @@ fn foreground_exe_basename() -> Option<String> {
     }
 }
 
-fn active_im_chime_labels() -> Vec<(&'static str, &'static str)> {
-    let mut found = Vec::new();
+/// Returns `(label, color, peak)` for every IM process that currently has an
+/// `AudioSessionStateActive` WASAPI render session on any active output endpoint.
+fn active_im_audio_sessions() -> Vec<(&'static str, &'static str, f32)> {
+    let mut found: Vec<(&'static str, &'static str, f32)> = Vec::new();
     unsafe {
         let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -1470,12 +1472,17 @@ fn active_im_chime_labels() -> Vec<(&'static str, &'static str)> {
                 let Some((label, color)) = classify_win_im_exe(&exe) else {
                     continue;
                 };
-                if let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() {
-                    if let Ok(peak) = meter.GetPeakValue() {
-                        if peak > 0.002 && !found.iter().any(|(l, _)| *l == label) {
-                            found.push((label, color));
-                        }
+                let peak = ctrl
+                    .cast::<IAudioMeterInformation>()
+                    .ok()
+                    .and_then(|m| m.GetPeakValue().ok())
+                    .unwrap_or(0.0);
+                if let Some(existing) = found.iter_mut().find(|(l, _, _)| *l == label) {
+                    if peak > existing.2 {
+                        existing.2 = peak;
                     }
+                } else {
+                    found.push((label, color, peak));
                 }
             }
         }
@@ -1495,6 +1502,8 @@ pub fn spawn_im_unread_thread() {
             }
             let mut last_chime: std::collections::HashMap<&'static str, Instant> =
                 std::collections::HashMap::new();
+            let mut prev_active_labels: std::collections::HashSet<&'static str> =
+                std::collections::HashSet::new();
             loop {
                 let fg_label = foreground_exe_basename()
                     .and_then(|e| classify_win_im_exe(&e))
@@ -1514,13 +1523,26 @@ pub fn spawn_im_unread_thread() {
                     .filter_map(|e| classify_win_im_exe(e).map(|(l, _)| l))
                     .collect();
 
-                for (label, color) in active_im_chime_labels() {
+                let sessions = active_im_audio_sessions();
+                let mut cur_active_labels: std::collections::HashSet<&'static str> =
+                    std::collections::HashSet::new();
+
+                for (label, color, peak) in sessions {
+                    cur_active_labels.insert(label);
                     if Some(label) == fg_label || mic_labels.contains(&label) {
+                        continue;
+                    }
+                    // Trigger on either:
+                    // 1. Fresh Inactive -> Active WASAPI session edge (never misses short 200ms chimes)
+                    // 2. Audible peak (> 0.0003) while session stays Active for back-to-back messages
+                    let newly_active = !prev_active_labels.contains(label);
+                    let has_sound = peak > 0.0003;
+                    if !newly_active && !has_sound {
                         continue;
                     }
                     let cooled = last_chime
                         .get(label)
-                        .map(|t0| t0.elapsed() >= Duration::from_millis(2500))
+                        .map(|t0| t0.elapsed() >= Duration::from_millis(1800))
                         .unwrap_or(true);
                     if cooled {
                         last_chime.insert(label, Instant::now());
@@ -1530,8 +1552,9 @@ pub fn spawn_im_unread_thread() {
                         }
                     }
                 }
+                prev_active_labels = cur_active_labels;
 
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::sleep(Duration::from_millis(150));
             }
         });
 }

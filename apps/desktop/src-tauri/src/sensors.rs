@@ -1662,7 +1662,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
         }
     });
 
-    // E. Calendar Next Meeting + Unread App Badges (3s) + Display Dark Mode (30s)
+    // E. Calendar Next Meeting + Unread App Badges (1.5s) + Display Dark Mode (30s)
     let st_cal = state.clone();
     tokio::spawn(async move {
         let mut ticks: u32 = 0;
@@ -1670,7 +1670,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
         let mut alerted_1m: HashSet<String> = HashSet::new();
         let mut prev_unread: HashMap<String, u32> = HashMap::new();
         let mut last_dark: Option<bool> = None;
-        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        let mut interval = tokio::time::interval(Duration::from_millis(1500));
         loop {
             interval.tick().await;
             ticks = ticks.wrapping_add(1);
@@ -1694,7 +1694,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
                             action_payload: String::new(),
                             ttl_ms: 6000,
                             cooldown_key: format!("im:{}", it.label),
-                            cooldown_sec: 12,
+                            cooldown_sec: 4,
                             ts: now,
                         });
                     }
@@ -1702,7 +1702,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
                 prev_unread = cur_map;
                 st_cal.set_unread_badges(badges, true);
 
-                if ticks % 10 == 1 {
+                if ticks % 20 == 1 {
                     let cal = sample_next_calendar_meeting().await;
                     if cal.has_next {
                         let key = format!("{}@{}", cal.title, cal.start_ts as i64);
@@ -1750,7 +1750,7 @@ pub fn spawn_ambient_sensors(state: AppState) {
                 }
             }
 
-            if sensing.auto_brightness_sync && ticks % 10 == 1 {
+            if sensing.auto_brightness_sync && ticks % 20 == 1 {
                 let env = sample_display_env().await;
                 let changed = last_dark.map(|d| d != env.dark_mode).unwrap_or(true);
                 last_dark = Some(env.dark_mode);
