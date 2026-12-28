@@ -451,13 +451,30 @@ class MainActivity : AppCompatActivity() {
             onDesktopFound = { baseUrl ->
                 detectedDesktopUrl = baseUrl
                 notifyDesktopAvailableToWebView(baseUrl)
-                // 已有手动指定/扫码绑定的桌面端或手动独立模式：绝不篡改 lastDesktopUrl，也绝不劫持连接
-                if (forceStandalone || manualDesktopUrl.isNotEmpty()) return@DesktopDiscovery
-                // 已经连着另一台桌面端时：绝不因为局域网其他电脑重启广播 mDNS 就切走
-                if (currentMode == "paired" && desktopBaseUrl.isNotEmpty() && desktopBaseUrl != baseUrl) {
-                    return@DesktopDiscovery
+                // 手动独立模式不自动劫持
+                if (forceStandalone) return@DesktopDiscovery
+                // 若已有手动/扫码绑定的桌面端：只有当旧地址依然在线时才锁住；
+                // 如果电脑切了 Wi-Fi 导致旧 IP 已经 ping 不通，则自动切到新发现的桌面端并提示！
+                if (manualDesktopUrl.isNotEmpty() && manualDesktopUrl != baseUrl) {
+                    if (currentMode == "paired" && probeDesktopPing(manualDesktopUrl)) {
+                        return@DesktopDiscovery
+                    }
+                    if (!probeDesktopPing(manualDesktopUrl)) {
+                        manualDesktopUrl = baseUrl
+                        prefs.edit().putString("manual_desktop_url", baseUrl).apply()
+                        notifyConnectionToast("发现电脑新地址", "已自动重连至桌面端")
+                    } else {
+                        return@DesktopDiscovery
+                    }
                 }
-                // 上次配对过另一台桌面端（如 110）且它依然在线时：优先连回上次那台，绝不误切到新广播的另一台（如 24）
+                // 已经连着另一台桌面端且它依然在线时：不切走；若旧连接已断则切到新 IP
+                if (currentMode == "paired" && desktopBaseUrl.isNotEmpty() && desktopBaseUrl != baseUrl) {
+                    if (probeDesktopPing(desktopBaseUrl)) {
+                        return@DesktopDiscovery
+                    }
+                    notifyConnectionToast("电脑网络已切换", "已自动重连至新地址")
+                }
+                // 上次配对过另一台桌面端且它依然在线时：优先连回上次那台
                 val target = if (lastDesktopUrl.isNotEmpty() && lastDesktopUrl != baseUrl && probeDesktopPing(lastDesktopUrl)) {
                     lastDesktopUrl
                 } else {
@@ -482,11 +499,15 @@ class MainActivity : AppCompatActivity() {
                 if (desktopBaseUrl.isNotEmpty() && lostUrl.isNotEmpty() && desktopBaseUrl != lostUrl) {
                     return@DesktopDiscovery
                 }
+                val wasPaired = currentMode == "paired"
                 currentMode = "standalone"
                 desktopBaseUrl = ""
                 micStreamer.stop()
                 notifyModeToWebView()
                 syncStandaloneVoiceState()
+                if (wasPaired) {
+                    notifyConnectionToast("与电脑断开连接", "网络变更时将自动重连，或点设置重扫")
+                }
             },
         )
 
@@ -506,6 +527,22 @@ class MainActivity : AppCompatActivity() {
         }
         val js = "window.dispatchEvent(new CustomEvent('xiaoju:desktops',{detail:${arr}}));"
         runOnUiThread { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun notifyConnectionToast(title: String, subtitle: String) {
+        val payload = JSONObject()
+            .put("id", "conn-${System.currentTimeMillis()}")
+            .put("kind", "connection")
+            .put("priority", 1)
+            .put("title", title)
+            .put("subtitle", subtitle)
+            .put("ttl_ms", 6000)
+            .put("ts", System.currentTimeMillis() / 1000.0)
+            .toString()
+        val js = "if(typeof window.onAmbientNotice==='function'){window.onAmbientNotice($payload);}"
+        runOnUiThread {
+            if (::webView.isInitialized) webView.evaluateJavascript(js, null)
+        }
     }
 
     private fun notifyUpdateToWebView(json: String) {
@@ -580,6 +617,10 @@ class MainActivity : AppCompatActivity() {
                             micStreamer.stop()
                             notifyModeToWebView()
                             syncStandaloneVoiceState()
+                            notifyConnectionToast("与电脑断开连接", "如已切换 Wi-Fi，将自动发现新地址或请重扫")
+                            // Immediately trigger mDNS/LAN discovery so switching Wi-Fi reconnects quickly
+                            discovery.stop()
+                            discovery.start()
                         }
                     }
                 } else {

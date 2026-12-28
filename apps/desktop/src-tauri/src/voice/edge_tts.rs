@@ -411,8 +411,15 @@ pub async fn synthesize_mp3(text: &str, voice: &str) -> Result<Vec<u8>, String> 
         .map_err(|e| format!("发送 speech.config 失败: {}", e))?;
 
     let req_id = random_hex_32().to_lowercase();
+    let parts: Vec<&str> = voice_name.split('-').collect();
+    let xml_lang = if parts.len() >= 2 && parts[0].len() == 2 && parts[1].len() == 2 {
+        format!("{}-{}", parts[0], parts[1])
+    } else {
+        "zh-CN".to_string()
+    };
     let ssml = format!(
-        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='{}'><prosody pitch='+0Hz' rate='+0%' volume='+0%'>{}</prosody></voice></speak>",
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{}'><voice name='{}'><prosody pitch='+0Hz' rate='+0%' volume='+0%'>{}</prosody></voice></speak>",
+        xml_lang,
         voice_name,
         escape_xml(clean)
     );

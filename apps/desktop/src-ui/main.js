@@ -17,19 +17,31 @@ const TTS_VOICE_PRESETS = {
     { value: 'Sinji', label: 'Sinji（粤语）' },
     { value: 'Samantha', label: 'Samantha（English）' },
   ],
+  windows_sapi: [
+    { value: 'default', label: 'Windows 系统默认音色（离线）' },
+  ],
 };
+
+function isWindowsPlatform() {
+  return /Windows|Win32|Win64/i.test(navigator.userAgent || navigator.platform || '');
+}
 
 function populateTtsVoiceOptions(engine, selectedVoice) {
   const sel = document.getElementById('voice-tts-voice');
   if (!sel) return;
+  const isWin = isWindowsPlatform();
+  const sysPresets = isWin ? TTS_VOICE_PRESETS.windows_sapi : TTS_VOICE_PRESETS.macos_say;
   const targetEngine = engine === 'macos_say' ? 'macos_say' : 'edge_tts';
-  const targetVoice = String(selectedVoice || '').trim() || (targetEngine === 'edge_tts' ? 'zh-CN-XiaoxiaoNeural' : 'Tingting');
-  const targetKey = `${targetEngine}::${targetVoice}`;
+  const defaultSysVoice = isWin ? 'default' : 'Tingting';
+  const targetVoice = String(selectedVoice || '').trim() || (targetEngine === 'edge_tts' ? 'zh-CN-XiaoxiaoNeural' : defaultSysVoice);
+  const targetKey = (isWin && targetEngine === 'macos_say')
+    ? 'macos_say::default'
+    : `${targetEngine}::${targetVoice}`;
 
   const edgeHtml = TTS_VOICE_PRESETS.edge_tts
     .map((o) => `<option value="edge_tts::${o.value}">${o.label}</option>`)
     .join('');
-  const sysHtml = TTS_VOICE_PRESETS.macos_say
+  const sysHtml = sysPresets
     .map((o) => `<option value="macos_say::${o.value}">${o.label}</option>`)
     .join('');
   sel.innerHTML = `<optgroup label="微软高清在线音色（免费）">${edgeHtml}</optgroup><optgroup label="本机系统离线音色">${sysHtml}</optgroup>`;
