@@ -2924,6 +2924,7 @@
         <div class="xj-head">
           <div class="xj-head-left">
             <span class="xj-title">小橘设置</span>
+            <span id="xj-app-ver" class="xj-hint" style="display:none;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"></span>
             <span id="xj-mode-badge" class="xj-badge">独立模式</span>
             <button id="xj-btn-reconnect-desktop" class="xj-chip active" type="button" style="display:none;padding:3px 10px;font-size:11px;margin-left:4px;">一键连回桌面端</button>
             <button id="xj-btn-sync-desktop" class="xj-chip" type="button" style="display:none;padding:3px 10px;font-size:11px;">同步桌面端配置</button>
@@ -3252,6 +3253,7 @@
     // ===== Android Native In-App Update Check & Installer =====
     (function initNativeUpdaterUi() {
       const hasNativeUpdater = Boolean(window.XiaoJuNative && typeof window.XiaoJuNative.checkForUpdates === 'function');
+      const verBadge = document.getElementById('xj-app-ver');
       const btnCheck = document.getElementById('xj-btn-check-update');
       const bar = document.getElementById('xj-update-bar');
       const titleEl = document.getElementById('xj-update-title');
@@ -3266,9 +3268,14 @@
       try {
         currentVer = String(window.XiaoJuNative.getAppVersion?.() || '');
       } catch (_) {}
-      if (currentVer) {
-        btnCheck.textContent = `v${currentVer} · 更新`;
-      }
+      const syncVerBadge = (v) => {
+        if (verBadge && v) {
+          verBadge.textContent = `v${v}`;
+          verBadge.style.display = '';
+        }
+      };
+      syncVerBadge(currentVer);
+      btnCheck.textContent = '检查更新';
 
       const setTriggerDot = (show) => {
         if (!triggerEl) return;
@@ -3285,6 +3292,7 @@
         const dlUrl = String(info.download_url || info.release_url || '').trim();
         const err = info.error ? String(info.error) : '';
         currentVer = cur || currentVer;
+        syncVerBadge(currentVer);
         latestVer = lat;
         latestDownloadUrl = dlUrl;
         btnCheck.disabled = false;
@@ -3296,7 +3304,7 @@
           bar.style.display = 'flex';
           titleEl.textContent = `发现新版本 v${lat}（当前 v${cur}）`;
           subEl.style.color = '#94a3b8';
-          subEl.textContent = '支持国内镜像加速下载，下载后自动调起系统安装器覆盖升级';
+          subEl.textContent = '支持高速通道下载，下载后自动调起系统安装器覆盖升级';
           if (dlUrl && typeof window.XiaoJuNative?.downloadAndInstallUpdate === 'function') {
             btnInstall.style.display = '';
             btnInstall.disabled = false;
@@ -3305,7 +3313,7 @@
             btnInstall.style.display = 'none';
           }
         } else {
-          btnCheck.textContent = cur ? `v${cur} · 更新` : '检查更新';
+          btnCheck.textContent = '检查更新';
           btnCheck.classList.remove('active');
           setTriggerDot(false);
           btnInstall.style.display = 'none';
