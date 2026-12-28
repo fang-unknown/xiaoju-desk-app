@@ -906,10 +906,20 @@ async function captureVisionFrame(reqId, camera = 'user') {
 
 let voicePhaseChangedAt = 0;
 let lastVoicePhaseKey = '';
+let lastVoiceServerTs = 0;
+let voiceFetchInFlight = false;
 
-function applyRemoteVoiceState(j) {
+function applyRemoteVoiceState(j, fromSse = false) {
   if (!j || !j.phase) return;
-  const key = `${j.phase}|${j.text || ''}`;
+  const incomingTs = Number(j.ts) || 0;
+  // Ignore stale polling responses that arrived after a newer SSE voice_state push
+  if (!fromSse && incomingTs > 0 && lastVoiceServerTs > 0 && incomingTs < lastVoiceServerTs - 0.05) {
+    return;
+  }
+  if (incomingTs > lastVoiceServerTs) {
+    lastVoiceServerTs = incomingTs;
+  }
+  const key = `${j.phase}|${j.text || ''}|${Math.floor(incomingTs)}`;
   if (key !== lastVoicePhaseKey) {
     lastVoicePhaseKey = key;
     voicePhaseChangedAt = performance.now();
@@ -960,16 +970,23 @@ window.onVoiceStateUpdate = function (vs) {
     text,
     ts,
     utterance_id: Math.floor(ts * 1000),
-  });
+  }, true);
 };
 
 async function fetchVoiceState() {
   if (window.XiaoJuBridge?.isStandalone?.()) return;
+  if (voiceFetchInFlight) return;
+  voiceFetchInFlight = true;
   try {
-    const j = await (await fetch('/api/voice_state', { cache: 'no-store' })).json();
+    const resp = await fetch('/api/voice_state', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const j = await resp.json();
     if (window.XiaoJuBridge?.isStandalone?.()) return;
-    applyRemoteVoiceState(j);
-  } catch (e) {}
+    applyRemoteVoiceState(j, false);
+  } catch (e) {
+  } finally {
+    voiceFetchInFlight = false;
+  }
 }
 setInterval(fetchVoiceState, 350);
 
@@ -1001,6 +1018,7 @@ function isVoiceStageActive(t) {
     const maxSpeakMs = Math.max(15000, (V.text || '').length * 350 + 6000);
     if (voicePhaseChangedAt > 0 && (t - voicePhaseChangedAt) > maxSpeakMs) {
       V.phase = 'idle';
+      lastVoicePhaseKey = '';
       voiceSubHideAt = 0;
       return false;
     }
@@ -1009,6 +1027,7 @@ function isVoiceStageActive(t) {
   if (phase === 'listening' || phase === 'looking' || phase === 'thinking') {
     if (voicePhaseChangedAt > 0 && (t - voicePhaseChangedAt) > 35000) {
       V.phase = 'idle';
+      lastVoicePhaseKey = '';
       voiceSubHideAt = 0;
       return false;
     }

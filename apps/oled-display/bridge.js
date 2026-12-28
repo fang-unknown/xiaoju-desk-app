@@ -528,6 +528,13 @@
       apiBase = (baseUrl || '').replace(/\/+$/, '');
       if (currentMode === 'standalone') {
         hideAuthBanner();
+      } else {
+        try {
+          const nativeTok = normalizeLanToken(window.XiaoJuNative?.getLanToken?.() || '');
+          if (nativeTok && nativeTok !== lanToken) {
+            lanToken = nativeTok;
+          }
+        } catch (_) {}
       }
       connectEventStream();
       if (currentMode === 'paired') {

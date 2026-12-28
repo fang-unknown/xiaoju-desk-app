@@ -1422,8 +1422,8 @@ mod imp {
                             }));
                         }
                     }
-                    play_chime();
                     set_phase(&state, "listening", "我在听，请说…", None);
+                    play_chime();
                     let _ = flush_mic(&rx, &stop, 0.25);
                     if state.is_external_mic_busy() {
                         ext_cooldown_until = now_secs() + 1.2;
