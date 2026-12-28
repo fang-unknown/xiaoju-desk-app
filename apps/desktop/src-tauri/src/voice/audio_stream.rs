@@ -99,6 +99,19 @@ fn global_audio_buf() -> &'static Mutex<AudioStreamBuffer> {
 }
 
 pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
+    // Ignore pure digital silence (all-zero PCM, e.g. Android AudioFlinger setRecordSilenced when
+    // another app holds the phone mic) so it never zeroes mic_level or suppresses the desktop mic.
+    let has_signal = bytes
+        .chunks_exact(2)
+        .any(|pair| i16::from_le_bytes([pair[0], pair[1]]) != 0);
+    if !has_signal {
+        return serde_json::json!({
+            "ok": true,
+            "routed": "ignored_digital_silence",
+            "utterance_dispatched": false
+        });
+    }
+
     // Always update live mic level from incoming remote PCM, independent of whether offline voice models are installed.
     if bytes.len() >= 2 {
         let count = bytes.len() / 2;

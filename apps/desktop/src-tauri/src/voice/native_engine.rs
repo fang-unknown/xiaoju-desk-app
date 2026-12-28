@@ -437,9 +437,16 @@ mod imp {
             return false;
         }
         let mut samples = Vec::with_capacity(bytes.len() / 2);
+        let mut has_signal = false;
         for pair in bytes.chunks_exact(2) {
             let s = i16::from_le_bytes([pair[0], pair[1]]);
+            if s != 0 {
+                has_signal = true;
+            }
             samples.push(s as f32 / 32768.0);
+        }
+        if !has_signal {
+            return false;
         }
         push_virtual_mic_16k_mono(&samples);
         let tx = match remote_tx_slot().lock() {
@@ -889,6 +896,8 @@ mod imp {
 
     fn build_cpal_stream(
         tx: mpsc::SyncSender<Vec<f32>>,
+        broken_flag: Arc<AtomicBool>,
+        last_cb_ms: Arc<AtomicU64>,
     ) -> Result<(cpal::Stream, String, u32, u16), String> {
         let host = cpal::default_host();
         let device = host
@@ -903,17 +912,22 @@ mod imp {
         let sample_fmt = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
 
-        let err_fn = |err| {
+        let err_flag = broken_flag.clone();
+        let err_fn = move |err| {
             log_line(&format!("cpal stream error: {}", err));
+            err_flag.store(true, Ordering::Relaxed);
         };
 
         let mut resampler = LinearResampler::new(in_rate, SAMPLE_RATE as u32);
         let ch = channels as usize;
+        let cb_ts = last_cb_ms.clone();
+        last_cb_ms.store(now_epoch_ms(), Ordering::Relaxed);
 
         let stream = match sample_fmt {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
+                    cb_ts.store(now_epoch_ms(), Ordering::Relaxed);
                     if is_remote_mic_active() {
                         return;
                     }
@@ -930,6 +944,7 @@ mod imp {
             cpal::SampleFormat::I16 => device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
+                    cb_ts.store(now_epoch_ms(), Ordering::Relaxed);
                     if is_remote_mic_active() {
                         return;
                     }
@@ -947,6 +962,7 @@ mod imp {
             cpal::SampleFormat::U16 => device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
+                    cb_ts.store(now_epoch_ms(), Ordering::Relaxed);
                     if is_remote_mic_active() {
                         return;
                     }
@@ -1226,9 +1242,16 @@ mod imp {
                     *guard = Some((my_gen, tx.clone()));
                 }
             }
-            let (_stream, dev_desc) = match build_cpal_stream(tx) {
+            let local_stream_broken = Arc::new(AtomicBool::new(false));
+            let local_last_cb_ms = Arc::new(AtomicU64::new(0));
+            let (mut _stream, mut cur_dev_name, dev_desc) = match build_cpal_stream(
+                tx.clone(),
+                local_stream_broken.clone(),
+                local_last_cb_ms.clone(),
+            ) {
                 Ok((stream, dev_name, in_rate, channels)) => (
                     Some(stream),
+                    Some(dev_name.clone()),
                     format!("local='{}' ({}Hz {}ch) + remote Android mic", dev_name, in_rate, channels),
                 ),
                 Err(e) => {
@@ -1236,9 +1259,10 @@ mod imp {
                         "No local mic ({}); running in remote Android App mic mode",
                         e
                     ));
-                    (None, "remote Android App mic (/api/audio/chunk)".to_string())
+                    (None, None, "remote Android App mic (/api/audio/chunk)".to_string())
                 }
             };
+            let mut last_dev_check_ms = now_epoch_ms();
 
             let wake_words: Vec<String> = wake_word_raw
                 .replace('，', ",")
@@ -1275,8 +1299,46 @@ mod imp {
                     asr_last_used = None;
                     log_line("Unloaded idle offline ASR model (5m idle) to save RAM");
                 }
-                let Some(samples) = recv_chunk(&rx, &stop) else {
-                    break;
+                // Periodically recover local cpal mic stream if it errored, stalled, or system default input switched
+                let now_ms = now_epoch_ms();
+                if now_ms.saturating_sub(last_dev_check_ms) >= 3000 {
+                    last_dev_check_ms = now_ms;
+                    let broken = local_stream_broken.swap(false, Ordering::Relaxed);
+                    let last_cb = local_last_cb_ms.load(Ordering::Relaxed);
+                    let stalled = _stream.is_some()
+                        && !is_remote_mic_active()
+                        && last_cb > 0
+                        && now_ms.saturating_sub(last_cb) >= 4000;
+                    let sys_dev_name = cpal::default_host()
+                        .default_input_device()
+                        .and_then(|d| d.name().ok());
+                    let dev_changed = sys_dev_name.is_some() && sys_dev_name != cur_dev_name;
+                    if broken || stalled || dev_changed || (_stream.is_none() && sys_dev_name.is_some()) {
+                        _stream = None;
+                        match build_cpal_stream(
+                            tx.clone(),
+                            local_stream_broken.clone(),
+                            local_last_cb_ms.clone(),
+                        ) {
+                            Ok((new_stream, dev_name, in_rate, channels)) => {
+                                log_line(&format!(
+                                    "Reopened local mic stream: '{}' ({}Hz {}ch) [broken={} stalled={} changed={}]",
+                                    dev_name, in_rate, channels, broken, stalled, dev_changed
+                                ));
+                                _stream = Some(new_stream);
+                                cur_dev_name = Some(dev_name);
+                            }
+                            Err(e) => {
+                                cur_dev_name = None;
+                                log_line(&format!("Local mic reopen failed: {}", e));
+                            }
+                        }
+                    }
+                }
+                let samples = match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(v) => v,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 let ext_busy = state.is_external_mic_busy();
                 if ext_busy {
