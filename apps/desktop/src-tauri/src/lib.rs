@@ -136,8 +136,15 @@ async fn check_for_updates() -> UpdateCheckResult {
 }
 
 #[tauri::command]
-fn get_update_status() -> Option<UpdateCheckResult> {
-    telemetry::get_cached_update()
+fn get_update_status() -> UpdateCheckResult {
+    telemetry::get_cached_update().unwrap_or_else(|| {
+        let cur = telemetry::current_app_version().to_string();
+        UpdateCheckResult {
+            current_ver: cur.clone(),
+            latest_ver: cur,
+            ..Default::default()
+        }
+    })
 }
 
 #[tauri::command]

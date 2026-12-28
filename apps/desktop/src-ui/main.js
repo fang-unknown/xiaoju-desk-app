@@ -1825,7 +1825,9 @@ function renderUpdateResult(res) {
       link.style.display = (!isDirectPkg && (dlUrl || res.release_url)) ? '' : 'none';
     }
   } else {
-    txt.textContent = `已是最新版本 v${res.current_ver || '0.1.0'}`;
+    txt.textContent = res.checked_at
+      ? `已是最新版本 v${res.current_ver || '0.1.0'}`
+      : `当前版本 v${res.current_ver || '0.1.0'}`;
     lastUpdateDownloadUrl = '';
     if (link) link.style.display = 'none';
     if (installBtn) installBtn.style.display = 'none';
