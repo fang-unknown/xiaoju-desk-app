@@ -2417,6 +2417,13 @@ fn read_windows_mic_camera_activity() -> Option<MicActivityState> {
                 RegCloseKey(hkey);
             }
         }
+        if kind == "mic" {
+            for exe in crate::win_native::list_active_capture_process_names() {
+                if !active_names.iter().any(|n| n.eq_ignore_ascii_case(&exe)) {
+                    active_names.push(exe);
+                }
+            }
+        }
         for raw_app in active_names {
             let Some((mode, label)) = classify_mic_app(&raw_app) else {
                 continue;

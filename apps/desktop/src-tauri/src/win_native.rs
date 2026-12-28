@@ -26,9 +26,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, AudioSessionStateActive, IAudioCaptureClient, IAudioClient,
+    eCapture, eConsole, eRender, AudioSessionStateActive, IAudioCaptureClient, IAudioClient,
     IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
@@ -174,6 +174,66 @@ struct MusicWindowCandidate {
     client_name: String,
     title: String,
     artist: String,
+}
+
+/// Enumerates executable basenames (e.g. `wemeetapp.exe`) of processes that currently hold an
+/// active WASAPI audio capture session (`eCapture`, `AudioSessionStateActive`) on ANY active
+/// microphone/capture endpoint (including virtual cables like VB-Audio Cable).
+/// Complements `CapabilityAccessManager` registry which can be empty for desktop/virtual-mic apps.
+pub fn list_active_capture_process_names() -> Vec<String> {
+    let mut names = Vec::new();
+    let self_pid = std::process::id();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return names;
+        };
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            return names;
+        };
+        let Ok(dev_count) = collection.GetCount() else {
+            return names;
+        };
+        for d_idx in 0..dev_count {
+            let Ok(device) = collection.Item(d_idx) else {
+                continue;
+            };
+            let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(sessions) = mgr.GetSessionEnumerator() else {
+                continue;
+            };
+            let Ok(count) = sessions.GetCount() else {
+                continue;
+            };
+            for i in 0..count {
+                let Ok(ctrl) = sessions.GetSession(i) else {
+                    continue;
+                };
+                if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let Ok(pid) = ctrl2.GetProcessId() else {
+                    continue;
+                };
+                if pid == 0 || pid == self_pid {
+                    continue;
+                }
+                if let Some(exe) = process_exe_basename(pid) {
+                    if !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&exe)) {
+                        names.push(exe);
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Checks via WASAPI `IAudioSessionManager2` + `IAudioMeterInformation` whether the specific
