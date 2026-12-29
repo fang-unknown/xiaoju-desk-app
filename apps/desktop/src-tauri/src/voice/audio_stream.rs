@@ -10,6 +10,7 @@ const MAX_UTTERANCE_SAMPLES: usize = 192_000;   // 12.0s hard cap
 
 pub struct AudioStreamBuffer {
     in_speech: bool,
+    approval_id: Option<String>,
     silence_samples: usize,
     samples: Vec<i16>,
 }
@@ -18,6 +19,7 @@ impl Default for AudioStreamBuffer {
     fn default() -> Self {
         Self {
             in_speech: false,
+            approval_id: None,
             silence_samples: 0,
             samples: Vec::new(),
         }
@@ -27,7 +29,11 @@ impl Default for AudioStreamBuffer {
 impl AudioStreamBuffer {
     /// Push a chunk of 16kHz / 16-bit signed little-endian mono PCM bytes.
     /// Returns `Some(wav_bytes)` when VAD detects end-of-utterance (or max duration).
-    pub fn push_pcm_le(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn push_pcm_le(
+        &mut self,
+        bytes: &[u8],
+        current_id: impl FnOnce() -> Option<String>,
+    ) -> Option<(Vec<u8>, Option<String>)> {
         if bytes.len() < 2 {
             return None;
         }
@@ -46,6 +52,9 @@ impl AudioStreamBuffer {
         let is_voice = rms >= SPEECH_RMS_THRESHOLD;
 
         if is_voice {
+            if !self.in_speech {
+                self.approval_id = current_id();
+            }
             self.in_speech = true;
             self.silence_samples = 0;
             self.samples.extend_from_slice(&chunk);
@@ -60,10 +69,11 @@ impl AudioStreamBuffer {
 
         if reached_end {
             let captured = std::mem::take(&mut self.samples);
+            let captured_id = self.approval_id.take();
             self.in_speech = false;
             self.silence_samples = 0;
             if captured.len() >= MIN_UTTERANCE_SAMPLES {
-                return Some(encode_wav_16k_mono(&captured));
+                return Some((encode_wav_16k_mono(&captured), captured_id));
             }
         }
         None
@@ -151,12 +161,12 @@ pub fn ingest_pcm_chunk(state: AppState, bytes: &[u8]) -> serde_json::Value {
     let wav_opt = global_audio_buf()
         .lock()
         .ok()
-        .and_then(|mut buf| buf.push_pcm_le(bytes));
+        .and_then(|mut buf| buf.push_pcm_le(bytes, || state.current_approval().map(|ap| ap.id)));
 
-    if let Some(wav) = wav_opt {
+    if let Some((wav, captured_id)) = wav_opt {
         let wav_len = wav.len();
         tokio::spawn(async move {
-            crate::voice::asr::transcribe_and_dispatch(state, wav).await;
+            crate::voice::asr::transcribe_and_dispatch(state, wav, captured_id).await;
         });
         serde_json::json!({ "ok": true, "routed": "fallback_vad", "utterance_dispatched": true, "wav_bytes": wav_len })
     } else {
@@ -176,11 +186,12 @@ mod tests {
         for _ in 0..8_000 {
             speech.extend_from_slice(&6000i16.to_le_bytes());
         }
-        assert!(buf.push_pcm_le(&speech).is_none());
+        assert!(buf.push_pcm_le(&speech, || Some("first".into())).is_none());
 
         // 0.9s silence (14400 samples of 0) -> triggers utterance emit
         let silence = vec![0u8; 28_800];
-        let wav = buf.push_pcm_le(&silence).expect("expected segmented wav");
+        let (wav, id) = buf.push_pcm_le(&silence, || Some("second".into())).expect("expected segmented wav");
+        assert_eq!(id.as_deref(), Some("first"));
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert!(wav.len() > 44 + 16_000);

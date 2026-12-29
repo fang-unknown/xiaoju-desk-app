@@ -400,20 +400,6 @@ pub fn builtin_react_tools() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
-                "name": "xiaoju_respond_approval",
-                "description": "语音审批当前等待确认的 Claude Code / Vibe Coding Agent 权限弹窗（放行或拒绝）",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "decision": { "type": "string", "enum": ["allow", "deny"], "description": "allow 表示放行/同意，deny 表示拒绝/拦截" }
-                    },
-                    "required": ["decision"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
                 "name": "xiaoju_look_at_camera",
                 "description": "唤醒已配对手机的前置摄像头拍一张照片并识别画面内容（当用户问桌子上有什么、看看我手里拿的什么等视觉问题时调用）",
                 "parameters": {
@@ -1132,16 +1118,6 @@ async fn execute_builtin_tool(state: &AppState, name: &str, args: &Value) -> Str
             cfg.theme_color = norm.clone();
             let _ = crate::config::save_config(&cfg);
             json!({ "ok": true, "color": norm }).to_string()
-        }
-        "xiaoju_respond_approval" => {
-            let decision = args.get("decision").and_then(|v| v.as_str()).unwrap_or("deny");
-            let pending_id = state.current_approval().map(|p| (p.id, p.tool));
-            if let Some((id, tool)) = pending_id {
-                state.decide_approval(&id, decision);
-                json!({ "ok": true, "decision": decision, "tool": tool }).to_string()
-            } else {
-                json!({ "ok": false, "error": "当前没有待审批的权限弹窗" }).to_string()
-            }
         }
         "xiaoju_look_at_camera" => {
             let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("描述画面里的内容");

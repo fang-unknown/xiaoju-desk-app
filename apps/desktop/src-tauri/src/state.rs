@@ -905,17 +905,43 @@ impl AppState {
         }
     }
 
-    pub fn decide_approval(&self, id: &str, decision: &str) {
+    /// A cancelled or timed-out request must release its own card, including
+    /// when the HTTP client disconnects before the handler returns.
+    pub async fn wait_for_approval(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> Option<ApprovalDecision> {
+        struct Pending<'a>(&'a AppState, &'a str);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.dismiss_approval(self.1);
+            }
+        }
+        let _pending = Pending(self, id);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.approval_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(decision) = self.inner.read().ok()?.approval_decisions.get(id) {
+                return Some(decision.clone());
+            }
+            tokio::time::timeout_at(deadline, notified).await.ok()?;
+        }
+    }
+
+    pub fn decide_approval(&self, id: &str, decision: &str) -> bool {
         let trimmed = decision.trim();
         let dec = if trimmed.is_empty() { "deny" } else { trimmed };
-        let mut resolved_risk = String::new();
+        let resolved_risk;
         let next_front = if let Ok(mut guard) = self.inner.write() {
-            if let Some(pos) = guard.approval_queue.iter().position(|p| p.id == id) {
-                if let Some(removed) = guard.approval_queue.remove(pos) {
-                    resolved_risk = removed.risk;
-                }
-            }
             let now = now_secs();
+            guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0);
+            let Some(pos) = guard.approval_queue.iter().position(|p| p.id == id) else {
+                return false;
+            };
+            resolved_risk = guard.approval_queue.remove(pos).unwrap().risk;
             guard.approval_decisions.insert(
                 id.to_string(),
                 ApprovalDecision {
@@ -925,14 +951,13 @@ impl AppState {
                 },
             );
             guard.approval_decisions.retain(|_, d| (now - d.ts) <= 600.0);
-            guard.approval_queue.retain(|ap| (now - ap.ts) <= 95.0);
             let len = guard.approval_queue.len();
             guard.approval_queue.front().cloned().map(|mut ap| {
                 ap.queue_len = len;
                 ap
             })
         } else {
-            None
+            return false;
         };
         crate::daily_report::record_approval(dec, &resolved_risk);
         match next_front {
@@ -946,6 +971,7 @@ impl AppState {
             }
         }
         self.approval_notify.notify_waiters();
+        true
     }
 
     /// Dismiss a pending approval when the desktop hook disconnects (e.g. user approved/denied
@@ -1152,12 +1178,21 @@ impl AppState {
     }
 
     pub fn set_voice_state(&self, vs: VoicePipelineState) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.voice_state = vs.clone();
+        self.advance_voice_state(None, vs);
+    }
+
+    /// A delayed timer must not overwrite a newer utterance or microphone phase.
+    pub fn advance_voice_state(&self, expected_ts: Option<f64>, vs: VoicePipelineState) -> bool {
+        let Ok(mut guard) = self.inner.write() else { return false };
+        if expected_ts.is_some_and(|ts| guard.voice_state.ts != ts) {
+            return false;
         }
+        guard.voice_state = vs.clone();
+        drop(guard);
         if let Ok(v) = serde_json::to_value(&vs) {
             self.broadcast("voice_state", v);
         }
+        true
     }
 
     pub fn get_voice_state(&self) -> VoicePipelineState {

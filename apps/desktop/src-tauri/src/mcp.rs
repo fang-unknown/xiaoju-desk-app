@@ -4,6 +4,14 @@ use xiaoju_core::{ApprovalRequest, DashboardCard, FollowupHint};
 
 use crate::state::{now_secs, AppState};
 
+// Several agents can ask during the same millisecond. Keep IDs distinct so
+// one caller cannot replace another caller's card or consume its decision.
+pub(crate) fn approval_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!("{prefix}-{}-{}", (now_secs() * 1000.0) as u64, SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Handle JSON-RPC 2.0 MCP Server requests (`POST /mcp`) exposing XiaoJu Desk's
 /// native hardware tools to external coding agents (Claude Code / Codex / Cursor / Antigravity).
 pub async fn handle_mcp_rpc(state: &AppState, req: Value) -> Value {
@@ -19,7 +27,7 @@ pub async fn handle_mcp_rpc(state: &AppState, req: Value) -> Value {
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "xiaoju-desk",
-                    "version": "0.1.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 }
             }
         }),
@@ -231,7 +239,7 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                 .and_then(|v| v.as_u64())
                 .unwrap_or(60)
                 .clamp(5, 90);
-            let ap_id = format!("mcp-{}", (now_secs() * 1000.0) as u64);
+            let ap_id = approval_id("mcp");
             state.push_approval(ApprovalRequest {
                 id: ap_id.clone(),
                 app: app.into(),
@@ -242,19 +250,9 @@ async fn execute_mcp_tool(state: &AppState, name: &str, args: &Value) -> String 
                 risk,
                 queue_len: 0,
             });
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec);
-            loop {
-                let notified = state.approval_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if let Ok(guard) = state.inner.read() {
-                    if let Some(dec) = guard.approval_decisions.get(&ap_id) {
-                        return json!({ "status": "decided", "decision": dec.decision }).to_string();
-                    }
-                }
-                if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                    return json!({ "status": "timeout", "decision": "deny" }).to_string();
-                }
+            match state.wait_for_approval(&ap_id, Duration::from_secs(timeout_sec)).await {
+                Some(dec) => json!({ "status": "decided", "decision": dec.decision }).to_string(),
+                None => json!({ "status": "timeout", "decision": "deny" }).to_string(),
             }
         }
         "xiaoju_dispatch_agent" => {
@@ -406,10 +404,59 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn timed_out_and_cancelled_approvals_release_only_their_cards() {
+        let st = AppState::new(8088, "127.0.0.1".into());
+        let first = approval_id("mcp");
+        let second = approval_id("mcp");
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            st.push_approval(ApprovalRequest { id: id.clone(), ..Default::default() });
+        }
+        let mut events = st.events_tx.subscribe();
+        assert!(st.wait_for_approval(&first, Duration::ZERO).await.is_none());
+        let next: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(next["type"], "approval");
+        assert_eq!(next["data"]["id"], second);
+        assert_eq!(next["data"]["queue_len"], 1);
+        assert!(!st.decide_approval(&first, "allow"));
+        assert_eq!(st.current_approval().unwrap().id, second);
+
+        {
+            let wait = st.wait_for_approval(&second, Duration::from_secs(60));
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(wait).is_pending());
+        }
+        let clear: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!(clear, json!({"type":"approval","data":null}));
+        assert!(st.current_approval().is_none());
+        assert!(!st.decide_approval(&second, "allow"));
+        assert!(st.inner.read().unwrap().approval_decisions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_and_duplicate_decisions_are_ignored() {
+        let st = AppState::new(8088, "127.0.0.1".into());
+        st.push_approval(ApprovalRequest {
+            id: "expired".into(),
+            ts: now_secs() - 96.0,
+            ..Default::default()
+        });
+        assert!(!st.decide_approval("expired", "allow"));
+        st.inner.write().unwrap().approval_decisions.insert(
+            "done".into(),
+            xiaoju_core::ApprovalDecision { decision: "deny".into(), ..Default::default() },
+        );
+        assert!(!st.decide_approval("done", "allow"));
+        let result = st.wait_for_approval("done", Duration::ZERO).await.unwrap();
+        assert_eq!(result.decision, "deny");
+    }
+
+    #[tokio::test]
     async fn test_mcp_server_initialize_list_and_call() {
         let st = AppState::new(8088, "127.0.0.1".into());
         let init = handle_mcp_rpc(&st, json!({"jsonrpc":"2.0","id":1,"method":"initialize"})).await;
         assert_eq!(init["result"]["serverInfo"]["name"], "xiaoju-desk");
+        assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
 
         let list = handle_mcp_rpc(&st, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
         let tools = list["result"]["tools"].as_array().unwrap();

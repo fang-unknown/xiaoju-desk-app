@@ -665,44 +665,14 @@ struct ApprovalWaitQuery {
     wait: Option<u64>,
 }
 
-struct ApprovalWaitGuard {
-    st: AppState,
-    id: String,
-    resolved: bool,
-}
-
-impl Drop for ApprovalWaitGuard {
-    fn drop(&mut self) {
-        if !self.resolved {
-            self.st.dismiss_approval(&self.id);
-        }
-    }
-}
-
 async fn get_approval_wait(
     State(st): State<AppState>,
     Query(q): Query<ApprovalWaitQuery>,
 ) -> Json<serde_json::Value> {
     let wait_sec = q.wait.unwrap_or(60).clamp(1, 90);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_sec);
-    let mut guard = ApprovalWaitGuard {
-        st: st.clone(),
-        id: q.id.clone(),
-        resolved: false,
-    };
-    loop {
-        let notified = st.approval_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Ok(inner) = st.inner.read() {
-            if let Some(dec) = inner.approval_decisions.get(&q.id) {
-                guard.resolved = true;
-                return Json(serde_json::to_value(dec).unwrap_or_default());
-            }
-        }
-        if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            return Json(serde_json::json!({ "status": "timeout", "decision": "" }));
-        }
+    match st.wait_for_approval(&q.id, Duration::from_secs(wait_sec)).await {
+        Some(dec) => Json(serde_json::to_value(dec).unwrap_or_default()),
+        None => Json(serde_json::json!({ "status": "timeout", "decision": "" })),
     }
 }
 
@@ -717,8 +687,7 @@ async fn post_approval_decide(
     Json(body): Json<ApprovalDecidePayload>,
 ) -> Json<serde_json::Value> {
     let target_id = body.id.or_else(|| st.current_approval().map(|p| p.id));
-    if let Some(id) = target_id {
-        st.decide_approval(&id, &body.decision);
+    if let Some(id) = target_id.filter(|id| st.decide_approval(id, &body.decision)) {
         Json(serde_json::json!({ "ok": true, "id": id, "decision": body.decision }))
     } else {
         Json(serde_json::json!({ "ok": false, "error": "no pending approval" }))

@@ -75,8 +75,8 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {}
         }
         val legacyUrl = manualDesktopUrl.ifEmpty { lastDesktopUrl }
-        if (legacyUrl.isNotEmpty() && lanPairToken.isNotEmpty() && !lanPairTokenMap.containsKey(legacyUrl)) {
-            lanPairTokenMap[legacyUrl] = lanPairToken
+        if (raw.isEmpty() && legacyUrl.isNotEmpty() && lanPairToken.isNotEmpty()) {
+            saveTokenForDesktop(prefs, legacyUrl, lanPairToken)
         }
     }
 
@@ -105,22 +105,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // The WebView reads this together with the new base in onModeChange.
+    // Calling setLanToken first could authenticate against the previous desktop.
     private fun activateTokenForDesktop(url: String) {
-        val cleanUrl = normalizeDesktopUrl(url)
-        if (cleanUrl.isEmpty()) return
-        val saved = lanPairTokenMap[cleanUrl]
-        if (!saved.isNullOrEmpty()) {
-            lanPairToken = saved
-            val tokEsc = JSONObject.quote(saved)
-            runOnUiThread {
-                if (::webView.isInitialized) {
-                    webView.evaluateJavascript(
-                        "if(window.XiaoJuBridge&&typeof window.XiaoJuBridge.setLanToken==='function'){window.XiaoJuBridge.setLanToken($tokEsc);}",
-                        null,
-                    )
-                }
-            }
-        }
+        lanPairToken = lanPairTokenMap[normalizeDesktopUrl(url)].orEmpty()
     }
 
     @Volatile
@@ -183,7 +171,7 @@ class MainActivity : AppCompatActivity() {
         }
         loadLanTokenMap(prefs)
         if (lastDesktopUrl.isNotEmpty()) {
-            lanPairTokenMap[lastDesktopUrl]?.let { if (it.isNotEmpty()) lanPairToken = it }
+            activateTokenForDesktop(lastDesktopUrl)
         }
 
         micStreamer = MicStreamHelper(this, { if (canStreamMic()) desktopBaseUrl else "" }, { url -> lanPairTokenMap[url].orEmpty() })
@@ -329,8 +317,8 @@ class MainActivity : AppCompatActivity() {
             },
             offlineAsrStatusProvider = { standaloneVoice.getOfflineAsrStatusJson() },
             onDownloadOfflineAsr = { useCn ->
-                val deskUrl = detectedDesktopUrl.ifEmpty { lastDesktopUrl.ifEmpty { desktopBaseUrl } }
-                standaloneVoice.downloadOfflineAsrModel(useCn, deskUrl, lanPairToken)
+                val deskUrl = desktopBaseUrl.ifEmpty { lastDesktopUrl.ifEmpty { detectedDesktopUrl } }
+                standaloneVoice.downloadOfflineAsrModel(useCn, deskUrl, lanPairTokenMap[normalizeDesktopUrl(deskUrl)].orEmpty())
             },
             onDeleteOfflineAsr = { standaloneVoice.deleteOfflineAsrModel() },
             onSetManualDesktopUrl = { raw ->
@@ -398,7 +386,7 @@ class MainActivity : AppCompatActivity() {
             detectedDesktopUrlProvider = { detectedDesktopUrl },
             onFetchDesktopSyncConfig = { url ->
                 val target = url.trim().ifEmpty { detectedDesktopUrl.ifEmpty { lastDesktopUrl } }
-                mcpClient.fetchDesktopSyncConfig(target, lanPairToken)
+                mcpClient.fetchDesktopSyncConfig(target, lanPairTokenMap[normalizeDesktopUrl(target)].orEmpty())
             },
             lanTokenProvider = { lanPairToken },
             onSetLanToken = { tok ->
@@ -968,6 +956,7 @@ class MainActivity : AppCompatActivity() {
                 .putString("last_desktop_url", parsedBaseUrl)
                 .apply()
             probeManualTarget()
+            return
         }
 
         val tokEsc = JSONObject.quote(lanPairToken)

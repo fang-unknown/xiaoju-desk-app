@@ -154,7 +154,7 @@ window.addEventListener('touchstart', ensureFS, { passive: true });
 window.addEventListener('mousedown', ensureFS, { passive: true });
 
 // ===== 实时遥测数据 =====
-let D = {
+const initialCamp = () => ({
   local: { name: '本机', cpu: 0, mem: 0, memUsed: 0, memTot: 16, disk_pct: 0, free_gb: 0, load1: 0, net_rx_bps: 0, net_tx_bps: 0 },
   pve: { cpu: 0, mem: 0, memUsed: 0, memTot: 16, freeGb: 0, stPct: 0, uptime: '--', upDays: 0, ok: true },
   hwPve: { load1: 0 },
@@ -165,110 +165,74 @@ let D = {
   netOk: true, svcOk: true,
   weather: { kind: 'cloudy', label: '阴', temp_c: '--' },
   alerts: []
-};
+});
+let D = initialCamp();
 window.D = D;
 window.updateStandaloneCampData = function (patch) {
-  if (!patch || typeof patch !== 'object') return;
+  if (!window.XiaoJuBridge?.isStandalone?.() || !patch || typeof patch !== 'object') return;
   Object.assign(D, patch);
 };
 window.resetDesktopRuntimeState = function () {
-  D.netOk = true;
-  D.svcOk = true;
-  D.pve = { ok: true, cpu: 0, mem: 0, memUsed: 0, memTot: 0 };
-  D.hwPve = { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 };
-  D.hwAi = { cpu: 0, mem_pct: 0, mem_used: 0, mem_tot: 0, disk_pct: 0, free_gb: 0, net_rx_bps: 0, net_tx_bps: 0 };
-  D.nodes = [];
-  D.nets = [];
-  D.services = [];
-  D.vms = [];
-  D.runVms = 0;
-  D.alerts = [];
-  if (typeof panelPage === 'number') panelPage = 0;
-  if (typeof P === 'object' && P) {
-    P.agent_busy = null;
-    P.busy_apps = {};
-    P.ai_quotas = {};
-    P.task_flash = null;
-    P.followup_hint = null;
-    P.approval = null;
-    P.active_dispatch = null;
-    P.dashboard_card = null;
-    P.screen_locked = false;
-    P.deep_sleep = false;
-    P.foreground_app = null;
-    P.focus_mode = null;
-    P.mic_activity = null;
-    P.present = true;
-  }
-  if (typeof D === 'object' && D && D.pomodoro && !D.pomodoro.local) {
-    D.pomodoro = null;
-  }
-  if (typeof V === 'object' && V) {
-    V.phase = 'idle';
-    V.text = '';
-    if (typeof voiceSubHideAt === 'number') voiceSubHideAt = 0;
-  }
-  if (typeof activeTaskFlash !== 'undefined') activeTaskFlash = null;
-  if (typeof taskFlashStartAt === 'number') taskFlashStartAt = 0;
-  if (typeof ambientNoticeState === 'object' && ambientNoticeState) {
-    ambientNoticeState.active = null;
-    ambientNoticeState.queue = [];
-    ambientNoticeState.hitRect = null;
-  }
-  if (typeof closeClipboardQrOverlay === 'function') closeClipboardQrOverlay();
-  if (typeof peripheralToast === 'object' && peripheralToast) peripheralToast.showUntil = 0;
-  if (typeof nodeAlertBanner === 'object' && nodeAlertBanner) {
-    nodeAlertBanner.alerts = [];
-    nodeAlertBanner.until = 0;
-  }
-  if (typeof powerNet === 'object' && powerNet) {
-    powerNet.rx_bps = 0;
-    powerNet.tx_bps = 0;
-    powerNet.has_battery = false;
-    powerNet.plugged_in = false;
-    powerNet.charging = false;
-    powerNet.chargeFlashUntil = 0;
-  }
-  if (typeof desktopInt === 'object' && desktopInt) {
-    desktopInt.cursor_active = false;
-    desktopInt.typing_intensity = 0;
-    desktopInt.thinking_pause = false;
-    desktopInt.lastAt = 0;
-  }
-  if (typeof arHudLogs !== 'undefined' && Array.isArray(arHudLogs)) arHudLogs.length = 0;
-  if (typeof stopFrontCamera === 'function') stopFrontCamera();
-  if (typeof motionFaceDown === 'boolean') motionFaceDown = false;
-  if (typeof hydrateActive === 'boolean') hydrateActive = false;
-  if (typeof focusMode !== 'undefined' && focusMode) {
-    focusMode.active = false;
-    focusMode.mode = 'off';
-    focusMode.label = '';
-  }
-  if (typeof fgApp !== 'undefined' && fgApp) {
-    fgApp.app = '';
-    fgApp.bundle = '';
-    fgApp.category = 'normal';
-    fgApp.is_fullscreen = false;
-    fgApp.icon_key = '';
-  }
-  if (typeof micAct !== 'undefined' && micAct) {
-    micAct.mode = 'idle';
-    micAct.app = '';
-    micAct.mic_in_use = false;
-    micAct.camera_in_use = false;
-  }
-  if (typeof sysVol !== 'undefined' && sysVol) {
-    sysVol.showUntil = 0;
-    sysVol.synced = false;
-  }
-  if (typeof M !== 'undefined' && M) {
-    M.state = 'stopped';
-    M.media_kind = 'none';
-    M.title = '';
-    M.artist = '';
-    M.has_cover = false;
-    M.cover_id = 0;
-  }
+  // Drop extra snapshot fields too. The bridge holds references to D, P and M.
+  const reset = (state, defaults) => {
+    for (const key of Object.keys(state)) delete state[key];
+    Object.assign(state, defaults());
+  };
+  const localTimer = D.pomodoro?.local ? D.pomodoro : null;
+  reset(D, initialCamp);
+  reset(P, initialPresence);
+  reset(V, initialVoice);
+  reset(M, initialMusic);
+  reset(sensingCfg, initialSensingCfg);
+  reset(powerNet, initialPowerNet);
+  reset(thermalGpu, initialThermalGpu);
+  reset(unreadBadges, initialUnreadBadges);
+  reset(calendarNext, initialCalendarNext);
+  reset(devContext, initialDevContext);
+  reset(displayEnv, initialDisplayEnv);
+  reset(fgStatsToday, initialFgStatsToday);
+  reset(petBond, initialPetBond);
+  reset(focusMode, initialFocusMode);
+  reset(fgApp, initialFgApp);
+  reset(micAct, initialMicAct);
+  reset(sysVol, initialSysVol);
+  reset(desktopInt, initialDesktopInt);
+  if (localTimer && window.XiaoJuBridge?.isStandalone?.()) D.pomodoro = localTimer;
+  petBondLoaded = false;
+  panelPage = 0;
+  localAppVer = null;
+  lockSleepStartAt = seenReturnTs = seenHydrateTs = 0;
+  seenTaskFlashTs = -1;
+  seenUtteranceId = voiceSubHideAt = visionScanUntil = visionShutterAt = 0;
+  seenVisionReqId = '';
+  fsDimAlpha = 0;
+  approvalBtns = [];
+  renderedApproval = '';
+  ptr.down = false;
+  eyeDragMode = '';
+  dashboardCardRect = nodeAlertRect = followupBtn = dispatchPillRect = dispatchCloseRect = null;
+  dismissedAlertSig = '';
+  arHudSeenIds.clear();
+  arHudLogs.length = 0;
+  arHudScrollOffset = arHudLastAt = 0;
+  ambientNoticeState.cooldowns = Object.create(null);
+  ambientNoticeState.active = ambientNoticeState.hitRect = null;
+  ambientNoticeState.queue = [];
+  activeTaskFlash = null;
+  taskFlashStartAt = 0;
+  nodeAlertBanner = { text: '', until: 0 };
+  peripheralToast = { name: '', kind: '', battery: null, showUntil: 0 };
+  closeClipboardQrOverlay();
+  stopFrontCamera();
+  motionFaceDown = hydrateActive = false;
+  coverFetchGen++;
+  if (coverBlobUrl) URL.revokeObjectURL(coverBlobUrl);
+  coverBlobUrl = standaloneLyricKey = lastLyricKey = '';
+  coverImg.removeAttribute('src');
+  coverReady = false;
+  loadedCoverId = coverRetryAfter = musicPausedAt = 0;
+  musicBtns = [];
+  musicCatHit = null;
 };
 
 function fmtSpd(bps) {
@@ -373,7 +337,7 @@ function applyThemeColor(color) {
 window.applyThemeColor = applyThemeColor;
 window.getActiveThemeColor = () => activeTheme.primary;
 
-const sensingCfg = {
+const initialSensingCfg = () => ({
   media_stage: true,
   foreground_props: true,
   power_net: true,
@@ -391,7 +355,8 @@ const sensingCfg = {
   dev_context: true,
   clipboard_relay: true,
   auto_brightness_sync: true,
-};
+});
+const sensingCfg = initialSensingCfg();
 window.getDesktopSensingCfg = () => sensingCfg;
 window.onSensingUpdate = function (d) {
   if (!d || typeof d !== 'object') return;
@@ -466,7 +431,8 @@ fetchStatus();
 setInterval(fetchStatus, 5000);
 
 // ===== 实时存在感（Mac 键鼠 + 麦克风声音 + 按需25秒前置摄像头追脸 + 久坐喝水提醒 + 10分钟全黑休息）=====
-let P = { idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, screen_locked: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 };
+const initialPresence = () => ({ idle_sec: 0, sound_db: -65, talking: false, present: true, deep_sleep: false, screen_locked: false, seated_min: 0, hydrate_ts: 0, return_ts: 0 });
+let P = initialPresence();
 window.P = P;
 let lockSleepStartAt = 0;
 
@@ -619,16 +585,12 @@ function getAgentMonogram(k) {
 }
 ['antigravity', 'codex', 'claude', 'gemini', 'doubao', 'cursor'].forEach(ensureAppIconImg);
 function handleIncomingTaskFlash(tf) {
-  if (!tf || !tf.ts) return;
-  if (seenTaskFlashTs === -1) {
-    seenTaskFlashTs = tf.ts;
-    return;
-  }
-  if (tf.ts !== seenTaskFlashTs) {
-    seenTaskFlashTs = tf.ts;
-    activeTaskFlash = tf;
-    taskFlashStartAt = performance.now();
-  }
+  // Status and presence both carry the same recent event, in either order.
+  const ts = Number(tf?.ts);
+  if (!Number.isFinite(ts) || ts <= 0 || ts <= seenTaskFlashTs) return;
+  seenTaskFlashTs = ts;
+  activeTaskFlash = tf.status === 'err' ? { ...tf, status: 'error' } : tf;
+  taskFlashStartAt = performance.now();
 }
 let hydrateActive = false;
 window.triggerStandaloneHydrate = function (active) {
@@ -777,6 +739,7 @@ async function fetchPresence() {
     const j = await (await fetch('/api/presence', { cache: 'no-store' })).json();
     if (window.XiaoJuBridge?.isStandalone?.()) return;
     if (!j || typeof j.idle_sec !== 'number') return;
+    if ('approval' in j) window.updateApproval(j.approval);
     Object.assign(P, j);
     if (j.theme_color) applyThemeColor(j.theme_color);
     const now = performance.now();
@@ -822,7 +785,8 @@ fetchPresence();
 setInterval(fetchPresence, 800);
 
 // ===== 小橘子语音助手状态轮询（字幕同步，Mac mini 扬声器实时发声）+ 按需单帧识物抓拍 =====
-let V = { phase: 'idle', text: '', utterance_id: 0, ts: 0 };
+const initialVoice = () => ({ phase: 'idle', text: '', utterance_id: 0, ts: 0 });
+let V = initialVoice();
 let seenUtteranceId = 0;
 let voiceSubHideAt = 0;
 let seenVisionReqId = '';
@@ -1298,7 +1262,8 @@ function drawVoiceStage(t) {
 }
 
 // ===== 小橘子音乐播放纯黑 OLED 舞台（左侧/上方戴耳机猫眼 + 右侧/下方曲目/频谱/触控） =====
-let M = { state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0, media_kind: '', video_platform: '' };
+const initialMusic = () => ({ state: 'stopped', title: '', artist: '', album: '', duration: 0, elapsed: 0, index: 0, queue_len: 0, lyrics: [], has_cover: false, cover_id: 0, ts: 0, media_kind: '', video_platform: '' });
+let M = initialMusic();
 let musicBtns = [];
 let musicPausedAt = 0;
 const MUSIC_PAUSE_HIDE_MS = 3000;
@@ -1363,33 +1328,38 @@ async function fetchMusicState() {
   if (window.XiaoJuBridge?.isStandalone?.()) return;
   try {
     const j = await (await fetch('/api/music_state', { cache: 'no-store' })).json();
-    if (window.XiaoJuBridge?.isStandalone?.()) return;
-    if (j && j.state) {
-      const wasActive = isMusicStageActive();
-      const prevState = M.state;
-      Object.assign(M, j);
-      if (j.state === 'paused') {
-        if (wasActive || prevState === 'playing' || prevState === 'voice_paused') {
-          if (!musicPausedAt) musicPausedAt = performance.now();
-        } else if (!musicPausedAt) {
-          musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
-        }
-      } else {
-        musicPausedAt = 0;
-      }
-      if (wasActive && !isMusicStageActive()) {
-        scene = 'eyes';
-      }
-      if (j.has_cover && j.cover_id) {
-        if (j.cover_id !== loadedCoverId && performance.now() >= coverRetryAfter) {
-          loadPairedCover(j.cover_id);
-        }
-      } else if (!j.has_cover) {
-        loadedCoverId = 0;
-        coverReady = false;
-      }
-    }
+    applyPairedMusicState(j);
   } catch (e) {}
+}
+
+// SSE and polling must keep the same pause timer, even when the push arrives first.
+function applyPairedMusicState(j) {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
+  if (j && j.state) {
+    const wasActive = isMusicStageActive();
+    const prevState = M.state;
+    Object.assign(M, j);
+    if (j.state === 'paused') {
+      if (wasActive || prevState === 'playing' || prevState === 'voice_paused') {
+        if (!musicPausedAt) musicPausedAt = performance.now();
+      } else if (!musicPausedAt) {
+        musicPausedAt = performance.now() - MUSIC_PAUSE_HIDE_MS - 1;
+      }
+    } else {
+      musicPausedAt = 0;
+    }
+    if (wasActive && !isMusicStageActive()) {
+      scene = 'eyes';
+    }
+    if (j.has_cover && j.cover_id) {
+      if (j.cover_id !== loadedCoverId && performance.now() >= coverRetryAfter) {
+        loadPairedCover(j.cover_id);
+      }
+    } else if (!j.has_cover) {
+      loadedCoverId = 0;
+      coverReady = false;
+    }
+  }
 }
 let standaloneLyricKey = '';
 async function fetchStandaloneLyrics(title, artist) {
@@ -1419,7 +1389,7 @@ async function fetchStandaloneLyrics(title, artist) {
         if (Array.isArray(arr)) d = arr.find((x) => x && x.syncedLyrics) || null;
       }
     }
-    if (d && d.syncedLyrics && `${M.title}|${M.artist}` === key) {
+    if (window.XiaoJuBridge?.isStandalone?.() && d && d.syncedLyrics && `${M.title}|${M.artist}` === key) {
       const parsed = parseLrc(d.syncedLyrics);
       if (parsed.length) M.lyrics = parsed;
     }
@@ -1428,6 +1398,7 @@ async function fetchStandaloneLyrics(title, artist) {
 
 window.M = M;
 window.onStandaloneMusicUpdate = function (j) {
+  if (!window.XiaoJuBridge?.isStandalone?.()) return;
   if (!j || !j.state) return;
   const wasActive = isMusicStageActive();
   const prevState = M.state;
@@ -1532,13 +1503,14 @@ function isMusicStageActive() {
 }
 
 function sendMusicCmd(action) {
-  if (action === 'pause') { M.state = 'paused'; musicPausedAt = performance.now(); }
-  else if (action === 'resume') { M.state = 'playing'; M.ts = Date.now() / 1000; musicPausedAt = 0; }
-  else if (action === 'stop') { M.state = 'stopped'; musicPausedAt = 0; }
   if (window.XiaoJuBridge?.getMode?.() === 'standalone' && window.XiaoJuBridge?.isNative?.()) {
+    if (action === 'pause') { M.state = 'paused'; musicPausedAt = performance.now(); }
+    else if (action === 'resume') { M.state = 'playing'; M.ts = Date.now() / 1000; musicPausedAt = 0; }
+    else if (action === 'stop') { M.state = 'stopped'; musicPausedAt = 0; }
     window.XiaoJuBridge.sendMediaControl(action);
     return;
   }
+  // 桌面播放器可能拒绝命令。仅按事件流和定时查询返回的实际状态更新画面。
   fetch('/api/music_cmd', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2360,7 +2332,7 @@ function drawPeripheralToast(t) {
 }
 
 // ===== 实时高速网速 & 笔记本电量/充电状态（平时零干扰，高速下载/插电/低电才优雅浮现） =====
-let powerNet = {
+const initialPowerNet = () => ({
   rx_bps: forceNetMb > 0 ? Math.round(forceNetMb * 1048576) : 0,
   tx_bps: 0,
   has_battery: forceBattRaw.length > 0 || forceChargeRaw.length > 0,
@@ -2370,7 +2342,8 @@ let powerNet = {
   plugged_in: forceChargeRaw.length > 0,
   chargeFlashUntil: forceChargeRaw.length > 0 ? (performance.now() + 999999) : 0,
   ts: 0,
-};
+});
+let powerNet = initialPowerNet();
 
 window.onPowerNetUpdate = function (d, isSnapshot) {
   if (!d || typeof d !== 'object') return;
@@ -2391,12 +2364,18 @@ window.onPowerNetUpdate = function (d, isSnapshot) {
 };
 
 // ===== 5 层全息感知状态 & 统一 NoticeQueue 提醒调度器（L0/L1/L2/L3/L4） =====
-let thermalGpu = { thermal_level: 'nominal', gpu_util_pct: null, gpu_mem_used_mb: null, gpu_mem_total_mb: null, gpu_temp_c: null, ts: 0 };
-let unreadBadges = { items: [], total: 0, ts: 0 };
-let calendarNext = { has_next: false, title: '', start_ts: 0, minutes_until: 999, location: '', meeting_url: '', ts: 0 };
-let devContext = { repo_name: '', branch: '', dirty_count: 0, docker_running: 0, active_build: null, download_active: false, download_name: '', download_bps: 0, ts: 0 };
-let displayEnv = { dark_mode: null, brightness_pct: null, ts: 0 };
-let fgStatsToday = { total_secs: 0, categories: {} };
+const initialThermalGpu = () => ({ thermal_level: 'nominal', gpu_util_pct: null, gpu_mem_used_mb: null, gpu_mem_total_mb: null, gpu_temp_c: null, ts: 0 });
+let thermalGpu = initialThermalGpu();
+const initialUnreadBadges = () => ({ items: [], total: 0, ts: 0 });
+let unreadBadges = initialUnreadBadges();
+const initialCalendarNext = () => ({ has_next: false, title: '', start_ts: 0, minutes_until: 999, location: '', meeting_url: '', ts: 0 });
+let calendarNext = initialCalendarNext();
+const initialDevContext = () => ({ repo_name: '', branch: '', dirty_count: 0, docker_running: 0, active_build: null, download_active: false, download_name: '', download_bps: 0, ts: 0 });
+let devContext = initialDevContext();
+const initialDisplayEnv = () => ({ dark_mode: null, brightness_pct: null, ts: 0 });
+let displayEnv = initialDisplayEnv();
+const initialFgStatsToday = () => ({ total_secs: 0, categories: {} });
+let fgStatsToday = initialFgStatsToday();
 
 const ambientNoticeState = {
   active: null,
@@ -2779,7 +2758,8 @@ const pollFgStats = () => {
     if (d && !window.XiaoJuBridge?.isStandalone?.()) fgStatsToday = d;
   }).catch(() => {});
 };
-if (!window.XiaoJuBridge?.isStandalone?.()) {
+function loadDesktopSensors() {
+  if (window.XiaoJuBridge?.isStandalone?.()) return;
   fetch('/api/thermal_gpu', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onThermalGpuUpdate(d)).catch(() => {});
   fetch('/api/unread_badges', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onUnreadBadgesUpdate(d)).catch(() => {});
   fetch('/api/calendar_next', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onCalendarNextUpdate(d)).catch(() => {});
@@ -2787,9 +2767,10 @@ if (!window.XiaoJuBridge?.isStandalone?.()) {
   fetch('/api/display_env', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(d => d && window.onDisplayEnvUpdate(d)).catch(() => {});
   pollFgStats();
 }
+loadDesktopSensors();
 setInterval(pollFgStats, 60000);
 window.addEventListener('xiaoju:mode', (ev) => {
-  if (ev?.detail?.mode === 'paired') pollFgStats();
+  if (ev.detail.changed && ev.detail.mode === 'paired') loadDesktopSensors();
 });
 
 if (!window.XiaoJuBridge?.isStandalone?.()) fetch('/api/power_net', { cache: 'no-store' })
@@ -2952,14 +2933,15 @@ function drawPowerNetOverlays(t) {
 }
 
 // ===== 系统专注模式 / 勿扰模式同步（静谧新月微徽章 + 免打扰柔光） =====
-let focusMode = {
+const initialFocusMode = () => ({
   active: forceFocus,
   mode: forceFocus ? (['dnd', 'work', 'sleep', 'personal', 'priority', 'alarms'].includes(forceFocusRaw) ? forceFocusRaw : 'dnd') : 'off',
   label: forceFocus
     ? (forceFocusRaw === 'sleep' ? '睡眠模式' : forceFocusRaw === 'work' ? '工作专注' : forceFocusRaw === 'personal' ? '个人专注' : '勿扰模式')
     : '',
   ts: 0,
-};
+});
+let focusMode = initialFocusMode();
 
 window.onFocusModeUpdate = function (d) {
   if (!d || typeof d.active !== 'boolean') return;
@@ -3035,14 +3017,15 @@ function drawFocusModePill(t) {
 }
 
 // ===== 前台 App 与全屏状态感知（阅读金丝眼镜 / 电竞手柄 / 调色台 + 全屏柔光低亮） =====
-let fgApp = {
+const initialFgApp = () => ({
   app: forceFgRaw || '',
   bundle: '',
   category: ['coding', 'gaming', 'reading', 'creative', 'normal'].includes(forceFgRaw) ? forceFgRaw : 'normal',
   is_fullscreen: forceFs,
   icon_key: '',
   ts: 0,
-};
+});
+let fgApp = initialFgApp();
 let fsDimAlpha = forceFs ? 0.56 : 0;
 
 window.onForegroundAppUpdate = function (d) {
@@ -3094,7 +3077,7 @@ function drawFullscreenDimOverlay() {
 }
 
 // ===== 麦克风 / 摄像头占用感知（会议 ON AIR 勿扰灯箱 + 语音输入顶部胶囊） =====
-let micAct = {
+const initialMicAct = () => ({
   mode: forceOnAir ? 'meeting' : (forceDictation ? 'dictation' : 'idle'),
   app: forceOnAir
     ? (forceOnAirRaw === '1' || forceOnAirRaw.toLowerCase() === 'true' ? '腾讯会议' : forceOnAirRaw)
@@ -3102,7 +3085,8 @@ let micAct = {
   mic_in_use: forceOnAir || forceDictation,
   camera_in_use: params.get('cam') === '1',
   ts: 0,
-};
+});
+let micAct = initialMicAct();
 
 window.onMicActivityUpdate = function (d) {
   if (!d || typeof d.mode !== 'string') return;
@@ -3393,13 +3377,14 @@ function drawDictationPill(t) {
 }
 
 // ===== 系统音量与静音实时同步 HUD（仅变化时弹出 2.6 秒，右侧边缘上下滑动调音量，轻点胶囊切换静音） =====
-let sysVol = {
+const initialSysVol = () => ({
   volume: /^\d+$/.test(forceVolRaw) ? Math.min(100, Math.max(0, parseInt(forceVolRaw, 10))) : 50,
   muted: forceVolRaw === 'mute' || forceVolRaw === 'muted',
   synced: false,
   showUntil: forceVolRaw ? (performance.now() + 999999) : 0,
   hit: null,
-};
+});
+let sysVol = initialSysVol();
 let lastVolPostAt = 0;
 
 window.onSystemVolumeUpdate = function (d, isSnapshot) {
@@ -4438,6 +4423,9 @@ let seqStart = 0;
 let seqDur = 3200; // 自动演出 3.4 秒悠闲电影感；手动单点 1.8 秒干脆利落
 let autoBrief = false;
 let panelPage = urlPage !== null ? (+urlPage % 3) : 0;
+function quotaLabel(value) {
+  return value >= 100 ? 100 : Math.max(0, Math.floor(value));
+}
 function getCampPageCount() {
   const hasNodes = Array.isArray(D.nodes) && D.nodes.length > 0;
   const isStandaloneMode = Boolean(window.XiaoJuNative && window.XiaoJuBridge?.getMode?.() === 'standalone');
@@ -4447,6 +4435,23 @@ function getCampPageCount() {
   return cnt;
 }
 let approvalBtns = [];
+let renderedApproval = '';
+function approvalKey(ap) {
+  return ap?.id ? JSON.stringify([ap.id, ap.ts, ap.options]) : '';
+}
+window.updateApproval = function (ap) {
+  if (approvalKey(ap) !== approvalKey(P.approval)) {
+    // Even A → none → A during one press invalidates the original gesture.
+    ptr.down = false;
+    eyeDragMode = '';
+    renderedApproval = '';
+    approvalBtns = [];
+  }
+  P.approval = ap;
+};
+function approvalButtonAt(x, y) {
+  return approvalBtns.find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+}
 let dashboardCardRect = null;
 let nodeAlertRect = null;
 let nodeAlertBanner = { text: '', until: 0 };
@@ -5166,7 +5171,8 @@ function triggerCloseSequence() {
 function wakeToCamp(isAuto = false) { triggerOpenSequence(isAuto); }
 window.openCampView = function () { triggerOpenSequence(false); };
 
-let petBond = { xp: 0, level: 1, title: '初见', mood: 70, streak_days: 1, streak_multiplier: 1.0, current_level_xp: 0, next_level_xp: 60, has_sparkle: false, selected_accessory: 'auto', unlocked_accessories: [], unlocked_accessory: params.get('acc') || 'none' };
+const initialPetBond = () => ({ xp: 0, level: 1, title: '初见', mood: 70, streak_days: 1, streak_multiplier: 1.0, current_level_xp: 0, next_level_xp: 60, has_sparkle: false, selected_accessory: 'auto', unlocked_accessories: [], unlocked_accessory: params.get('acc') || 'none' });
+let petBond = initialPetBond();
 window.getPetBondState = () => petBond;
 let petBondLoaded = false;
 window.onPetBondUpdate = function (b) {
@@ -5299,6 +5305,10 @@ function onDown(x, y) {
     P.screen_locked = false;
     P.present = true;
   }
+  ptr.approvalId = P.approval?.id || null;
+  ptr.approvalKey = approvalKey(P.approval);
+  ptr.decision = ptr.approvalKey && renderedApproval === ptr.approvalKey
+    ? approvalButtonAt(x, y)?.decision : null;
   ptr.down = true; ptr.x = ptr.startX = x; ptr.y = ptr.startY = y;
   eyeTappedEye = false;
   eyeTappedPomo = false;
@@ -5403,6 +5413,25 @@ function onUp(x, y) {
   ptr.down = false;
   const prevDragMode = eyeDragMode;
   eyeDragMode = '';
+  if (ptr.approvalId !== (P.approval?.id || null) || ptr.approvalKey !== approvalKey(P.approval)) return;
+  if (ptr.approvalId) {
+    // Match the desktop queue lifetime and require the same visible action at both ends.
+    const ap = P.approval;
+    if (ap.ts > 0 && Date.now() / 1000 - ap.ts > 95) {
+      window.updateApproval(null);
+      return;
+    }
+    if (!ptr.decision || renderedApproval !== ptr.approvalKey ||
+        approvalButtonAt(x, y)?.decision !== ptr.decision ||
+        Math.abs(x - ptr.startX) >= 24 || Math.abs(y - ptr.startY) >= 24) return;
+    window.updateApproval(null);
+    fetch('/api/approval/decide', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: ptr.approvalId, decision: ptr.decision }),
+    }).catch(() => {});
+    return;
+  }
   if (prevDragMode === 'volume' && volDragDirty) {
     volDragDirty = false;
     sendSystemVolume({ volume: sysVol.volume }, sysVol.volume, sysVol.volume === 0);
@@ -5416,21 +5445,6 @@ function onUp(x, y) {
     const now = performance.now();
     const isDouble = (now - lastTapT) < 320;
     lastTapT = now;
-    if (P.approval && P.approval.id) {
-      for (const b of approvalBtns) {
-        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
-          const aid = P.approval.id;
-          P.approval = null;
-          fetch('/api/approval/decide', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: aid, decision: b.decision }),
-          }).catch(() => {});
-          return;
-        }
-      }
-      return;
-    }
     if (nodeAlertRect) {
       const r = nodeAlertRect;
       if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
@@ -5676,7 +5690,7 @@ function tryCatchFirefly(x, y, now) {
   }
   return false;
 }
-const desktopInt = {
+const initialDesktopInt = () => ({
   cursor_x: 0,
   cursor_y: 0,
   cursor_active: false,
@@ -5687,7 +5701,8 @@ const desktopInt = {
   lastTypingAt: 0,
   nodImpulse: 0,
   sparks: [],
-};
+});
+const desktopInt = initialDesktopInt();
 window.onDesktopInteractionUpdate = function (d) {
   if (!d || typeof d !== 'object') return;
   const now = performance.now();
@@ -8553,11 +8568,11 @@ function drawPixelCatCamp(t, alpha) {
     if (cx5 != null || cx7 != null) {
       shownAny = true;
       if (cx5 != null) {
-        rpgBar('CODEX 5H', `剩 ${Math.round(cx5)}% · ${cx.reset_5h_str || '--'} 重置${cx.plan ? ` (${cx.plan})` : ''}`, cx5, qCol(cx5), qy);
+        rpgBar('CODEX 5H', `剩 ${quotaLabel(cx5)}% · ${cx.reset_5h_str || '--'} 重置${cx.plan ? ` (${cx.plan})` : ''}`, cx5, qCol(cx5), qy);
         qy += stepBar;
       }
       if (cx7 != null) {
-        rpgBar('CODEX 7D', `剩 ${Math.round(cx7)}% · ${cx.reset_7d_str || '--'} 重置`, cx7, cx7 < 20 ? '#fbbf24' : '#38bdf8', qy);
+        rpgBar('CODEX 7D', `剩 ${quotaLabel(cx7)}% · ${cx.reset_7d_str || '--'} 重置`, cx7, cx7 < 20 ? '#fbbf24' : '#38bdf8', qy);
         qy += stepBar;
       }
       qy += stepGap;
@@ -8566,11 +8581,11 @@ function drawPixelCatCamp(t, alpha) {
     if (cl5 != null || cl7 != null) {
       shownAny = true;
       if (cl5 != null) {
-        rpgBar('CLAUDE 5H', `剩 ${Math.round(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}`, cl5, cl5 < 20 ? '#fbbf24' : '#ff7b47', qy);
+        rpgBar('CLAUDE 5H', `剩 ${quotaLabel(cl5)}% (估) · ${cl.turns_5h || 0}轮 · ${cl.reset_5h_str || '--'}`, cl5, cl5 < 20 ? '#fbbf24' : '#ff7b47', qy);
         qy += stepBar;
       }
       if (cl7 != null) {
-        rpgBar('CLAUDE 7D', `剩 ${Math.round(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}`, cl7, '#fb923c', qy);
+        rpgBar('CLAUDE 7D', `剩 ${quotaLabel(cl7)}% · 今日 $${(cl.cost_today || 0).toFixed(2)}`, cl7, '#fb923c', qy);
         qy += stepBar;
       }
       qy += stepGap;
@@ -8579,11 +8594,11 @@ function drawPixelCatCamp(t, alpha) {
     if (ag5 != null || ag7 != null) {
       shownAny = true;
       if (ag5 != null) {
-        rpgBar('AGY 5H', `剩 ${Math.round(ag5)}% · 今日 ${ag.runs_today ?? 0}次`, ag5, ag5 < 20 ? '#fbbf24' : '#4285f4', qy);
+        rpgBar('AGY 5H', `剩 ${quotaLabel(ag5)}% · 今日 ${ag.runs_today ?? 0}次`, ag5, ag5 < 20 ? '#fbbf24' : '#4285f4', qy);
         qy += stepBar;
       }
       if (ag7 != null) {
-        rpgBar('AGY 7D', `剩 ${Math.round(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟`, ag7, '#60a5fa', qy);
+        rpgBar('AGY 7D', `剩 ${quotaLabel(ag7)}% · 累计 ${ag.mins_today ?? 0}分钟`, ag7, '#60a5fa', qy);
         qy += stepBar;
       }
     } else if ((ag.runs_today ?? 0) > 0 || (ag.mins_today ?? 0) > 0) {
@@ -8805,7 +8820,8 @@ function drawHydrateAlert(t) {
 
 function drawApprovalStage(t) {
   const ap = P.approval;
-  if (!ap || !ap.id) { approvalBtns = []; return false; }
+  renderedApproval = approvalKey(ap);
+  if (!renderedApproval) { approvalBtns = []; return false; }
 
   // 1. 先绘制固定居中不动的猫眼 + AR 眼镜
   drawEyesLockscreen(t, 1);

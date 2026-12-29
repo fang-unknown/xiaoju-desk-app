@@ -45,7 +45,7 @@ Open **Assets** on the [release page](https://github.com/fang-unknown/xiaoju-des
 
 ## Troubleshooting
 
-[See the v0.1.4 release notes and upgrade instructions in Chinese](docs/RELEASE_NOTES.md).
+[See the v0.1.5 release notes and upgrade instructions in Chinese](docs/RELEASE_NOTES.md).
 
 **The Mac app won't open.** Current release builds use ad hoc signing and have no Apple notarization. Drag XiaoJu Desk to Applications and try opening it once. If macOS only says it cannot verify the developer or check the app for malware, verify the source and SHA-256 digest first. If you trust the download, go to **System Settings → Privacy & Security**, find XiaoJu Desk, select **Open Anyway** and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
 

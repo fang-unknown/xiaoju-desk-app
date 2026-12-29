@@ -102,9 +102,18 @@ class StandaloneMcpClient {
             val newSid = resp.header("Mcp-Session-Id") ?: resp.header("mcp-session-id") ?: sessionId
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw RuntimeException("HTTP ${resp.code}: ${raw.take(160)}")
+                throw RuntimeException("MCP HTTP ${resp.code}")
             }
-            return parseJsonOrSse(raw) to newSid
+            val reply = parseJsonOrSse(raw)
+            if (raw.isNotBlank() && reply == null) error("MCP 响应格式无效")
+            if (reply?.has("error") == true) {
+                error(reply.optJSONObject("error")?.optString("message") ?: "MCP 请求失败")
+            }
+            if (bodyObj.has("id")) {
+                check(reply != null && reply.optJSONObject("result") != null) { "MCP 未返回有效结果" }
+                check(reply.optInt("id", -1) == bodyObj.getInt("id")) { "MCP 响应编号不匹配" }
+            }
+            return reply to newSid
         }
     }
 
@@ -118,17 +127,14 @@ class StandaloneMcpClient {
                 JSONObject()
                     .put("protocolVersion", "2024-11-05")
                     .put("capabilities", JSONObject())
-                    .put("clientInfo", JSONObject().put("name", "XiaoJuMobile").put("version", "1.0")),
+                    .put("clientInfo", JSONObject().put("name", "XiaoJuMobile").put("version", BuildConfig.VERSION_NAME)),
             )
         val (_, sid) = postRpc(url, headers, null, initReq)
-        try {
-            val notif = JSONObject()
-                .put("jsonrpc", "2.0")
-                .put("method", "notifications/initialized")
-            postRpc(url, headers, sid, notif)
-        } catch (_: Exception) {
-        }
-        return sid
+        val notif = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("method", "notifications/initialized")
+        // An empty 202 is valid. A transport or JSON-RPC error stops the session.
+        return postRpc(url, headers, sid, notif).second
     }
 
     fun fetchToolsForServers(serversJson: String): String {
@@ -168,7 +174,7 @@ class StandaloneMcpClient {
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "MCP tools/list failed for $name ($url): ${e.message}")
+                Log.w(TAG, "MCP tools/list failed: ${e.javaClass.simpleName}")
             }
         }
         return out.toString()
@@ -177,6 +183,7 @@ class StandaloneMcpClient {
     fun callTool(serverJson: String, toolName: String, argsJson: String): String {
         return try {
             val srv = JSONObject(serverJson)
+            check(srv.optBoolean("enabled", true)) { "MCP 服务已停用" }
             val url = srv.optString("url", "").trim()
             val headers = srv.optJSONObject("headers")
             val args = try {
@@ -196,12 +203,8 @@ class StandaloneMcpClient {
                         .put("arguments", args),
                 )
             val (resp, _) = postRpc(url, headers, sid, callReq)
-            val errObj = resp?.optJSONObject("error")
-            if (errObj != null) {
-                return JSONObject().put("ok", false).put("error", errObj.optString("message", "MCP error")).toString()
-            }
-            val result = resp?.optJSONObject("result")
-            val content = result?.optJSONArray("content")
+            val result = checkNotNull(resp).getJSONObject("result")
+            val content = result.optJSONArray("content")
             val sb = StringBuilder()
             if (content != null) {
                 for (i in 0 until content.length()) {
@@ -213,10 +216,11 @@ class StandaloneMcpClient {
                     }
                 }
             }
-            val text = sb.toString().ifBlank { result?.toString() ?: "ok" }
-            JSONObject().put("ok", true).put("text", text).toString()
+            val text = sb.toString().ifBlank { result.toString() }
+            val ok = !result.optBoolean("isError", false)
+            JSONObject().put("ok", ok).put(if (ok) "text" else "error", text).toString()
         } catch (e: Exception) {
-            Log.w(TAG, "MCP tools/call failed for $toolName: ${e.message}")
+            Log.w(TAG, "MCP tools/call failed: ${e.javaClass.simpleName}")
             JSONObject().put("ok", false).put("error", e.message ?: "工具调用失败").toString()
         }
     }

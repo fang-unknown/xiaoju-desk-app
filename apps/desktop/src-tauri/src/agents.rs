@@ -559,7 +559,8 @@ fn parse_codex_rate_limits(
         let Some(used) = bucket.get("used_percent").and_then(|x| x.as_f64()) else {
             continue;
         };
-        let rem = (100.0 - used).clamp(0.0, 100.0).round();
+        // Preserve fractional use until recovery detection. Rounding 99.9% would falsely signal a full bucket.
+        let rem = (100.0 - used).clamp(0.0, 100.0);
         let reset = bucket.get("resets_at").and_then(|x| x.as_f64());
         // Some plans only expose a weekly window (or place a multi-day window in `primary`).
         // Classify by `window_minutes` when present (>= 24h => 7D), otherwise by slot role.
@@ -768,8 +769,8 @@ fn read_claude_quota(home: &Path, now: f64) -> Option<serde_json::Value> {
     let mut out = serde_json::json!({
         "ok": true,
         "estimated": true,
-        "rem_5h": ((100.0 - used_5h) * 10.0).round() / 10.0,
-        "rem_7d": ((100.0 - used_7d) * 10.0).round() / 10.0,
+        "rem_5h": 100.0 - used_5h,
+        "rem_7d": 100.0 - used_7d,
         "turns_5h": turns_5h,
         "turns_7d": turns_7d,
         "tokens_5h_k": ((tok_5h as f64 / 100.0).round()) / 10.0,
@@ -869,7 +870,7 @@ fn read_antigravity_quota(
                                             .and_then(|x| x.as_str())
                                             .and_then(parse_iso8601_utc_secs);
                                         if let Some(frac) = b.get("remaining_fraction").and_then(|x| x.as_f64()) {
-                                            let rem = ((frac * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+                                            let rem = (frac * 100.0).clamp(0.0, 100.0);
                                             match bid {
                                                 "gemini-5h" => {
                                                     cli_obj.insert("rem_5h".into(), serde_json::json!(rem));
@@ -983,12 +984,8 @@ fn evaluate_quota_recoveries(
         let reset_ts = q_obj.and_then(|o| o.get(reset_key)).and_then(|v| v.as_f64());
 
         if let Some(prev) = depleted.get(&key).cloned() {
-            let recovered_by_pct = rem.map(|r| r >= 95.0).unwrap_or(false);
-            let recovered_by_time = prev
-                .resets_at
-                .map(|ts| now >= ts + 10.0)
-                .unwrap_or(false);
-            if recovered_by_pct || recovered_by_time {
+            // A reset timestamp is only a prediction. Wait for an actual full reading.
+            if rem == Some(100.0) {
                 alerts.push(QuotaRecoveryAlert {
                     agent: prev.agent,
                     agent_label: prev.agent_label,
@@ -1085,6 +1082,7 @@ pub fn spawn_quota_watcher(state: AppState) {
             for rec in recoveries {
                 let title = format!("{} {} 额度已恢复", rec.agent_label, rec.bucket_label);
                 let body = "额度已满血恢复至 100%，可以继续使用".to_string();
+                state.push_task_flash(&rec.agent, &title, true, &body);
                 state.set_dashboard_card(Some(xiaoju_core::DashboardCard {
                     id: format!("quota-rec-{}-{}", rec.agent, now as u64),
                     title: title.clone(),
@@ -1216,21 +1214,26 @@ mod tests {
         assert!(dirty1);
         assert!(depleted.contains_key("codex:rem_5h"));
 
-        // 2. Partial rise (e.g. 50%) before reset time -> should NOT trigger (must be >= 95% or past resets_at)
-        let mut q2 = serde_json::Map::new();
-        q2.insert(
-            "codex".into(),
-            serde_json::json!({ "rem_5h": 50.0, "reset_5h": now + 3600.0 }),
-        );
-        let (a2, _) = evaluate_quota_recoveries(&q2, now + 1800.0, &mut depleted);
-        assert!(a2.is_empty());
+        // Elapsed reset time, a missing bucket or even 99.99% cannot imply full recovery.
+        for remaining in [0.0, 50.0, 94.0, 95.0, 99.0, 99.99] {
+            let mut partial = serde_json::Map::new();
+            partial.insert("codex".into(), serde_json::json!({ "rem_5h": remaining }));
+            let (alerts, _) = evaluate_quota_recoveries(&partial, now + 3615.0, &mut depleted);
+            assert!(alerts.is_empty());
+        }
+        let empty = serde_json::Map::new();
+        assert!(evaluate_quota_recoveries(&empty, now + 3620.0, &mut depleted).0.is_empty());
+        assert!(depleted.contains_key("codex:rem_5h"));
 
-        // 3. Past resets_at + 10s even while stale log still reads 0% -> triggers once and clears
-        let (a3, dirty3) = evaluate_quota_recoveries(&q1, now + 3615.0, &mut depleted);
+        // Only a confirmed full bucket fires, exactly once.
+        let mut full = serde_json::Map::new();
+        full.insert("codex".into(), serde_json::json!({ "rem_5h": 100.0 }));
+        let (a3, dirty3) = evaluate_quota_recoveries(&full, now + 3630.0, &mut depleted);
         assert_eq!(a3.len(), 1);
         assert_eq!(a3[0].agent, "codex");
         assert!(dirty3);
         assert!(!depleted.contains_key("codex:rem_5h"));
+        assert!(evaluate_quota_recoveries(&full, now + 3640.0, &mut depleted).0.is_empty());
 
         // 4. Antigravity 5H hits 0%, then jumps to 100% -> triggers immediately
         let mut q4 = serde_json::Map::new();
@@ -1249,6 +1252,10 @@ mod tests {
 
     #[test]
     fn test_parse_codex_rate_limits_handles_missing_5h_and_window_minutes() {
+        let almost_full = serde_json::json!({ "primary": { "used_percent": 0.01 } });
+        let m = parse_codex_rate_limits(&almost_full).unwrap();
+        assert!(m["rem_5h"].as_f64().unwrap() < 100.0);
+
         // 1. Standard 5H + 7D
         let std_rl = serde_json::json!({
             "limit_id": "codex",

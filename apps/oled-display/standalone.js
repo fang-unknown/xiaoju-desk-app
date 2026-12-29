@@ -413,7 +413,7 @@
   }
   window.refreshMobileBondCards = renderMobileBondCards;
   if (isStandalone()) {
-    setTimeout(() => { window.onPetBondUpdate?.(loadStandaloneBond()); }, 200);
+    window.onPetBondUpdate?.(loadStandaloneBond());
   }
 
   // ===== 2. Ambient Audio Visualizer (Native FFT + Web Audio fallback) =====
@@ -717,6 +717,7 @@
     } else if (typeof navigator.getBattery === 'function') {
       try {
         const b = await navigator.getBattery();
+        if (!isStandalone()) return;
         feedPhoneBattery(b.level * 100, b.charging, b.charging);
       } catch (_) {}
     }
@@ -2089,14 +2090,15 @@
             } else {
               const meta = toolMap.get(fnName);
               if (meta) {
-                console.log('[XiaoJuVoice] MCP CALL:', meta.serverName, meta.toolName, JSON.stringify(argsObj));
-                const res = window.XiaoJuBridge.callMcpTool(
-                  { url: meta.url, headers: meta.headers || {} },
-                  meta.toolName,
-                  argsObj,
-                );
-                resultText = res?.ok ? (res.text || '执行成功') : `失败：${res?.error || '未知错误'}`;
-                console.log('[XiaoJuVoice] MCP RESULT:', meta.toolName, resultText.slice(0, 200));
+                // The user may have disabled or deleted a server while the model was responding.
+                const server = getEnabledMcpServers().find((s) =>
+                  s.url === meta.url && (!s.name || s.name === meta.serverName));
+                if (!isStandalone() || !server) {
+                  resultText = 'MCP 服务已停用或已断开';
+                } else {
+                  const res = window.XiaoJuBridge.callMcpTool(server, meta.toolName, argsObj);
+                  resultText = res?.ok ? (res.text || '执行成功') : `失败：${res?.error || '未知错误'}`;
+                }
               }
             }
             messages.push({
@@ -2454,6 +2456,7 @@
     if (tabId === 'connect') tabId = 'overview';
     if (tabId === 'clock' || tabId === 'appearance' || tabId === 'companion') tabId = 'display';
     if (tabId === 'models' || tabId === 'ai') tabId = 'voice';
+    if (activeTab !== tabId) sheetEl?.querySelector('.xj-content')?.scrollTo(0, 0);
     activeTab = STANDALONE_TABS.some((t) => t.id === tabId) ? tabId : 'overview';
     sheetEl?.querySelectorAll('.xj-nav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === activeTab);
@@ -2786,7 +2789,10 @@
         display:flex;align-items:center;justify-content:space-between;
         padding:11px 16px;border-bottom:1px solid rgba(255,255,255,0.08);flex:0 0 auto;
       }
-      .xj-head-left{display:flex;align-items:center;gap:8px;}
+      .xj-head-left{display:flex;align-items:center;gap:8px;min-width:0;overflow-x:auto;white-space:nowrap;}
+      .xj-head-left>*,.xj-close{flex:none;}
+      .xj-notices{flex:none;max-height:32vh;overflow-y:auto;overscroll-behavior:contain;}
+      .xj-paired-body>.xj-card{flex:none;}
       .xj-title{font-size:14px;font-weight:600;letter-spacing:0.2px;}
       .xj-badge{
         font-size:10.5px;padding:2px 8px;border-radius:999px;
@@ -2804,11 +2810,13 @@
       }
       .xj-body{flex:1;min-height:0;display:flex;flex-direction:row;}
       .xj-nav{
+        min-height:0;overflow-y:auto;overscroll-behavior:contain;
         width:132px;flex:0 0 auto;padding:10px 8px;box-sizing:border-box;
         border-right:1px solid rgba(255,255,255,0.08);
         display:flex;flex-direction:column;gap:4px;background:rgba(255,255,255,0.02);
       }
       .xj-nav-btn{
+        flex:none;white-space:nowrap;
         display:flex;align-items:center;gap:8px;width:100%;padding:9px 10px;
         border:none;border-radius:10px;background:transparent;color:#94a3b8;
         font-size:12.5px;font-weight:500;cursor:pointer;text-align:left;
@@ -2936,7 +2944,7 @@
           width:100%;flex-direction:row;border-right:none;
           border-bottom:1px solid rgba(255,255,255,0.08);padding:6px 8px;
         }
-        .xj-nav-btn{justify-content:center;padding:7px 6px;font-size:12px;}
+        .xj-nav-btn{width:auto;flex:1 0 auto;justify-content:center;padding:7px 6px;font-size:12px;}
       }
     `;
     document.head.appendChild(style);
@@ -2993,6 +3001,7 @@
           </div>
           <button id="xj-btn-close" class="xj-close" type="button">✕</button>
         </div>
+        <div class="xj-notices">
         <details id="xj-update-options" style="display:none;padding:6px 14px;font-size:12px">
           <summary>版本更新与隐私</summary>
           ${renderToggleRow('xj-auto-update', '自动检查更新', '关闭后仍可手动检查')}
@@ -3010,6 +3019,7 @@
         <div id="xj-desktop-picker" style="display:none;padding:8px 14px;border-bottom:1px solid rgba(255,255,255,0.08);background:rgba(10,132,255,0.08);">
           <div id="xj-desktop-picker-title" style="font-size:11px;color:#94a3b8;margin-bottom:6px;">可用桌面端，点击连接：</div>
           <div id="xj-desktop-picker-list" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
         </div>
 
         <!-- Paired Mode: Clean Single-Page Local Hardware & Connection View -->
@@ -3643,9 +3653,9 @@
     document.getElementById('xj-btn-sync-desktop')?.addEventListener('click', () => {
       const btn = document.getElementById('xj-btn-sync-desktop');
       const target = (
-        window.XiaoJuBridge?.getDetectedDesktopUrl?.() ||
         cfg.lastDesktopUrl ||
         cfg.manualUrl ||
+        window.XiaoJuBridge?.getDetectedDesktopUrl?.() ||
         ''
       ).trim();
       if (!target) {
@@ -4257,14 +4267,8 @@
     });
   }
 
-  window.addEventListener('xiaoju:desktop-available', (ev) => {
-    const u = String(ev?.detail?.url || '').trim();
-    if (u && cfg.lastDesktopUrl !== u) {
-      cfg.lastDesktopUrl = u;
-      saveCfg();
-    }
-    syncSheetControls();
-  });
+  // Discovery is a hint, not evidence of a successful connection.
+  window.addEventListener('xiaoju:desktop-available', () => syncSheetControls());
 
   window.addEventListener('xiaoju:lan-probes', (ev) => {
     const list = Array.isArray(ev?.detail) ? ev.detail : [];
@@ -4359,7 +4363,7 @@
       window.XiaoJuBridge?.stopAmbientFft?.();
       if (ev.detail.changed && sheetEl?.classList.contains('open')) closeSheet();
     } else {
-      window.resetDesktopRuntimeState?.();
+      if (ev.detail.changed) window.onPetBondUpdate?.(loadStandaloneBond());
       applyLocalPrefs();
       syncNativeStandaloneVoice();
       if (cfg.ambientOn) setAmbientVisualizer(true);

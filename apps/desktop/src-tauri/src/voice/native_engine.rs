@@ -69,18 +69,6 @@ mod imp {
     }
 
     static ENGINE_GEN: AtomicU64 = AtomicU64::new(0);
-    static PROACTIVE_FOLLOWUP_REQ: AtomicBool = AtomicBool::new(false);
-
-    pub fn request_followup_window() {
-        PROACTIVE_FOLLOWUP_REQ.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_native_voice_running() -> bool {
-        stop_flag_slot()
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false)
-    }
 
     fn remote_tx_slot() -> &'static Mutex<Option<(u64, mpsc::SyncSender<Vec<f32>>)>> {
         static SLOT: OnceLock<Mutex<Option<(u64, mpsc::SyncSender<Vec<f32>>)>>> = OnceLock::new();
@@ -598,7 +586,7 @@ mod imp {
         }
         let cleaned = t
             .trim_matches([
-                ' ', '\t', '\r', '\n', '，', ',', '。', '！', '!', '？', '?', '、', '…', '.', '~',
+                ' ', '\t', '\r', '\n', '，', ',', '。', '！', '!', '、', '…', '.', '~',
                 '～', '-', '—',
             ])
             .to_string();
@@ -1317,8 +1305,7 @@ mod imp {
                     noise_floor = noise_floor * 0.96 + rms * 0.04;
                 }
 
-                let proactive_fu = PROACTIVE_FOLLOWUP_REQ.swap(false, Ordering::SeqCst);
-                if !proactive_fu {
+                {
                     let hit = unsafe {
                         xj_kws_feed(
                             kws_handle,
@@ -1364,27 +1351,9 @@ mod imp {
                         set_phase(&state, "paused_external_mic", "", None);
                         continue;
                     }
-                } else {
-                    log_line("Proactive follow-up window triggered after report");
-                    unsafe { xj_kws_reset(kws_handle) };
-                    if asr_handle.is_null() && asr_preload.is_none() {
-                        if let Some((ref ct, ref cm)) = asr_c_paths {
-                            let ct_bg = ct.clone();
-                            let cm_bg = cm.clone();
-                            asr_preload = Some(std::thread::spawn(move || {
-                                let h = unsafe { xj_asr_create(ct_bg.as_ptr(), cm_bg.as_ptr(), 2) };
-                                if h.is_null() {
-                                    None
-                                } else {
-                                    Some(SendAsrHandle(h))
-                                }
-                            }));
-                        }
-                    }
-                    let _ = flush_mic(&rx, &stop, 0.15);
                 }
 
-                let mut handle_audio = |audio: &[f32], nf: &mut f32| -> bool {
+                let mut handle_audio = |audio: &[f32], captured_id: Option<String>| -> bool {
                     if state.is_external_mic_busy() {
                         return false;
                     }
@@ -1449,8 +1418,8 @@ mod imp {
                     let st_bg = state.clone();
                     let tx_text = transcript.clone();
                     tauri::async_runtime::spawn(async move {
-                        let vs = crate::voice::pipeline::handle_voice_utterance_ex(
-                            st_bg, tx_text, true, true,
+                        let vs = crate::voice::pipeline::handle_recognized(
+                            st_bg, tx_text, true, true, captured_id,
                         )
                         .await;
                         log_line(&format!("Reply: {:?}", vs.last_reply));
@@ -1461,13 +1430,11 @@ mod imp {
                         let _ = recv_chunk(&rx, &stop);
                     }
                     let _ = flush_mic(&rx, &stop, 0.25);
-                    let _ = nf;
                     true
                 };
 
-                let enter_followup = if proactive_fu {
-                    true
-                } else {
+                let enter_followup = {
+                    let captured_id = state.current_approval().map(|ap| ap.id);
                     let audio = record_utterance(
                         &state,
                         &rx,
@@ -1478,11 +1445,12 @@ mod imp {
                         12.0,
                         1.45,
                     );
-                    !audio.is_empty() && handle_audio(&audio, &mut noise_floor)
+                    !audio.is_empty() && handle_audio(&audio, captured_id)
                 };
                 if enter_followup {
                     while !stop.load(Ordering::Relaxed) && !state.is_external_mic_busy() {
                         set_phase(&state, "followup_window", "继续说，我在听…", None);
+                        let captured_id = state.current_approval().map(|ap| ap.id);
                         let fu = record_utterance(
                             &state,
                             &rx,
@@ -1496,7 +1464,7 @@ mod imp {
                         if fu.is_empty() {
                             break;
                         }
-                        if !handle_audio(&fu, &mut noise_floor) {
+                        if !handle_audio(&fu, captured_id) {
                             break;
                         }
                     }
@@ -1542,7 +1510,7 @@ mod imp {
 
 #[cfg(has_native_sherpa)]
 pub use imp::{
-    is_native_voice_running, push_remote_pcm_le, request_followup_window, restart_native_voice,
+    push_remote_pcm_le, restart_native_voice,
     stop_native_voice,
 };
 
@@ -1556,11 +1524,3 @@ pub fn stop_native_voice() {}
 
 #[cfg(not(has_native_sherpa))]
 pub fn restart_native_voice(_state: crate::state::AppState) {}
-
-#[cfg(not(has_native_sherpa))]
-pub fn request_followup_window() {}
-
-#[cfg(not(has_native_sherpa))]
-pub fn is_native_voice_running() -> bool {
-    false
-}

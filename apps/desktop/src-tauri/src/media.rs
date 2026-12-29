@@ -1710,22 +1710,7 @@ pub fn send_media_command(action: &str) -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn send_media_command(action: &str) -> bool {
-    let key_code = match action.trim().to_lowercase().as_str() {
-        "play" | "resume" | "pause" | "toggle" | "play_pause" => 179, // VK_MEDIA_PLAY_PAUSE
-        "stop" => 178,                                                // VK_MEDIA_STOP
-        "next" => 176,                                                // VK_MEDIA_NEXT_TRACK
-        "prev" | "previous" => 177,                                   // VK_MEDIA_PREV_TRACK
-        _ => return false,
-    };
-    #[link(name = "user32")]
-    extern "system" {
-        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
-    }
-    unsafe {
-        keybd_event(key_code, 0, 0, 0);
-        keybd_event(key_code, 0, 2, 0);
-    }
-    true
+    crate::win_native::MediaTarget::displayed().is_some_and(|target| target.command(action))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -4164,11 +4149,16 @@ pub fn spawn_media_watchers(state: AppState) {
             }
             let now = now_secs();
 
+            #[cfg(target_os = "windows")]
+            let mut media_target = None;
             #[allow(unused_mut)]
             let mut maybe_raw_and_art: Option<(RawNowPlaying, Option<Vec<u8>>)> = {
                 #[cfg(target_os = "windows")]
                 {
-                    crate::win_native::latest_now_playing().map(|s| (s.raw, s.art_bytes))
+                    crate::win_native::latest_now_playing().map(|s| {
+                        media_target = s.target;
+                        (s.raw, s.art_bytes)
+                    })
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -4456,7 +4446,7 @@ pub fn spawn_media_watchers(state: AppState) {
                         Vec::new()
                     };
 
-                    st_meta.set_music_state(MusicState {
+                    let music = MusicState {
                         state: m_state.into(),
                         title: raw.title,
                         artist: raw.artist,
@@ -4472,7 +4462,13 @@ pub fn spawn_media_watchers(state: AppState) {
                         client_name: raw.client_name,
                         media_kind: media_kind.into(),
                         video_platform: video_platform.into(),
+                    };
+                    #[cfg(target_os = "windows")]
+                    crate::win_native::publish_music(media_target.filter(|_| has_track), || {
+                        st_meta.set_music_state(music);
                     });
+                    #[cfg(not(target_os = "windows"))]
+                    st_meta.set_music_state(music);
                 }
             }
         }
@@ -4679,7 +4675,7 @@ pub fn spawn_media_watchers(state: AppState) {
 
     #[cfg(target_os = "windows")]
     tokio::spawn(async move {
-        let mut paused_by_mode: Option<String> = None;
+        let mut paused_by_mode: Option<(String, crate::win_native::MediaTarget)> = None;
         let mut last_state_key = (String::from("idle"), String::new(), false, false);
         let mut interval = tokio::time::interval(Duration::from_millis(1200));
         loop {
@@ -4703,14 +4699,16 @@ pub fn spawn_media_watchers(state: AppState) {
                     if paused_by_mode.is_none() {
                         let ms = st_dict.get_music_state();
                         if ms.state == "playing" && ms.media_kind != "none" {
-                            if send_media_command("pause") {
-                                paused_by_mode = Some(ma.mode.clone());
+                            if let Some(target) = crate::win_native::MediaTarget::displayed() {
+                                if target.command("auto_pause") {
+                                    paused_by_mode = Some((ma.mode.clone(), target));
+                                }
                             }
                         }
                     }
-                } else if let Some(prev_mode) = paused_by_mode.take() {
+                } else if let Some((prev_mode, target)) = paused_by_mode.take() {
                     if prev_mode == "dictation" {
-                        let _ = send_media_command("play");
+                        let _ = target.command("auto_resume");
                     }
                 }
             }

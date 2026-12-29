@@ -113,7 +113,7 @@ pub async fn transcribe_wav_offline(wav_bytes: &[u8]) -> Result<String, String> 
     }
 }
 
-pub async fn transcribe_and_dispatch(state: AppState, wav_bytes: Vec<u8>) {
+pub async fn transcribe_and_dispatch(state: AppState, wav_bytes: Vec<u8>, captured_id: Option<String>) {
     let mut vs = state.get_voice_state();
     let in_followup = vs.status == "followup_window" && vs.followup_remaining_sec > 0;
     vs.status = "transcribing".into();
@@ -124,11 +124,13 @@ pub async fn transcribe_and_dispatch(state: AppState, wav_bytes: Vec<u8>) {
     match transcribe_wav_offline(&wav_bytes).await {
         Ok(raw_text) => {
             let (has_wake, command) = strip_wake_word(&raw_text, &cfg.wake_word);
-            let pending_approval = state.current_approval().is_some();
+            let pending_approval = captured_id.is_some();
 
             if has_wake || in_followup || pending_approval {
-                let final_prompt = if command.is_empty() { raw_text } else { command };
-                let _ = crate::voice::pipeline::handle_voice_utterance(state, final_prompt, true).await;
+                // Preserve negation before a wake word embedded in a longer sentence.
+                let embedded = pending_approval && !raw_text.trim().starts_with(cfg.wake_word.trim());
+                let prompt = if embedded || command.is_empty() { raw_text } else { command };
+                let _ = super::pipeline::handle_recognized(state, prompt, true, false, captured_id).await;
             } else {
                 let mut idle = state.get_voice_state();
                 idle.status = "idle".into();

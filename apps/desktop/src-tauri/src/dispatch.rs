@@ -266,7 +266,31 @@ fn summarize_brief(agent_key: &str, out: &str, ok: bool) -> String {
     }
 }
 
-async fn summarize_for_speech(
+// Codex exec reserves stdout for the final reply. Its stderr stream contains
+// progress, a copy of the conversation and a trailing usage counter.
+fn dispatch_output(agent: &str, ok: bool, stdout: String, stderr: String) -> (String, String) {
+    let (sid, body) = if agent == "claude" {
+        parse_claude_json_output(&stdout)
+    } else {
+        (String::new(), stdout)
+    };
+    if stderr.trim().is_empty() || (ok && agent == "codex") {
+        (sid, body)
+    } else {
+        (sid, format!("{}\n{}", body, stderr).trim().to_string())
+    }
+}
+
+fn append_output(target: &mut String, line: &str) {
+    if target.len() < 128 * 1024 {
+        if !target.is_empty() {
+            target.push('\n');
+        }
+        target.push_str(line);
+    }
+}
+
+async fn summarize_for_display(
     title: &str,
     prompt: &str,
     raw_tail: &str,
@@ -275,7 +299,7 @@ async fn summarize_for_speech(
 ) -> String {
     let cfg = crate::config::load_config();
     if ok && crate::llm::is_llm_configured(&cfg.llm) && raw_tail.trim().chars().count() >= 12 {
-        let sys = "你是桌面语音助手小橘子。请根据后台 Agent 的执行输出，用 1 到 2 句自然纯口语中文向主人汇报最终核心结果与关键数据。禁止使用 Markdown、列表符号、代码块或复述过程，总字数控制在 75 字以内。";
+        let sys = "请根据后台 Agent 的执行输出，用 1 到 2 句简短中文概括最终核心结果与关键数据，供副屏显示。禁止使用 Markdown、列表符号、代码块或复述过程，总字数控制在 75 字以内。";
         let user_msg = format!(
             "原任务：{}\n\nAgent 输出结果：\n{}",
             prompt.trim(),
@@ -472,12 +496,7 @@ pub fn spawn_agent_dispatch(
                         maybe_line = line_rx.recv() => {
                             if let Some((is_err, line)) = maybe_line {
                                 let target = if is_err { &mut stderr_buf } else { &mut stdout_buf };
-                                if target.len() < 128 * 1024 {
-                                    if !target.is_empty() {
-                                        target.push('\n');
-                                    }
-                                    target.push_str(&line);
-                                }
+                                append_output(target, &line);
                                 let clean = sanitize_progress_line(&line);
                                 if is_meaningful_progress_line(&clean)
                                     && last_progress_push.elapsed() >= Duration::from_millis(250)
@@ -496,16 +515,14 @@ pub fn spawn_agent_dispatch(
                             }
                         }
                         status = child.wait() => {
-                            // Drain any remaining buffered lines quickly
-                            while let Ok((is_err, line)) = line_rx.try_recv() {
-                                let target = if is_err { &mut stderr_buf } else { &mut stdout_buf };
-                                if target.len() < 128 * 1024 {
-                                    if !target.is_empty() {
-                                        target.push('\n');
-                                    }
-                                    target.push_str(&line);
+                            // The child can exit before the pipe readers enqueue the final reply.
+                            // Bound the drain in case a descendant inherited a pipe.
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                while let Some((is_err, line)) = line_rx.recv().await {
+                                    let target = if is_err { &mut stderr_buf } else { &mut stdout_buf };
+                                    append_output(target, &line);
                                 }
-                            }
+                            }).await;
                             break match status {
                                 Ok(st) => Ok(st),
                                 Err(e) => Err(format!("执行失败: {}", e)),
@@ -520,14 +537,7 @@ pub fn spawn_agent_dispatch(
 
                 match exit_outcome {
                     Ok(status) => {
-                        let (sid, mut body) = if agent_key == "claude" {
-                            parse_claude_json_output(&stdout_buf)
-                        } else {
-                            (String::new(), stdout_buf)
-                        };
-                        if !stderr_buf.trim().is_empty() {
-                            body = format!("{}\n{}", body, stderr_buf).trim().to_string();
-                        }
+                        let (sid, body) = dispatch_output(agent_key, status.success(), stdout_buf, stderr_buf);
                         (status.success(), sid, body)
                     }
                     Err(msg) => (false, String::new(), msg),
@@ -564,10 +574,10 @@ pub fn spawn_agent_dispatch(
             .rev()
             .collect();
 
-        let speak_msg =
-            summarize_for_speech(title, &prompt_clone, &raw_tail, &fallback_summary, ok).await;
-        let display_summary = if ok && !speak_msg.is_empty() {
-            speak_msg.chars().take(72).collect()
+        let task_summary =
+            summarize_for_display(title, &prompt_clone, &raw_tail, &fallback_summary, ok).await;
+        let display_summary = if ok && !task_summary.is_empty() {
+            task_summary.chars().take(72).collect()
         } else {
             fallback_summary.clone()
         };
@@ -591,10 +601,8 @@ pub fn spawn_agent_dispatch(
             ts: now_secs(),
         });
 
-        state.push_voice_turn(&prompt_clone, &speak_msg);
+        state.push_voice_turn(&prompt_clone, &task_summary);
         state.push_task_flash(busy_app, title, ok, &display_summary);
-        let cfg = crate::config::load_config().voice;
-        crate::voice::pipeline::speak_with_stage_followup(&state, &speak_msg, &cfg).await;
     });
 
     Ok(serde_json::json!({
@@ -623,6 +631,18 @@ pub fn followup_last_task(state: AppState, prompt: String) -> Result<serde_json:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_summary_uses_final_reply_and_preserves_errors() {
+        let progress = "codex\nqa-done\ntokens used\n12,345";
+        let (_, reply) = dispatch_output("codex", true, "qa-done".into(), progress.into());
+        assert_eq!(reply, "qa-done");
+        assert_eq!(summarize_brief("codex", &reply, true), "codex 完成：qa-done");
+        let (_, empty) = dispatch_output("codex", true, String::new(), progress.into());
+        assert_eq!(summarize_brief("codex", &empty, true), "codex 完成：任务已完成");
+        let (_, err) = dispatch_output("codex", false, String::new(), "command failed".into());
+        assert_eq!(err, "command failed");
+    }
 
     #[test]
     fn test_claude_json_parse_and_resume_args() {

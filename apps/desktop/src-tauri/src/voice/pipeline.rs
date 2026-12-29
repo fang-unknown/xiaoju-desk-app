@@ -13,6 +13,7 @@ use crate::voice::model_manager::are_core_models_ready;
 pub enum VoiceIntent {
     ApprovalAllow,
     ApprovalDeny,
+    ApprovalUnclear,
     ApprovalOption(String),
     DailyReportQuery,
     PetBondQuery,
@@ -22,30 +23,46 @@ pub enum VoiceIntent {
     StatusQuery,
 }
 
-/// Match a voice utterance against custom approval options (by ordinal A/B/C/1/2/3 or substring).
-fn match_approval_option(utterance: &str, options: &[String]) -> Option<String> {
-    if options.len() < 2 {
-        return None;
+// Only discard final statement punctuation. A question or a second clause is not consent.
+fn approval_phrase(text: &str) -> String {
+    text.trim().trim_end_matches(['。', '.', '!', '！']).trim_end().to_ascii_lowercase()
+}
+
+fn approval_intent(utterance: &str, options: &[String]) -> VoiceIntent {
+    let phrase = approval_phrase(utterance);
+    match phrase.as_str() {
+        "拒绝" | "拒绝掉" | "不行" | "取消" | "拦截" | "不要" | "不同意" | "不要放行"
+        | "不允许" | "不可以" | "不通过" | "拒绝，不要通过" | "no" | "deny" | "do not allow"
+        | "don't allow" => return VoiceIntent::ApprovalDeny,
+        "放行" | "放行吧" | "同意" | "允许" | "可以" | "通过" | "确认" | "yes" | "allow"
+            if options.len() < 2 => return VoiceIntent::ApprovalAllow,
+        _ => {}
     }
-    let lower = utterance.trim().to_lowercase();
+    if options.len() < 2 {
+        return VoiceIntent::ApprovalUnclear;
+    }
     let idx_patterns: &[(&[&str], usize)] = &[
         (&["第一个", "选一", "选1", "方案一", "方案1", "方案a", "选a", "第一项"], 0),
         (&["第二个", "选二", "选2", "方案二", "方案2", "方案b", "选b", "第二项"], 1),
         (&["第三个", "选三", "选3", "方案三", "方案3", "方案c", "选c", "第三项"], 2),
         (&["第四个", "选四", "选4", "方案四", "方案4", "方案d", "选d", "第四项"], 3),
     ];
-    for (keys, idx) in idx_patterns {
-        if *idx < options.len() && keys.iter().any(|k| lower.contains(k)) {
-            return Some(options[*idx].clone());
+    // Match one whole choice only. Conflicting ordinals and duplicate labels are ambiguous.
+    let choice = phrase.strip_prefix("请").unwrap_or(&phrase);
+    let ordinal = idx_patterns.iter().find(|(keys, _)| {
+        keys.contains(&choice) || choice.strip_prefix('选').is_some_and(|v| keys.contains(&v))
+    }).map(|(_, idx)| *idx);
+    let mut matches = options.iter().enumerate().filter(|(idx, label)| {
+        !label.trim().is_empty() && (ordinal == Some(*idx) || (
+            label.trim().chars().count() >= 2 && approval_phrase(label) == phrase
+        ))
+    });
+    if let Some((_, label)) = matches.next() {
+        if matches.next().is_none() {
+            return VoiceIntent::ApprovalOption(label.clone());
         }
     }
-    for opt in options {
-        let o_low = opt.trim().to_lowercase();
-        if o_low.chars().count() >= 2 && lower.contains(&o_low) {
-            return Some(opt.clone());
-        }
-    }
-    None
+    VoiceIntent::ApprovalUnclear
 }
 
 /// Pure intent parser for offline low-latency voice commands before falling back to LLM ReAct.
@@ -54,27 +71,7 @@ pub fn parse_voice_intent(utterance: &str, has_pending_approval: bool) -> VoiceI
     let lower = text.to_lowercase();
 
     if has_pending_approval {
-        let has_word = |w: &str| {
-            lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == w)
-        };
-        if ["放行", "同意", "允许", "可以", "通过", "确认"]
-            .iter()
-            .any(|k| lower.contains(k))
-            || has_word("yes")
-            || has_word("allow")
-        {
-            return VoiceIntent::ApprovalAllow;
-        }
-        if ["拒绝", "不行", "取消", "拦截", "不要"]
-            .iter()
-            .any(|k| lower.contains(k))
-            || has_word("no")
-            || has_word("deny")
-        {
-            return VoiceIntent::ApprovalDeny;
-        }
+        return approval_intent(text, &[]);
     }
 
     if ["亲密度", "好感度", "亲密等级", "多少级", "心情怎么样", "我们的关系"]
@@ -263,21 +260,6 @@ pub async fn speak_with_system_tts(text: &str, cfg: &VoiceConfig) {
 /// Speak proactively while syncing the OLED voice stage (speaking animation + subtitle),
 /// then restore the idle/listening_kws state once finished.
 pub async fn speak_with_stage(state: &AppState, text: &str, cfg: &VoiceConfig) {
-    speak_with_stage_ex(state, text, cfg, false).await;
-}
-
-/// Speak proactively on the OLED voice stage and immediately open a wake-word-free
-/// follow-up listening window so the user can give follow-up instructions right away.
-pub async fn speak_with_stage_followup(state: &AppState, text: &str, cfg: &VoiceConfig) {
-    speak_with_stage_ex(state, text, cfg, true).await;
-}
-
-async fn speak_with_stage_ex(
-    state: &AppState,
-    text: &str,
-    cfg: &VoiceConfig,
-    open_followup: bool,
-) {
     let clean = text.trim();
     if clean.is_empty() {
         return;
@@ -308,36 +290,6 @@ async fn speak_with_stage_ex(
     if cur.status != "speaking" {
         return;
     }
-    if open_followup && !state.is_external_mic_busy() {
-        let window_sec = cfg.followup_window_sec.clamp(3, 15);
-        let mut fu_vs = cur;
-        fu_vs.status = "followup_window".into();
-        fu_vs.last_transcript = "继续说，我在听…".into();
-        fu_vs.followup_remaining_sec = window_sec;
-        fu_vs.ts = now_secs();
-        state.set_voice_state(fu_vs);
-
-        if crate::voice::native_engine::is_native_voice_running() {
-            crate::voice::native_engine::request_followup_window();
-            return;
-        }
-        // Fallback countdown if native voice engine is not running
-        let state_bg = state.clone();
-        let restore_bg = restore_status;
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(window_sec)).await;
-            let now_vs = state_bg.get_voice_state();
-            if now_vs.status == "followup_window" {
-                let mut done = now_vs;
-                done.status = restore_bg;
-                done.followup_remaining_sec = 0;
-                done.ts = now_secs();
-                state_bg.set_voice_state(done);
-            }
-        });
-        return;
-    }
-
     let mut done_vs = cur;
     done_vs.status = restore_status;
     done_vs.followup_remaining_sec = 0;
@@ -361,6 +313,19 @@ pub async fn handle_voice_utterance_ex(
     speak: bool,
     sync_speak: bool,
 ) -> VoicePipelineState {
+    let pending = state.current_approval().map(|ap| ap.id);
+    handle_recognized(state, transcript, speak, sync_speak, pending).await
+}
+
+// Speech capture and transcription can outlive an approval card. Never apply a
+// reply to a different request, or send a stale reply on to the language model.
+pub(super) async fn handle_recognized(
+    state: AppState,
+    transcript: String,
+    speak: bool,
+    sync_speak: bool,
+    captured_id: Option<String>,
+) -> VoicePipelineState {
     crate::daily_report::record_voice_interaction();
     let (v_bond, v_lvl, v_gained) = crate::daily_report::record_bond_action("voice", 0, 0.0);
     if v_gained > 0 || v_lvl {
@@ -375,20 +340,18 @@ pub async fn handle_voice_utterance_ex(
     let current_ap = state.current_approval();
     let pending_id = current_ap.as_ref().map(|p| p.id.clone());
 
-    let intent = if let Some(ref ap) = current_ap {
-        if let Some(opt) = match_approval_option(&transcript, &ap.options) {
-            VoiceIntent::ApprovalOption(opt)
-        } else {
-            parse_voice_intent(&transcript, true)
-        }
+    let intent = if pending_id != captured_id {
+        VoiceIntent::ApprovalUnclear
+    } else if let Some(ref ap) = current_ap {
+        approval_intent(&transcript, &ap.options)
     } else {
         parse_voice_intent(&transcript, false)
     };
     let is_llm_turn = matches!(intent, VoiceIntent::StatusQuery);
     let reply = match intent {
+        VoiceIntent::ApprovalUnclear => "没有确认你的选择，请在屏幕上操作。".into(),
         VoiceIntent::ApprovalOption(choice) => {
-            if let Some(id) = pending_id {
-                state.decide_approval(&id, &choice);
+            if pending_id.as_deref().is_some_and(|id| state.decide_approval(id, &choice)) {
                 format!("好的，已为你拍板选择：{}。", choice)
             } else {
                 "当前没有待审批的操作。".into()
@@ -436,16 +399,14 @@ pub async fn handle_voice_utterance_ex(
             }
         }
         VoiceIntent::ApprovalAllow => {
-            if let Some(id) = pending_id {
-                state.decide_approval(&id, "allow");
+            if pending_id.as_deref().is_some_and(|id| state.decide_approval(id, "allow")) {
                 "好的，已为你放行这次操作。".into()
             } else {
                 "当前没有待审批的操作。".into()
             }
         }
         VoiceIntent::ApprovalDeny => {
-            if let Some(id) = pending_id {
-                state.decide_approval(&id, "deny");
+            if pending_id.as_deref().is_some_and(|id| state.decide_approval(id, "deny")) {
                 "好的，已拒绝这次操作。".into()
             } else {
                 "当前没有待审批的操作。".into()
@@ -542,13 +503,14 @@ pub async fn handle_voice_utterance_ex(
     };
     state.set_voice_state(vs.clone());
 
-    if sync_speak {
-        if speak {
-            speak_with_system_tts(&reply, &cfg).await;
-        }
+    // Only the speaking capture loop owns its follow-up window. A silent
+    // request has no TTS to wait for and needs the normal expiry timer.
+    if sync_speak && speak {
+        speak_with_system_tts(&reply, &cfg).await;
+        let speaking_ts = vs.ts;
         vs.status = "followup_window".into();
         vs.ts = now_secs();
-        state.set_voice_state(vs.clone());
+        state.advance_voice_state(Some(speaking_ts), vs.clone());
         return vs;
     }
 
@@ -559,12 +521,17 @@ pub async fn handle_voice_utterance_ex(
         if speak {
             speak_with_system_tts(&reply_bg, &cfg).await;
         }
+        let mut expected_ts = vs_bg.ts;
         for rem in (1..=window_sec).rev() {
             let mut tick = vs_bg.clone();
             tick.status = "followup_window".into();
             tick.followup_remaining_sec = rem;
             tick.ts = now_secs();
-            state_bg.set_voice_state(tick);
+            let next_ts = tick.ts;
+            if !state_bg.advance_voice_state(Some(expected_ts), tick) {
+                return;
+            }
+            expected_ts = next_ts;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let mut done = vs_bg;
@@ -575,12 +542,9 @@ pub async fn handle_voice_utterance_ex(
         };
         done.followup_remaining_sec = 0;
         done.ts = now_secs();
-        state_bg.set_voice_state(done);
+        state_bg.advance_voice_state(Some(expected_ts), done);
     });
 
-    if !speak {
-        vs.status = "followup_window".into();
-    }
     vs
 }
 
@@ -610,5 +574,46 @@ mod tests {
         assert_eq!(parse_voice_intent("播放周杰伦的晴天", false), VoiceIntent::StatusQuery);
         assert_eq!(parse_voice_intent("再帮我查一下天气", false), VoiceIntent::StatusQuery);
         assert_eq!(parse_voice_intent("Claude 额度还剩多少", false), VoiceIntent::StatusQuery);
+    }
+
+    #[test]
+    fn approval_requires_unambiguous_consent() {
+        for text in ["不同意", "不要放行", "不允许", "不可以", "do not allow", "拒绝，不要通过"] {
+            assert_eq!(approval_intent(text, &[]), VoiceIntent::ApprovalDeny, "{text}");
+        }
+        for text in ["开音乐播放器不同意。", "允许吗", "可以？", "同意，等等", "no, yes", "not yes",
+                     "allow this?", "不要拒绝", "未经确认", "请让 Codex 放行", ""] {
+            assert_eq!(approval_intent(text, &[]), VoiceIntent::ApprovalUnclear, "{text}");
+        }
+        for text in ["同意。", " ALLOW! ", "放行吧"] {
+            assert_eq!(approval_intent(text, &[]), VoiceIntent::ApprovalAllow);
+        }
+    }
+
+    #[test]
+    fn approval_choices_are_exclusive() {
+        let choices = ["蓝色".into(), "蓝色背景".into()];
+        for text in ["不要选第一个，请选第二个", "不选方案一，选方案二", "第一个还是第二个", "同意", "第三个"] {
+            assert_eq!(approval_intent(text, &choices), VoiceIntent::ApprovalUnclear);
+        }
+        for text in ["请选第二个。", "方案B", "蓝色背景", "选方案二"] {
+            assert_eq!(approval_intent(text, &choices), VoiceIntent::ApprovalOption(choices[1].clone()));
+        }
+        assert_eq!(approval_intent("蓝色", &["蓝色".into(), "蓝色".into()]), VoiceIntent::ApprovalUnclear);
+    }
+
+    #[test]
+    fn stale_followup_does_not_overwrite_newer_voice_state() {
+        let state = AppState::new(8088, "127.0.0.1".into());
+        let mut current = state.get_voice_state();
+        current.ts = 20.0;
+        current.status = "thinking".into();
+        state.set_voice_state(current.clone());
+        let mut expired = current;
+        expired.status = "idle".into();
+        expired.ts = 21.0;
+        assert!(!state.advance_voice_state(Some(10.0), expired.clone()));
+        assert_eq!(state.get_voice_state().status, "thinking");
+        assert!(state.advance_voice_state(Some(20.0), expired));
     }
 }

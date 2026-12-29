@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as MediaSession,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
@@ -65,6 +66,86 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 pub struct NativeNowPlayingSnapshot {
     pub raw: RawNowPlaying,
     pub art_bytes: Option<Vec<u8>>,
+    pub target: Option<MediaTarget>,
+}
+
+// Keep the actual WinRT object. App IDs and titles can be shared by several tabs.
+#[derive(Clone)]
+pub struct MediaTarget {
+    session: MediaSession,
+    observed: Instant,
+}
+
+static DISPLAYED: Mutex<Option<MediaTarget>> = Mutex::new(None);
+static MEDIA_COMMAND: Mutex<()> = Mutex::new(());
+
+pub fn publish_music(target: Option<MediaTarget>, publish: impl FnOnce()) {
+    // The watcher can be ahead of the UI. Bind only when committing MusicState.
+    let mut displayed = DISPLAYED.lock().unwrap_or_else(|e| e.into_inner());
+    *displayed = target;
+    publish();
+}
+
+impl MediaTarget {
+    fn new(session: MediaSession) -> Self {
+        Self { session, observed: Instant::now() }
+    }
+
+    pub fn displayed() -> Option<Self> {
+        DISPLAYED.lock().ok()?.clone().filter(|t| t.observed.elapsed() < Duration::from_secs(5))
+    }
+
+    pub fn command(&self, action: &str) -> bool {
+        // Tauri may call on an STA, while WinRT async waits require an MTA.
+        let session = self.session.clone();
+        let action = action.trim().to_ascii_lowercase();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("win-media-command".into()).spawn(move || {
+            let Ok(_guard) = MEDIA_COMMAND.try_lock() else { return };
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                return;
+            }
+            let ok = Self::displayed().is_some_and(|current| current.session == session)
+                && control_session(&session, &action).unwrap_or(false);
+            drop(session);
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+            let _ = tx.send(ok);
+        });
+        worker.is_ok() && rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+    }
+}
+
+fn control_session(session: &MediaSession, action: &str) -> windows::core::Result<bool> {
+    use GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    let info = session.GetPlaybackInfo()?;
+    let status = info.PlaybackStatus()?;
+    if status == Status::Closed {
+        return Ok(false);
+    }
+    let controls = info.Controls()?;
+    let op = match action {
+        "play" | "resume" if status == Status::Playing => return Ok(true),
+        "pause" if status == Status::Paused => return Ok(true),
+        "stop" if status == Status::Stopped => return Ok(true),
+        "play" | "resume" if controls.IsPlayEnabled()? => session.TryPlayAsync()?,
+        "pause" if controls.IsPauseEnabled()? => session.TryPauseAsync()?,
+        "auto_pause" if status == Status::Playing && controls.IsPauseEnabled()? => session.TryPauseAsync()?,
+        "auto_resume" if status == Status::Paused && controls.IsPlayEnabled()? => session.TryPlayAsync()?,
+        "toggle" | "play_pause" if controls.IsPlayPauseToggleEnabled()? => session.TryTogglePlayPauseAsync()?,
+        "stop" if controls.IsStopEnabled()? => session.TryStopAsync()?,
+        "next" if controls.IsNextEnabled()? => session.TrySkipNextAsync()?,
+        "prev" | "previous" if controls.IsPreviousEnabled()? => session.TrySkipPreviousAsync()?,
+        _ => return Ok(false),
+    };
+    let start = Instant::now();
+    while op.Status()?.0 == 0 {
+        if start.elapsed() > Duration::from_secs(2) {
+            let _ = op.Cancel();
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    op.GetResults()
 }
 
 static LATEST_NOW_PLAYING: OnceLock<Mutex<Option<NativeNowPlayingSnapshot>>> = OnceLock::new();
@@ -440,18 +521,28 @@ pub fn spawn_nowplaying_thread() {
                 let mut smtc_snap: Option<NativeNowPlayingSnapshot> = None;
 
                 if let Some(ref manager) = mgr {
-                    // Prefer any actively playing session over a paused current session (e.g. Chrome).
+                    // GetCurrentSession may return another COM wrapper after pause.
+                    // Retain the displayed session only while the manager still lists it.
+                    // A playing session always takes priority over a paused one.
+                    let displayed = MediaTarget::displayed();
                     let mut chosen = None;
                     if let Ok(sessions) = manager.GetSessions() {
                         let count = sessions.Size().unwrap_or(0);
                         for i in 0..count {
                             if let Ok(s) = sessions.GetAt(i) {
                                 if let Ok(pb) = s.GetPlaybackInfo() {
-                                    if pb.PlaybackStatus().ok()
-                                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                                    {
-                                        chosen = Some(s);
-                                        break;
+                                    use GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+                                    match pb.PlaybackStatus() {
+                                        Ok(Status::Playing) => {
+                                            chosen = Some(s);
+                                            break;
+                                        }
+                                        Ok(Status::Paused)
+                                            if displayed.as_ref().is_some_and(|t| t.session == s) =>
+                                        {
+                                            chosen = Some(s);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -646,6 +737,7 @@ pub fn spawn_nowplaying_thread() {
                                             updated_at: now,
                                         },
                                         art_bytes,
+                                        target: Some(MediaTarget::new(session)),
                                     });
                                 }
                             }
@@ -714,6 +806,7 @@ pub fn spawn_nowplaying_thread() {
                                     updated_at: now,
                                 },
                                 art_bytes: None,
+                                target: None,
                             });
                         }
                     } else {
@@ -745,6 +838,7 @@ pub fn spawn_nowplaying_thread() {
                         updated_at: now,
                     },
                     art_bytes: None,
+                    target: None,
                 });
                 set_latest_now_playing(final_snap);
 

@@ -580,15 +580,11 @@ struct OledWebView: UIViewRepresentable {
             let (mode, url) = readState { (self.currentMode, self.desktopBaseUrl) }
             let modeLit = Self.jsQuote(mode)
             let urlLit = Self.jsQuote(url)
-            let token = Self.jsQuote(readState { lanPairToken })
+            // onModeChange reads the code from the synchronized native state
+            // after changing the API base, never against the preceding desktop.
             let notifyJs = """
             \(syncJs)
-            if (window.XiaoJuBridge) {
-                const bridge = window.XiaoJuBridge;
-                if (\(modeLit) === 'standalone') bridge.onModeChange('standalone', '');
-                if (bridge.getLanToken() !== \(token)) bridge.setLanToken(\(token));
-                if (\(modeLit) === 'paired') bridge.onModeChange('paired', \(urlLit));
-            }
+            window.XiaoJuBridge?.onModeChange(\(modeLit), \(urlLit));
             """
             webView.evaluateJavaScript(notifyJs, completionHandler: nil)
         }

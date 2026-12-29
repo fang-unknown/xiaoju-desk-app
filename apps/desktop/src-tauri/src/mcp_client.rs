@@ -15,7 +15,7 @@ pub fn build_initialize_rpc() -> Value {
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "xiaoju-desk", "version": "0.1.0" }
+            "clientInfo": { "name": "xiaoju-desk", "version": env!("CARGO_PKG_VERSION") }
         }
     })
 }
@@ -73,6 +73,23 @@ pub fn normalize_http_url(raw: &str) -> String {
     } else {
         format!("{}://{}", "https", trimmed)
     }
+}
+
+fn validate_reply(request: &Value, reply: &Value) -> Result<(), String> {
+    if let Some(err) = reply.get("error") {
+        let method = request["method"].as_str().unwrap_or("RPC");
+        return Err(format!("MCP {} 报错: {}", method, err));
+    }
+    // Notifications may be acknowledged with an empty HTTP 202.
+    if let Some(id) = request.get("id") {
+        if reply.get("id") != Some(id) {
+            return Err("MCP 响应编号不匹配".into());
+        }
+        if !reply["result"].is_object() {
+            return Err("MCP 未返回有效结果".into());
+        }
+    }
+    Ok(())
 }
 
 async fn post_jsonrpc_http_once(
@@ -136,8 +153,8 @@ async fn post_jsonrpc_http_once(
             .filter_map(|l| l.trim().strip_prefix("data:"))
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && *s != "[DONE]")
-            .last()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| rpc.get("id").is_none() || v.get("id") == rpc.get("id"))
     });
 
     if !status.is_success() {
@@ -171,14 +188,13 @@ async fn post_jsonrpc_http(
     headers: &std::collections::HashMap<String, String>,
     rpc: &Value,
 ) -> Result<Value, String> {
-    let mut session_id: Option<String> = None;
-    if let Ok((_, sid)) = post_jsonrpc_http_once(url, headers, None, &build_initialize_rpc()).await {
-        session_id = sid;
-        if session_id.is_some() {
-            let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-            let _ = post_jsonrpc_http_once(url, headers, session_id.as_deref(), &notif).await;
-        }
-    }
+    let init_rpc = build_initialize_rpc();
+    let (init, session_id) = post_jsonrpc_http_once(url, headers, None, &init_rpc).await?;
+    validate_reply(&init_rpc, &init)?;
+    // Session IDs are optional. The initialization notification is mandatory.
+    let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let (ack, _) = post_jsonrpc_http_once(url, headers, session_id.as_deref(), &notif).await?;
+    validate_reply(&notif, &ack)?;
     let (val, _) = post_jsonrpc_http_once(url, headers, session_id.as_deref(), rpc).await?;
     Ok(val)
 }
@@ -229,7 +245,8 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
     let stdout = child.stdout.take().ok_or("无法获取 MCP 子进程 stdout")?;
     let mut lines = BufReader::new(stdout).lines();
 
-    let init_line = format!("{}\n", build_initialize_rpc());
+    let init_rpc = build_initialize_rpc();
+    let init_line = format!("{}\n", init_rpc);
     stdin
         .write_all(init_line.as_bytes())
         .await
@@ -237,7 +254,11 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
     stdin.flush().await.ok();
 
     match tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await {
-        Ok(Ok(Some(_))) => {}
+        Ok(Ok(Some(line))) => {
+            let reply = serde_json::from_str(&line)
+                .map_err(|_| "MCP 子进程 initialize 响应无效".to_string())?;
+            validate_reply(&init_rpc, &reply)?;
+        }
         Ok(Ok(None)) => {
             let _ = child.kill().await;
             return Err("MCP 子进程在 initialize 阶段提前退出".to_string());
@@ -256,7 +277,7 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
     stdin
         .write_all(format!("{}\n", notif).as_bytes())
         .await
-        .ok();
+        .map_err(|e| format!("发送 initialized 通知失败: {}", e))?;
 
     stdin
         .write_all(format!("{}\n", request).as_bytes())
@@ -285,7 +306,15 @@ async fn send_jsonrpc_stdio(entry: &McpServerEntry, request: &Value) -> Result<V
     result
 }
 
+fn require_enabled(entry: &McpServerEntry) -> Result<(), String> {
+    if !entry.enabled {
+        return Err(format!("MCP 服务 {} 已停用", entry.name));
+    }
+    Ok(())
+}
+
 pub async fn list_server_tools(entry: &McpServerEntry) -> Result<Value, String> {
+    require_enabled(entry)?;
     let rpc = build_tools_list_rpc();
     let resp = if entry.transport == "http" {
         let url = entry.url.as_deref().ok_or("http MCP Server 缺少 url")?;
@@ -293,10 +322,8 @@ pub async fn list_server_tools(entry: &McpServerEntry) -> Result<Value, String> 
     } else {
         send_jsonrpc_stdio(entry, &rpc).await?
     };
-    if let Some(err) = resp.get("error") {
-        return Err(format!("MCP tools/list 报错: {}", err));
-    }
-    Ok(resp.get("result").cloned().unwrap_or_else(|| json!({ "tools": [] })))
+    validate_reply(&rpc, &resp)?;
+    Ok(resp["result"].clone())
 }
 
 pub async fn call_server_tool(
@@ -304,6 +331,7 @@ pub async fn call_server_tool(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
+    require_enabled(entry)?;
     let rpc = build_tools_call_rpc(tool_name, arguments);
     let resp = if entry.transport == "http" {
         let url = entry.url.as_deref().ok_or("http MCP Server 缺少 url")?;
@@ -311,10 +339,8 @@ pub async fn call_server_tool(
     } else {
         send_jsonrpc_stdio(entry, &rpc).await?
     };
-    if let Some(err) = resp.get("error") {
-        return Err(format!("MCP tools/call 报错: {}", err));
-    }
-    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    validate_reply(&rpc, &resp)?;
+    Ok(resp["result"].clone())
 }
 
 /// Calls an external MCP tool, automatically requesting OLED confirmation for write operations.
@@ -326,8 +352,9 @@ pub async fn call_server_tool_with_approval(
     annotations: Option<&Value>,
     timeout_sec: u64,
 ) -> Result<Value, String> {
+    require_enabled(entry)?;
     if is_write_operation(tool_name, annotations) {
-        let ap_id = format!("mcpw-{}", (now_secs() * 1000.0) as u64);
+        let ap_id = crate::mcp::approval_id("mcpw");
         let summary = format!("{} → {} ({})", entry.name, tool_name, arguments);
         state.push_approval(ApprovalRequest {
             id: ap_id.clone(),
@@ -340,25 +367,24 @@ pub async fn call_server_tool_with_approval(
             queue_len: 0,
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_sec.clamp(5, 90));
-        let allowed = loop {
-            let notified = state.approval_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Ok(guard) = state.inner.read() {
-                if let Some(dec) = guard.approval_decisions.get(&ap_id) {
-                    break dec.decision == "allow";
-                }
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                break false;
-            }
-        };
+        let allowed = state
+            .wait_for_approval(&ap_id, Duration::from_secs(timeout_sec.clamp(5, 90)))
+            .await
+            .is_some_and(|dec| dec.decision == "allow");
         if !allowed {
             return Err("主人已在 OLED 副屏拒绝或审批超时，已取消写操作".into());
         }
     }
 
+    // The model's cached entry may have been disabled or removed while awaiting approval.
+    let cfg = crate::config::load_config();
+    if !cfg.mcp_servers.iter().any(|current| {
+        current.enabled && current.name == entry.name && current.transport == entry.transport
+            && current.command == entry.command && current.args == entry.args
+            && current.url == entry.url && current.headers == entry.headers
+    }) {
+        return Err("MCP 服务已停用或配置发生变化，请重新发起请求".into());
+    }
     call_server_tool(entry, tool_name, arguments).await
 }
 
@@ -376,6 +402,62 @@ mod tests {
 
         assert!(normalize_http_url("192.168.2.20:8123/mcp").starts_with("http://"));
         assert!(normalize_http_url("mcp.example.com/rpc").starts_with("https://"));
+    }
+
+    #[test]
+    fn initialization_rejects_errors_and_unrelated_replies() {
+        let init = build_initialize_rpc();
+        assert!(validate_reply(&init, &json!({"id": 1, "error": {"code": -1}})).is_err());
+        assert!(validate_reply(&init, &json!({"id": 2, "result": {}})).is_err());
+        assert!(validate_reply(&init, &json!({"id": 1, "result": null})).is_err());
+        assert!(validate_reply(&init, &json!({"id": 1, "result": {}})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn disabled_servers_do_not_start_transport_or_request_approval() {
+        let state = AppState::new(8088, "127.0.0.1".into());
+        for transport in ["http", "stdio"] {
+            let entry: McpServerEntry = serde_json::from_value(json!({
+                "name": "disabled", "transport": transport, "args": [], "enabled": false
+            })).unwrap();
+            assert!(list_server_tools(&entry).await.unwrap_err().contains("已停用"));
+            assert!(call_server_tool(&entry, "read", json!({})).await.unwrap_err().contains("已停用"));
+            let result = call_server_tool_with_approval(
+                &state, &entry, "delete_note", json!({}), None, 5,
+            ).await;
+            assert!(result.unwrap_err().contains("已停用"));
+            assert!(state.current_approval().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_handshake_notifies_even_without_session_id() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/", post(move |Json(req): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(req.clone()).unwrap();
+                if req["method"] == "notifications/initialized" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                Json(json!({"jsonrpc":"2.0", "id":req["id"], "result":{}})).into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for rpc in [build_tools_list_rpc(), build_tools_call_rpc("read", json!({}))] {
+            post_jsonrpc_http(&url, &Default::default(), &rpc).await.unwrap();
+            let init = rx.try_recv().unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["clientInfo"]["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(rx.try_recv().unwrap(), json!({
+                "jsonrpc": "2.0", "method": "notifications/initialized"
+            }));
+            assert_eq!(rx.try_recv().unwrap(), rpc);
+        }
+        server.abort();
     }
 
     #[test]

@@ -9,6 +9,12 @@
   let wakeHintEl = null;
   let eventSource = null;
   let connectionGeneration = 0;
+  // Cancel body reads as well as pending requests when leaving a desktop.
+  let desktopReads = new AbortController();
+  function retireDesktopReads() {
+    desktopReads.abort();
+    desktopReads = new AbortController();
+  }
   let currentMode = window.XiaoJuNative?.getMode?.() || 'pwa';
   let apiBase = (window.XiaoJuNative?.getDesktopBaseUrl?.() || '').replace(/\/+$/, '');
   const TOKEN_KEY = 'xiaoju_lan_token';
@@ -80,6 +86,8 @@
 
   function blockAccess(status) {
     access = 'blocked';
+    retireDesktopReads();
+    window.resetDesktopRuntimeState?.();
     connectionGeneration++;
     closeEventStream();
     if (status === 401) storeCode('');
@@ -91,6 +99,7 @@
   // Otherwise a single mistyped PIN can consume the desktop's entire retry limit.
   function verifyAccess(manual = false) {
     const generation = ++connectionGeneration;
+    retireDesktopReads();
     closeEventStream();
     probe?.abort();
     checking = null;
@@ -232,6 +241,10 @@
           headers.set('X-XiaoJu-Client-Id', clientId);
         }
         nextInit = Object.assign({}, init || {}, { headers });
+        if (protectedApi && !nextInit.signal && !input.signal &&
+            (nextInit.method || input.method || 'GET').toUpperCase() === 'GET') {
+          nextInit.signal = desktopReads.signal;
+        }
       }
       const resp = await nativeFetch(url, nextInit);
       if (isApiReq && generation !== connectionGeneration) throw new DOMException('连接已切换', 'AbortError');
@@ -450,7 +463,8 @@
           if (msg.type === 'beat' && typeof window.liveBeat === 'object' && msg.data) {
             Object.assign(window.liveBeat, msg.data);
           } else if (msg.type === 'music' && typeof window.M === 'object' && msg.data) {
-            Object.assign(window.M, msg.data);
+            if (typeof window.applyPairedMusicState === 'function') window.applyPairedMusicState(msg.data);
+            else Object.assign(window.M, msg.data);
           } else if (msg.type === 'agent_busy' && typeof window.P === 'object') {
             window.P.agent_busy = msg.data;
           } else if (msg.type === 'agent_log' && typeof window.pushAgentHudLog === 'function') {
@@ -499,7 +513,7 @@
             window.onPetBondUpdate(msg.data);
           } else if (msg.type === 'approval' && typeof window.P === 'object') {
             const prevAppId = window.P.approval?.id || '';
-            window.P.approval = msg.data;
+            window.updateApproval?.(msg.data);
             if (msg.data && msg.data.id && msg.data.id !== prevAppId) {
               window.XiaoJuBridge?.haptic('heavy');
               if (msg.data.risk === 'high') {
@@ -596,6 +610,7 @@
       currentMode = mode || 'standalone';
       apiBase = (baseUrl || '').replace(/\/+$/, '');
       const changed = previousMode !== currentMode || previousBase !== apiBase;
+      if (changed) window.resetDesktopRuntimeState?.();
       if (changed && window.liveBeat) {
         Object.assign(window.liveBeat, { energy: 0, beat: 0, bands: [], ts: 0 });
       }
@@ -692,10 +707,14 @@
       }
     },
     reconnectDesktop(fallbackUrl) {
-      if (window.XiaoJuNative && typeof window.XiaoJuNative.reconnectDesktop === 'function') {
+      const clean = String(fallbackUrl || '').trim().replace(/\/+$/, '');
+      // Discovery may omit a reachable manual address or a custom port.
+      if (clean && typeof window.XiaoJuNative?.setManualDesktopUrl === 'function') {
+        try { window.XiaoJuNative.setManualDesktopUrl(clean); return true; } catch (_) { return false; }
+      }
+      if (typeof window.XiaoJuNative?.reconnectDesktop === 'function') {
         try { window.XiaoJuNative.reconnectDesktop(); return true; } catch (_) {}
       }
-      const clean = String(fallbackUrl || '').trim().replace(/\/+$/, '');
       if (clean) {
         this.onModeChange('paired', clean);
         return true;
