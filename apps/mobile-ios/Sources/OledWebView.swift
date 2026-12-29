@@ -551,7 +551,7 @@ struct OledWebView: UIViewRepresentable {
                     self.revokeAccess()
                     self.missedProbes += 1
                     if self.missedProbes == 1 {
-                        self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('xiaoju:connection-failed'))", completionHandler: nil)
+                        _ = try? await self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('xiaoju:connection-failed'))")
                     }
                 }
             }
