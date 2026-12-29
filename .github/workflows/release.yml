@@ -8,7 +8,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Independent QA revisions may run in parallel. Tags remain serialized by ref.
+  group: release-${{ github.ref }}-${{ startsWith(github.ref, 'refs/heads/qa/') && github.sha || 'serial' }}
   cancel-in-progress: false
 
 jobs:

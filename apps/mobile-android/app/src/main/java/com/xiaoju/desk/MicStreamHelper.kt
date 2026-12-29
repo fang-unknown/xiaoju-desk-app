@@ -140,7 +140,8 @@ class MicStreamHelper(
         } ?: return null
         if (ping.optString("app") != "xiaoju-desk" || !ping.optBoolean("ok", true)) return null
         val required = ping.opt("auth_required") as? Boolean
-        if (required == true && token.isEmpty()) return null
+        // The advertised policy is global. A trusted local connection can be
+        // accepted without a token. Only the protected response decides.
         // Legacy desktops may omit auth_required. Only send the saved token
         // after a challenge, never to an open desktop or a redirect.
         val credentials = when {
