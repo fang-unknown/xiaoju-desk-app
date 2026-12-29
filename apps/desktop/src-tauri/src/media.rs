@@ -1963,7 +1963,7 @@ mod win_audio_com {
         }
     }
 
-    pub fn get_default_output_device_name() -> Option<String> {
+    pub fn get_default_output_device() -> Option<super::OutputDevice> {
         // PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14
         #[repr(C)]
         struct PropertyKey {
@@ -1982,6 +1982,7 @@ mod win_audio_com {
         #[link(name = "ole32")]
         extern "system" {
             fn PropVariantClear(pvar: *mut PropVariant) -> i32;
+            fn CoTaskMemFree(ptr: *mut c_void);
         }
         const PKEY_FRIENDLY_NAME: PropertyKey = PropertyKey {
             fmtid: Guid {
@@ -2027,6 +2028,21 @@ mod win_audio_com {
                 }
                 return None;
             }
+            // IMMDevice::GetId returns a CoTaskMem-allocated, opaque endpoint ID.
+            let get_id: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                std::mem::transmute(vtable_entry(device, 5));
+            let mut raw_id = std::ptr::null_mut();
+            let id = if get_id(device, &mut raw_id) >= 0 && !raw_id.is_null() {
+                let mut len = 0;
+                while *raw_id.add(len) != 0 {
+                    len += 1;
+                }
+                let value = String::from_utf16_lossy(std::slice::from_raw_parts(raw_id, len));
+                CoTaskMemFree(raw_id.cast());
+                Some(value)
+            } else {
+                None
+            };
             // IMMDevice::OpenPropertyStore is vtable index 4
             let open_store: unsafe extern "system" fn(
                 *mut c_void,
@@ -2061,7 +2077,7 @@ mod win_audio_com {
             let mut result = None;
             if hr_v >= 0 && pv.vt == VT_LPWSTR && !pv.ptr_val.is_null() {
                 let mut len = 0usize;
-                while *pv.ptr_val.add(len) != 0 && len < 256 {
+                while len < 256 && *pv.ptr_val.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(pv.ptr_val, len);
@@ -2074,7 +2090,7 @@ mod win_audio_com {
             if need_uninit {
                 CoUninitialize();
             }
-            result
+            result.map(|name| super::OutputDevice { name, id })
         }
     }
 
@@ -2207,8 +2223,54 @@ pub fn classify_audio_output_kind(name: &str) -> &'static str {
     "speaker"
 }
 
+// The identifier stays local. Two endpoints can share a friendly name.
+#[derive(Clone, Debug)]
+struct OutputDevice {
+    name: String,
+    id: Option<String>,
+}
+
+impl OutputDevice {
+    fn different_endpoint(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a != b,
+            _ => self.name != other.name,
+        }
+    }
+}
+
+fn update_output(
+    state: &mut SystemVolumeState,
+    previous: &mut Option<OutputDevice>,
+    device: Option<OutputDevice>,
+    level: Option<(u8, bool)>,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut switched = false;
+    if let Some(mut device) = device {
+        if let Some(old) = previous {
+            switched = old.different_endpoint(&device);
+            if !switched && device.id.is_none() {
+                device.id.clone_from(&old.id);
+            }
+        }
+        changed = switched || state.output_device != device.name;
+        state.output_kind = classify_audio_output_kind(&device.name).into();
+        state.output_device.clone_from(&device.name);
+        *previous = Some(device);
+    }
+    // Fixed-level outputs (e.g. HDMI) can have no readable volume or mute.
+    // Keep the last observation without inventing a value for this device.
+    if let Some((volume, muted)) = level {
+        changed |= state.volume != volume || state.muted != muted;
+        state.volume = volume;
+        state.muted = muted;
+    }
+    (changed, switched)
+}
+
 #[cfg(target_os = "macos")]
-pub fn read_default_output_device_name() -> Option<String> {
+fn read_default_output_device() -> Option<OutputDevice> {
     use std::ffi::{c_char, c_void, CStr};
 
     #[repr(C)]
@@ -2300,19 +2362,22 @@ pub fn read_default_output_device_name() -> Option<String> {
             .trim()
             .to_string();
         if !name.is_empty() {
-            return Some(name);
+            return Some(OutputDevice {
+                name,
+                id: Some(dev_id.to_string()),
+            });
         }
     }
     None
 }
 
 #[cfg(target_os = "windows")]
-pub fn read_default_output_device_name() -> Option<String> {
-    win_audio_com::get_default_output_device_name()
+fn read_default_output_device() -> Option<OutputDevice> {
+    win_audio_com::get_default_output_device()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn read_default_output_device_name() -> Option<String> {
+fn read_default_output_device() -> Option<OutputDevice> {
     None
 }
 
@@ -2462,7 +2527,7 @@ pub fn set_system_volume_os(
     muted: Option<bool>,
     toggle_mute: bool,
 ) -> Option<(u8, bool)> {
-    let (cur_v, cur_m) = read_system_volume().unwrap_or((50, false));
+    let (cur_v, cur_m) = read_system_volume()?;
     let mut next_v = cur_v;
     let mut next_m = cur_m;
 
@@ -2494,7 +2559,7 @@ pub fn set_system_volume_os(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    read_system_volume().or(Some((next_v, next_m)))
+    read_system_volume()
 }
 
 #[cfg(target_os = "windows")]
@@ -2504,16 +2569,16 @@ pub fn set_system_volume_os(
     muted: Option<bool>,
     toggle_mute: bool,
 ) -> Option<(u8, bool)> {
-    let (cur_v, cur_m) = read_system_volume().unwrap_or((50, false));
+    let current = read_system_volume();
     let target_vol = if let Some(v) = volume {
         Some(v.min(100))
     } else if let Some(d) = delta {
-        Some((cur_v as i16 + d).clamp(0, 100) as u8)
+        current.map(|(v, _)| (i32::from(v) + i32::from(d)).clamp(0, 100) as u8)
     } else {
         None
     };
     let target_mute = if toggle_mute {
-        Some(!cur_m)
+        current.map(|(_, m)| !m)
     } else {
         muted
     };
@@ -4416,57 +4481,48 @@ pub fn spawn_media_watchers(state: AppState) {
     // 2. High-frequency FFT beat sync (30fps push into broadcast channel)
     let st_vol = state.clone();
     tokio::spawn(async move {
-        let mut last_vol: Option<(u8, bool, String)> = None;
+        let mut previous = None;
+        let mut initial = true;
         let mut interval = tokio::time::interval(Duration::from_millis(1200));
         loop {
             interval.tick().await;
             let res = tokio::task::spawn_blocking(|| {
-                let vol = read_system_volume()?;
-                let dev = read_default_output_device_name().unwrap_or_default();
-                Some((vol.0, vol.1, dev))
+                (read_default_output_device(), read_system_volume())
             })
             .await;
-            if let Ok(Some((vol, muted, dev))) = res {
-                let changed = match &last_vol {
-                    Some((pv, pm, pd)) => *pv != vol || *pm != muted || *pd != dev,
-                    None => false,
-                };
-                let dev_changed = match &last_vol {
-                    Some((_, _, pd)) => !pd.is_empty() && !dev.is_empty() && *pd != dev,
-                    None => false,
-                };
-                if last_vol.is_none() || changed {
-                    last_vol = Some((vol, muted, dev.clone()));
-                    let out_kind = classify_audio_output_kind(&dev);
-                    st_vol.set_system_volume(
-                        SystemVolumeState {
-                            volume: vol,
-                            muted,
-                            output_device: dev.clone(),
-                            output_kind: out_kind.into(),
-                            ts: now_secs(),
+            if let Ok((device, level)) = res {
+                if device.is_none() && level.is_none() {
+                    continue;
+                }
+                let mut state = st_vol.get_system_volume();
+                let (changed, dev_changed) =
+                    update_output(&mut state, &mut previous, device, level);
+                if !initial && !changed {
+                    continue;
+                }
+                state.ts = now_secs();
+                let dev = state.output_device.clone();
+                let out_kind = state.output_kind.clone();
+                st_vol.set_system_volume(state, !initial);
+                initial = false;
+                if dev_changed && st_vol.get_sensing().peripherals {
+                    st_vol.emit_ambient_notice(xiaoju_core::AmbientNotice {
+                        id: format!("audio-{}", (now_secs() * 1000.0) as u64),
+                        kind: "audio_switch".into(),
+                        priority: 1,
+                        title: format!("音频已切换 · {}", dev),
+                        subtitle: if out_kind == "headphones" {
+                            "耳机模式".into()
+                        } else {
+                            "系统输出".into()
                         },
-                        changed,
-                    );
-                    if dev_changed && st_vol.get_sensing().peripherals {
-                        st_vol.emit_ambient_notice(xiaoju_core::AmbientNotice {
-                            id: format!("audio-{}", (now_secs() * 1000.0) as u64),
-                            kind: "audio_switch".into(),
-                            priority: 1,
-                            title: format!("音频已切换 · {}", dev),
-                            subtitle: if out_kind == "headphones" {
-                                "耳机模式".into()
-                            } else {
-                                "系统输出".into()
-                            },
-                            action_kind: String::new(),
-                            action_payload: String::new(),
-                            ttl_ms: 3600,
-                            cooldown_key: "audio_switch".into(),
-                            cooldown_sec: 3,
-                            ts: now_secs(),
-                        });
-                    }
+                        action_kind: String::new(),
+                        action_payload: String::new(),
+                        ttl_ms: 3600,
+                        cooldown_key: "audio_switch".into(),
+                        cooldown_sec: 3,
+                        ts: now_secs(),
+                    });
                 }
             }
         }
@@ -4966,6 +5022,75 @@ mod tests {
         png[16..20].copy_from_slice(&1280u32.to_be_bytes());
         png[20..24].copy_from_slice(&720u32.to_be_bytes());
         assert_eq!(parse_image_dimensions(&png), Some((1280, 720)));
+    }
+
+    #[test]
+    fn output_switch_without_volume_keeps_last_reading() {
+        let mut state = SystemVolumeState::default();
+        let mut previous = None;
+        let device = |name: &str, id: &str| {
+            Some(OutputDevice {
+                name: name.into(),
+                id: Some(id.into()),
+            })
+        };
+        assert_eq!(
+            update_output(
+                &mut state,
+                &mut previous,
+                device("Speaker", "a"),
+                Some((37, true))
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            update_output(&mut state, &mut previous, device("HDMI", "b"), None),
+            (true, true)
+        );
+        assert_eq!(
+            (&*state.output_device, &*state.output_kind),
+            ("HDMI", "hdmi")
+        );
+        assert_eq!((state.volume, state.muted), (37, true));
+        assert_eq!(
+            update_output(&mut state, &mut previous, device("HDMI", "b"), None),
+            (false, false)
+        );
+        assert_eq!(
+            update_output(&mut state, &mut previous, device("HDMI", "c"), None),
+            (true, true)
+        );
+        assert_eq!(
+            update_output(&mut state, &mut previous, None, Some((16, false))),
+            (true, false)
+        );
+        assert_eq!(state.output_device, "HDMI");
+        assert_eq!(
+            update_output(
+                &mut state,
+                &mut previous,
+                device("Speaker", "a"),
+                Some((37, true))
+            ),
+            (true, true)
+        );
+        assert_eq!((state.volume, state.muted), (37, true));
+    }
+
+    #[test]
+    fn fixed_level_output_is_detected_on_startup() {
+        let mut state = SystemVolumeState::default();
+        let mut previous = None;
+        let d = OutputDevice {
+            name: "Display".into(),
+            id: None,
+        };
+        assert_eq!(
+            update_output(&mut state, &mut previous, Some(d), None),
+            (true, false)
+        );
+        assert_eq!(state.output_device, "Display");
+        assert_eq!(state.output_kind, "hdmi");
     }
 
     #[test]
