@@ -4,6 +4,8 @@ import UIKit
 /// Native iOS QR code scanner using AVFoundation (zero third-party dependencies).
 final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.xiaoju.desk.qr")
+    private let hint = UILabel()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var completed = false
     var onScanned: ((String) -> Void)?
@@ -11,6 +13,7 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        setupOverlay()
 
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         if status == .authorized {
@@ -21,26 +24,26 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
                     if granted {
                         self?.setupCapture()
                     } else {
-                        self?.dismiss(animated: true)
+                        self?.hint.text = "相机权限未开启。请在系统设置中允许访问，或取消后输入配对码。"
                     }
                 }
             }
         }
-        setupOverlay()
     }
 
     private func setupCapture() {
+        guard !completed else { return }
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            dismiss(animated: true)
+            hint.text = "相机不可用，请取消后输入配对码。"
             return
         }
         session.addInput(input)
 
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else {
-            dismiss(animated: true)
+            hint.text = "无法启动扫码，请取消后输入配对码。"
             return
         }
         session.addOutput(output)
@@ -54,13 +57,13 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
         previewLayer = layer
         updatePreviewOrientation()
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.session.startRunning()
+        sessionQueue.async { [session] in
+            session.startRunning()
         }
     }
 
     private func setupOverlay() {
-        let hint = UILabel()
+        hint.numberOfLines = 0
         hint.text = "对准电脑端二维码自动配对"
         hint.textColor = .white
         hint.font = .systemFont(ofSize: 15, weight: .medium)
@@ -86,7 +89,8 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
             hint.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 24),
             hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             hint.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
-            hint.heightAnchor.constraint(equalToConstant: 36),
+            hint.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, constant: -32),
+            hint.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
             cancel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32),
             cancel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
         ])
@@ -116,7 +120,7 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
     }
 
     @objc private func onCancel() {
-        session.stopRunning()
+        completed = true
         dismiss(animated: true)
     }
 
@@ -130,15 +134,14 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
               let val = obj.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !val.isEmpty else { return }
         completed = true
-        session.stopRunning()
-        dismiss(animated: true) { [weak self] in
-            self?.onScanned?(val)
+        dismiss(animated: true) { [onScanned] in
+            onScanned?(val)
         }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if session.isRunning {
+        sessionQueue.async { [session] in
             session.stopRunning()
         }
     }

@@ -16,7 +16,7 @@ jobs:
   source:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -29,7 +29,7 @@ jobs:
           tar -xzf gitleaks.tar.gz gitleaks
           cd "$GITHUB_WORKSPACE"
           "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --log-opts=--all .
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       - run: python3 scripts/check_web.py
@@ -46,10 +46,10 @@ jobs:
           - {runner: windows-latest, runtime: windows}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
@@ -64,14 +64,14 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6.5.0
       - run: python3 scripts/bootstrap.py android
       - run: ./gradlew test lintDebug assembleDebug --no-daemon
         working-directory: apps/mobile-android
@@ -82,7 +82,7 @@ jobs:
       run:
         working-directory: apps/mobile-ios
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Generate project and preserve privacy declarations
@@ -117,7 +117,7 @@ jobs:
           sleep 8
           xcrun simctl io "$device" screenshot "$RUNNER_TEMP/ios-screen.png"
           xcrun simctl terminate "$device" com.xiaoju.desk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: ios-simulator-screen
           path: ${{ runner.temp }}/ios-screen.png

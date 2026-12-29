@@ -27,7 +27,6 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
     private let onScanDesktops: () -> Void
     private let onProbeCampEndpoints: (String) -> Void
     private let lanTokenProvider: () -> String
-    private let onSetLanToken: (String) -> Void
     private let onScanPairingQr: () -> Void
     private let onUpdateResult: (String) -> Void
     private let synthesizer = AVSpeechSynthesizer()
@@ -51,7 +50,6 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         onScanDesktops: @escaping () -> Void = {},
         onProbeCampEndpoints: @escaping (String) -> Void = { _ in },
         lanTokenProvider: @escaping () -> String = { "" },
-        onSetLanToken: @escaping (String) -> Void = { _ in },
         onScanPairingQr: @escaping () -> Void = {},
         onUpdateResult: @escaping (String) -> Void = { _ in }
     ) {
@@ -72,7 +70,6 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         self.onScanDesktops = onScanDesktops
         self.onProbeCampEndpoints = onProbeCampEndpoints
         self.lanTokenProvider = lanTokenProvider
-        self.onSetLanToken = onSetLanToken
         self.onScanPairingQr = onScanPairingQr
         self.onUpdateResult = onUpdateResult
         super.init()
@@ -82,6 +79,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
     func makeBootstrapUserScript() -> WKUserScript {
         let js = """
         (function() {
+          // The previous web token was global. Native code restores a verified, per-host code.
+          try { localStorage.removeItem("xiaoju_lan_token"); } catch (_) {}
           const post = (action, payload) => {
             try {
               window.webkit.messageHandlers.\(Self.handlerName).postMessage({ action, payload });
@@ -129,7 +128,6 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             setLanToken(tok) {
               const clean = String(tok || "").trim();
               window.__xiaojuNativeState.lanToken = clean;
-              post("setLanToken", clean);
             },
             scanPairingQr() { post("scanPairingQr", true); },
             copyToClipboard(text) { post("copyToClipboard", String(text || "")); return true; },
@@ -178,7 +176,9 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        guard let body = message.body as? [String: Any],
+        guard message.frameInfo.isMainFrame, let page = message.webView?.url,
+              page.scheme == OledSchemeHandler.scheme, page.host == "oled",
+              let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
 
         DispatchQueue.main.async { [weak self] in
@@ -238,9 +238,6 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             case "probeCampEndpoints":
                 let raw = (body["payload"] as? String) ?? "[]"
                 self.onProbeCampEndpoints(raw)
-            case "setLanToken":
-                let tok = (body["payload"] as? String) ?? ""
-                self.onSetLanToken(tok)
             case "scanPairingQr":
                 self.onScanPairingQr()
             case "speakText":

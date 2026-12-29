@@ -85,8 +85,9 @@ class MainActivity : AppCompatActivity() {
         val cleanUrl = url.trim().trimEnd('/')
         lanPairToken = cleanTok
         val ed = prefs.edit().putString("lan_pair_token", cleanTok)
-        if (cleanUrl.isNotEmpty() && cleanTok.isNotEmpty()) {
-            lanPairTokenMap[cleanUrl] = cleanTok
+        if (cleanUrl.isNotEmpty()) {
+            if (cleanTok.isEmpty()) lanPairTokenMap.remove(cleanUrl)
+            else lanPairTokenMap[cleanUrl] = cleanTok
             val o = JSONObject()
             for ((k, v) in lanPairTokenMap) o.put(k, v)
             ed.putString("lan_pair_tokens_json", o.toString())
@@ -401,6 +402,7 @@ class MainActivity : AppCompatActivity() {
             onSetLanToken = { tok ->
                 val targetUrl = desktopBaseUrl.ifEmpty { manualDesktopUrl.ifEmpty { lastDesktopUrl } }
                 saveTokenForDesktop(prefs, targetUrl, tok)
+                if (canStreamMic() && hasAudioPermission()) micStreamer.start()
             },
             onScanPairingQr = {
                 runOnUiThread {

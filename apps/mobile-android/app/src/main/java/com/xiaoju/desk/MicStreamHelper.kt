@@ -8,6 +8,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
 import okhttp3.MediaType.Companion.toMediaType
+import org.json.JSONObject
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -24,8 +25,11 @@ class MicStreamHelper(
 ) {
     @Volatile private var worker: Thread? = null
     private var destination = ""
+    private var sessionToken = ""
     private var pending: Call? = null
-    private val http = SharedHttp.client.newBuilder()
+    private val http = SharedHttp.directClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(2, TimeUnit.SECONDS)
         .writeTimeout(2, TimeUnit.SECONDS)
@@ -41,7 +45,8 @@ class MicStreamHelper(
         }
         val base = desktopUrlProvider().trimEnd('/')
         if (base.isEmpty()) return false
-        if (worker != null && destination == base) return true
+        val token = tokenProvider(base).trim()
+        if (worker != null && destination == base && sessionToken == token) return true
         stop()
 
         val sampleRate = 16000
@@ -73,15 +78,22 @@ class MicStreamHelper(
         }
 
         destination = base
+        sessionToken = token
         val thread = Thread {
             val buf = ByteArray(chunkBytes)
             try {
-                if (!ownsSession(base)) return@Thread
+                // Discovery pings are public. Check a protected, read-only endpoint
+                // before capturing anything. This also works on older USB hubs.
+                val probe = request(base, "/api/display_env", token).build()
+                if (!execute(base, probe, verifyDesktop = true) || !ownsSession(base)) return@Thread
                 recorder.startRecording()
                 while (ownsSession(base)) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read < 0) break
-                    if (read > 0 && ownsSession(base)) postPcmChunk(base, buf, read)
+                    if (read == 0) continue
+                    val chunk = request(base, "/api/audio/chunk", token)
+                        .post(buf.toRequestBody(pcmMediaType, 0, read)).build()
+                    if (!execute(base, chunk)) break
                 }
             } catch (_: Exception) {
             } finally {
@@ -111,33 +123,32 @@ class MicStreamHelper(
     fun stop() {
         val previous = worker
         worker = null
+        sessionToken = ""
         pending?.cancel()
         pending = null
         previous?.interrupt()
     }
 
-    private fun postPcmChunk(base: String, data: ByteArray, length: Int) {
-        try {
-            val rb = Request.Builder()
-                .url("$base/api/audio/chunk")
-                .post(data.toRequestBody(pcmMediaType, 0, length))
-            val tok = tokenProvider(base).trim()
-            if (tok.isNotEmpty()) {
-                rb.header("X-XiaoJu-Token", tok)
+    private fun request(base: String, path: String, token: String) =
+        Request.Builder().url(base + path).apply {
+            if (token.isNotEmpty()) header("X-XiaoJu-Token", token)
+        }
+
+    private fun execute(base: String, request: Request, verifyDesktop: Boolean = false): Boolean {
+        val call = http.newCall(request)
+        synchronized(this) {
+            if (!ownsSession(base)) return false
+            pending = call
+        }
+        return try {
+            call.execute().use { response ->
+                response.isSuccessful && (!verifyDesktop ||
+                    JSONObject(response.body?.string().orEmpty()).opt("dark_mode") is Boolean)
             }
-            val call = http.newCall(rb.build())
+        } finally {
             synchronized(this) {
-                if (!ownsSession(base)) return
-                pending = call
+                if (pending === call) pending = null
             }
-            try {
-                call.execute().close()
-            } finally {
-                synchronized(this) {
-                    if (pending === call) pending = null
-                }
-            }
-        } catch (_: Exception) {
         }
     }
 }

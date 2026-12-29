@@ -17,6 +17,12 @@ struct OledWebView: UIViewRepresentable {
         let bridge = context.coordinator.makeBridge()
         config.userContentController.add(bridge, name: XiaoJuNativeBridge.handlerName)
         config.userContentController.addUserScript(bridge.makeBootstrapUserScript())
+        // SwiftUI already presents the OLED edge to edge. Browser fullscreen is redundant here.
+        config.userContentController.addUserScript(WKUserScript(
+            source: "document.querySelector('.fs-btn')?.remove();",
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -25,6 +31,7 @@ struct OledWebView: UIViewRepresentable {
         webView.scrollView.bounces = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
 
         context.coordinator.attach(webView: webView)
 
@@ -44,7 +51,7 @@ struct OledWebView: UIViewRepresentable {
         coordinator.stopAll()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private weak var webView: WKWebView?
         private var bridge: XiaoJuNativeBridge?
         private var discovery: DesktopDiscovery?
@@ -53,7 +60,12 @@ struct OledWebView: UIViewRepresentable {
         private var motionHelper: MotionSensorHelper?
         private var faceTracker: FaceTrackerHelper?
         private var telemetryTimer: Timer?
-        private var desktopProbe: URLSessionDataTask?
+        private var desktopProbe: Task<Void, Never>?
+        private var verified: DesktopAccess?
+        private var pendingCode: DesktopAccess?
+        private var awaitingCode = false
+        private var suspended = false
+        private var lastBase = UserDefaults.standard.string(forKey: "xiaoju_verified_desktop") ?? ""
         private var probeGeneration = 0
         private var missedProbes = 0
         private let cameraHelper = CameraSnapshotHelper()
@@ -65,7 +77,7 @@ struct OledWebView: UIViewRepresentable {
         private var manualDesktopUrl: String = ""
         private var forceStandalone: Bool = false
         private var pairedMicEnabled: Bool = UserDefaults.standard.object(forKey: "xiaoju_paired_mic_enabled") as? Bool ?? true
-        private var lanPairToken: String = UserDefaults.standard.string(forKey: "xiaoju_lan_token") ?? ""
+        private var lanPairToken = ""
         private var lifecycleObservers: [NSObjectProtocol] = []
 
         private func readState<T>(_ block: () -> T) -> T {
@@ -105,10 +117,13 @@ struct OledWebView: UIViewRepresentable {
             }
             self.ambientMeter = meter
 
-            let streamer = MicStreamHelper(
-                desktopUrlProvider: { [weak self] in self?.readState { self?.desktopBaseUrl ?? "" } ?? "" },
-                tokenProvider: { [weak self] in self?.readState { self?.lanPairToken ?? "" } ?? "" }
-            )
+            let streamer = MicStreamHelper()
+            streamer.onRevalidate = { [weak self] in
+                guard let self else { return }
+                self.cancelProbe()
+                self.verified = nil
+                self.checkDesktop()
+            }
             self.micStreamer = streamer
 
             let b = XiaoJuNativeBridge(
@@ -146,10 +161,7 @@ struct OledWebView: UIViewRepresentable {
                 onStopFaceTrack: { [weak self] in
                     self?.faceTracker?.stop()
                 },
-                onStartMicStream: { [weak self] in
-                    guard let self, self.readState({ self.currentMode == "paired" && self.pairedMicEnabled }) else { return false }
-                    return self.micStreamer?.start() ?? false
-                },
+                onStartMicStream: { [weak self] in self?.ensurePairedMicStreaming() ?? false },
                 onStopMicStream: { [weak self] in self?.micStreamer?.stop() },
                 onSetManualDesktopUrl: { [weak self] raw in
                     guard let self else { return }
@@ -166,7 +178,7 @@ struct OledWebView: UIViewRepresentable {
                     self.writeState { self.forceStandalone = false }
                     self.discovery?.start()
                     let fallback = self.readState {
-                        !self.detectedDesktopUrl.isEmpty ? self.detectedDesktopUrl : self.manualDesktopUrl
+                        self.manualDesktopUrl.isEmpty ? self.detectedDesktopUrl : self.manualDesktopUrl
                     }
                     if !fallback.isEmpty { self.changeTarget(fallback) }
                 },
@@ -182,12 +194,6 @@ struct OledWebView: UIViewRepresentable {
                     self?.probeCampEndpointsAsync(rawJson)
                 },
                 lanTokenProvider: { [weak self] in self?.readState { self?.lanPairToken ?? "" } ?? "" },
-                onSetLanToken: { [weak self] raw in
-                    guard let self else { return }
-                    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.writeState { self.lanPairToken = clean }
-                    UserDefaults.standard.set(clean, forKey: "xiaoju_lan_token")
-                },
                 onScanPairingQr: { [weak self] in
                     self?.presentQrScanner()
                 },
@@ -217,14 +223,12 @@ struct OledWebView: UIViewRepresentable {
             let disc = DesktopDiscovery(
                 onDesktopFound: { [weak self] baseUrl in
                     guard let self else { return }
-                    self.writeState { self.detectedDesktopUrl = baseUrl }
+                    guard !self.suspended else { return }
                     self.dispatchDesktopList([["name": "XiaoJu Desk", "url": baseUrl]])
-                    let shouldAccept = self.readState {
-                        self.manualDesktopUrl.isEmpty
-                            && !self.forceStandalone
-                            && !(self.currentMode == "paired" && !self.desktopBaseUrl.isEmpty && self.desktopBaseUrl != baseUrl)
-                    }
-                    if shouldAccept { self.changeTarget(baseUrl) }
+                    guard self.detectedDesktopUrl != baseUrl else { return }
+                    self.writeState { self.detectedDesktopUrl = baseUrl }
+                    guard self.manualDesktopUrl.isEmpty, !self.forceStandalone else { return }
+                    self.changeTarget(self.lastBase.isEmpty || self.lastBase == baseUrl ? baseUrl : "")
                 },
                 onDesktopLost: { [weak self] in
                     guard let self else { return }
@@ -284,7 +288,9 @@ struct OledWebView: UIViewRepresentable {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.cancelProbe()
+                self?.suspended = true
+                self?.changeTarget("")
+                self?.writeState { self?.detectedDesktopUrl = "" }
                 self?.discovery?.stop()
                 self?.ambientMeter?.stop()
                 self?.micStreamer?.stop()
@@ -296,23 +302,25 @@ struct OledWebView: UIViewRepresentable {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
+                self?.suspended = false
                 self?.discovery?.start()
                 self?.motionHelper?.start()
                 self?.checkDesktop()
-                self?.ensurePairedMicStreaming()
                 self?.notifyModeToWebView()
             }
             lifecycleObservers = [bgObs, fgObs]
             checkDesktop()
         }
 
-        private func ensurePairedMicStreaming() {
-            let shouldStream = readState { self.currentMode == "paired" && self.pairedMicEnabled && !self.desktopBaseUrl.isEmpty }
-            if shouldStream {
-                _ = micStreamer?.start()
-            } else {
+        @discardableResult
+        private func ensurePairedMicStreaming() -> Bool {
+            guard !suspended, UIApplication.shared.applicationState != .background,
+                  let access = verified, access.base == target,
+                  readState({ currentMode == "paired" && pairedMicEnabled && desktopBaseUrl == access.base }) else {
                 micStreamer?.stop()
+                return false
             }
+            return micStreamer?.start(access: access) ?? false
         }
 
         private func dispatchDesktopList(_ list: [[String: String]]) {
@@ -360,11 +368,59 @@ struct OledWebView: UIViewRepresentable {
             }
         }
 
+        private static func pairingCode(_ input: String?) -> String? {
+            let code = (input ?? "").filter { !$0.isWhitespace && $0 != "-" }
+            guard code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+                return nil
+            }
+            return code
+        }
+
+        // The bundled OLED page uses window.prompt after a pairing challenge.
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                     defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping (String?) -> Void) {
+            guard frame.isMainFrame, let url = webView.url,
+                  url.scheme == OledSchemeHandler.scheme, url.host == "oled",
+                  let root = webView.window?.rootViewController, root.presentedViewController == nil else {
+                completionHandler(nil)
+                return
+            }
+            let base = target
+            let generation = probeGeneration
+            presentCodeInput(root, message: "请输入电脑上显示的 6 位配对码。") { [weak self] code in
+                // Keep the new PIN out of JS until native verification succeeds.
+                completionHandler(nil)
+                guard let self, let code, !base.isEmpty, self.target == base,
+                      self.probeGeneration == generation else { return }
+                self.changeTarget(base, code: code)
+            }
+        }
+
+        private func presentCodeInput(_ root: UIViewController, message: String,
+                                      completionHandler: @escaping (String?) -> Void) {
+            let alert = UIAlertController(title: "输入配对码", message: message, preferredStyle: .alert)
+            let confirm = UIAlertAction(title: "配对", style: .default) { [weak alert] _ in
+                completionHandler(Self.pairingCode(alert?.textFields?.first?.text))
+            }
+            confirm.isEnabled = false
+            alert.addTextField { field in
+                field.keyboardType = .numberPad
+                field.isSecureTextEntry = true
+                field.addAction(UIAction { [weak field, weak confirm] _ in
+                    confirm?.isEnabled = Self.pairingCode(field?.text) != nil
+                }, for: .editingChanged)
+            }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+            alert.addAction(confirm)
+            root.present(alert, animated: true)
+        }
+
         private func presentQrScanner() {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
-                      let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                      let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+                      let root = self.webView?.window?.rootViewController,
+                      root.presentedViewController == nil else {
                     return
                 }
                 let vc = QrScanViewController()
@@ -390,25 +446,17 @@ struct OledWebView: UIViewRepresentable {
                 parsedToken = raw.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
             }
 
-            if !parsedToken.isEmpty {
-                writeState { self.lanPairToken = parsedToken }
-                UserDefaults.standard.set(parsedToken, forKey: "xiaoju_lan_token")
-            }
+            let code = Self.pairingCode(parsedToken)
+            guard parsedToken.isEmpty || code != nil else { return }
             if !parsedBaseUrl.isEmpty {
                 writeState {
                     self.forceStandalone = false
                     self.manualDesktopUrl = parsedBaseUrl
                 }
                 UserDefaults.standard.set(parsedBaseUrl, forKey: "xiaoju_manual_desktop_url")
-                changeTarget(parsedBaseUrl)
-            }
-            let tokLit = Self.jsQuote(readState { self.lanPairToken })
-            DispatchQueue.main.async { [weak self] in
-                self?.webView?.evaluateJavaScript(
-                    "if(window.XiaoJuBridge&&typeof window.XiaoJuBridge.setLanToken==='function'){window.XiaoJuBridge.setLanToken(\(tokLit));}",
-                    completionHandler: nil
-                )
-                self?.notifyModeToWebView()
+                changeTarget(parsedBaseUrl, code: code)
+            } else if let code, !target.isEmpty {
+                changeTarget(target, code: code)
             }
         }
 
@@ -422,58 +470,92 @@ struct OledWebView: UIViewRepresentable {
             desktopProbe = nil
         }
 
-        private func changeTarget(_ target: String) {
-            cancelProbe()
-            missedProbes = 0
-            if readState({ currentMode == "paired" && desktopBaseUrl != target }) {
-                micStreamer?.stop()
-                writeState {
-                    currentMode = "standalone"
-                    desktopBaseUrl = ""
-                }
-                notifyModeToWebView()
-            }
-            if !target.isEmpty { checkDesktop() }
+        private var target: String {
+            readState { forceStandalone ? "" : (manualDesktopUrl.isEmpty ? detectedDesktopUrl : manualDesktopUrl) }
         }
 
-        // Manual URLs and scanned codes can outlive a desktop session or a network change.
-        private func checkDesktop() {
-            guard desktopProbe == nil, UIApplication.shared.applicationState != .background else { return }
-            let target = readState { forceStandalone ? "" : (manualDesktopUrl.isEmpty ? detectedDesktopUrl : manualDesktopUrl) }
-            guard !target.isEmpty, let url = URL(string: target + "/api/ping") else { return }
+        private func revokeAccess() {
+            verified = nil
+            micStreamer?.stop()
+            guard readState({ currentMode == "paired" }) else { return }
+            writeState {
+                currentMode = "standalone"
+                desktopBaseUrl = ""
+                lanPairToken = ""
+            }
+            notifyModeToWebView()
+        }
+
+        private func changeTarget(_ base: String, code: String? = nil) {
+            cancelProbe()
+            revokeAccess()
+            missedProbes = 0
+            awaitingCode = false
+            pendingCode = code.map { DesktopAccess(base: base, token: $0) }
+            if !base.isEmpty { checkDesktop(explicit: true) }
+        }
+
+        private func checkDesktop(explicit: Bool = false) {
+            guard !suspended, !awaitingCode, desktopProbe == nil,
+                  UIApplication.shared.applicationState != .background else { return }
+            let base = target
+            guard !base.isEmpty else { return }
+            // Bonjour may find a different computer after resume. Never silently switch.
+            guard explicit || !manualDesktopUrl.isEmpty || lastBase.isEmpty || lastBase == base else { return }
+            let saved = lastBase == base ? Self.pairingCode(UserDefaults.standard.string(forKey: "xiaoju_lan_token")) : nil
+            let token = pendingCode?.base == base ? (pendingCode?.token ?? "") : (saved ?? "")
             let generation = probeGeneration
-            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
-            let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                let alive = (response as? HTTPURLResponse)?.statusCode == 200 && json?["app"] as? String == "xiaoju-desk"
-                DispatchQueue.main.async {
-                    guard let self, self.probeGeneration == generation else { return }
-                    self.desktopProbe = nil
-                    let paired = self.readState { self.currentMode == "paired" }
-                    self.missedProbes = alive ? 0 : self.missedProbes + 1
-                    if !alive && !paired && self.missedProbes == 1 {
-                        self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('xiaoju:connection-failed'))", completionHandler: nil)
+            desktopProbe = Task { @MainActor [weak self] in
+                let result = await DesktopAccess.verify(base: base, token: token)
+                guard let self, !Task.isCancelled, generation == self.probeGeneration else { return }
+                self.desktopProbe = nil
+                guard self.target == base, !self.suspended else { return }
+                switch result {
+                case .verified(let access):
+                    self.missedProbes = 0
+                    self.pendingCode = nil
+                    guard self.verified != access else { return }
+                    self.revokeAccess()
+                    self.verified = access
+                    self.lastBase = base
+                    UserDefaults.standard.set(access.token, forKey: "xiaoju_lan_token")
+                    UserDefaults.standard.set(base, forKey: "xiaoju_verified_desktop")
+                    self.writeState {
+                        self.currentMode = "paired"
+                        self.desktopBaseUrl = base
+                        self.lanPairToken = access.token
                     }
-                    if alive {
-                        if !paired {
-                            self.writeState {
-                                self.currentMode = "paired"
-                                self.desktopBaseUrl = target
-                            }
-                            self.ambientMeter?.stop()
-                            self.notifyModeToWebView()
-                            self.ensurePairedMicStreaming()
+                    self.ambientMeter?.stop()
+                    self.notifyModeToWebView()
+                    self.ensurePairedMicStreaming()
+                case .needsCode, .throttled:
+                    self.revokeAccess()
+                    self.pendingCode = nil
+                    guard let root = self.webView?.window?.rootViewController,
+                          root.presentedViewController == nil else { return }
+                    self.awaitingCode = true
+                    let message = result == .throttled ? "尝试次数过多，请稍后重试。" :
+                        (token.isEmpty ? "请输入电脑上显示的 6 位配对码。" : "配对码无效，请核对后重试。")
+                    self.presentCodeInput(root, message: message) { [weak self] code in
+                        guard let self, self.probeGeneration == generation, self.target == base else { return }
+                        if let code {
+                            self.changeTarget(base, code: code)
+                        } else {
+                            self.webView?.evaluateJavaScript("document.getElementById('xj-btn-pair')?.replaceChildren('重试')")
                         }
-                    } else if paired && self.missedProbes >= 2 {
-                        self.changeTarget("")
+                    }
+                case .unavailable:
+                    self.revokeAccess()
+                    self.missedProbes += 1
+                    if self.missedProbes == 1 {
+                        self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('xiaoju:connection-failed'))", completionHandler: nil)
                     }
                 }
             }
-            desktopProbe = task
-            task.resume()
         }
 
         func stopAll() {
+            suspended = true
             cancelProbe()
             telemetryTimer?.invalidate()
             telemetryTimer = nil
@@ -495,10 +577,17 @@ struct OledWebView: UIViewRepresentable {
             let (mode, url) = readState { (self.currentMode, self.desktopBaseUrl) }
             let modeLit = Self.jsQuote(mode)
             let urlLit = Self.jsQuote(url)
-            let notifyJs = "\(syncJs) if(window.XiaoJuBridge&&typeof window.XiaoJuBridge.onModeChange==='function'){window.XiaoJuBridge.onModeChange(\(modeLit),\(urlLit));}"
-            DispatchQueue.main.async {
-                webView.evaluateJavaScript(notifyJs, completionHandler: nil)
+            let token = Self.jsQuote(readState { lanPairToken })
+            let notifyJs = """
+            \(syncJs)
+            if (window.XiaoJuBridge) {
+                const bridge = window.XiaoJuBridge;
+                if (\(modeLit) === 'standalone') bridge.onModeChange('standalone', '');
+                if (bridge.getLanToken() !== \(token)) bridge.setLanToken(\(token));
+                if (\(modeLit) === 'paired') bridge.onModeChange('paired', \(urlLit));
             }
+            """
+            webView.evaluateJavaScript(notifyJs, completionHandler: nil)
         }
     }
 }

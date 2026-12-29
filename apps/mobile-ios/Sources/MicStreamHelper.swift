@@ -5,32 +5,27 @@ import Foundation
 /// to the paired desktop hub (`/api/audio/chunk`) so an old iPhone acts as a wireless mic.
 final class MicStreamHelper {
     private let engine = AVAudioEngine()
-    private let uploadQueue = DispatchQueue(label: "com.xiaoju.desk.micstream")
-    private let desktopUrlProvider: () -> String
-    private let tokenProvider: () -> String
-    private var running = false
+    // All stream state is owned by the main queue. Each tap captures its own
+    // session, so delayed audio and permission callbacks cannot cross a reconnect.
+    private var client: URLSession?
+    private var permissionRequest: UUID?
     private var accumulator = Data()
-
-    init(
-        desktopUrlProvider: @escaping () -> String,
-        tokenProvider: @escaping () -> String = { "" }
-    ) {
-        self.desktopUrlProvider = desktopUrlProvider
-        self.tokenProvider = tokenProvider
-    }
+    var onRevalidate: (() -> Void)?
 
     @discardableResult
-    func start() -> Bool {
-        guard !running else { return true }
-        guard !desktopUrlProvider().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return false
-        }
-
+    func start(access: DesktopAccess) -> Bool {
+        guard client == nil else { return true }
+        guard let url = URL(string: access.base + "/api/audio/chunk") else { return false }
         let session = AVAudioSession.sharedInstance()
         guard session.recordPermission == .granted else {
+            guard session.recordPermission == .undetermined, permissionRequest == nil else { return false }
+            let id = UUID()
+            permissionRequest = id
             session.requestRecordPermission { [weak self] granted in
-                if granted {
-                    DispatchQueue.main.async { _ = self?.start() }
+                DispatchQueue.main.async {
+                    guard let self, self.permissionRequest == id else { return }
+                    self.permissionRequest = nil
+                    if granted { self.onRevalidate?() } // Revalidate after the permission sheet.
                 }
             }
             return false
@@ -57,9 +52,14 @@ final class MicStreamHelper {
             return false
         }
 
-        uploadQueue.async {
-            self.accumulator.removeAll(keepingCapacity: true)
+        let stream = DesktopAccess.session()
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if !access.token.isEmpty {
+            request.setValue(access.token, forHTTPHeaderField: "X-XiaoJu-Token")
         }
+        let template = request
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
@@ -82,13 +82,21 @@ final class MicStreamHelper {
             if error == nil, let ptr = outBuf.int16ChannelData?[0], outBuf.frameLength > 0 {
                 let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
                 let chunk = Data(bytes: ptr, count: byteCount)
-                self.uploadQueue.async {
-                    guard self.running else { return }
+                DispatchQueue.main.async {
+                    guard self.client === stream else { return }
                     self.accumulator.append(chunk)
                     if self.accumulator.count >= 6400 {
-                        let payload = self.accumulator
+                        var upload = template
+                        upload.httpBody = self.accumulator
                         self.accumulator = Data()
-                        self.postChunk(payload)
+                        stream.dataTask(with: upload) { [weak self] _, response, error in
+                            guard error != nil || (response as? HTTPURLResponse)?.statusCode != 200 else { return }
+                            DispatchQueue.main.async {
+                                guard let self, self.client === stream else { return }
+                                self.stop()
+                                self.onRevalidate?()
+                            }
+                        }.resume()
                     }
                 }
             }
@@ -96,36 +104,23 @@ final class MicStreamHelper {
 
         do {
             try engine.start()
-            running = true
+            client = stream
             return true
         } catch {
+            stream.invalidateAndCancel()
             input.removeTap(onBus: 0)
             return false
         }
     }
 
     func stop() {
-        guard running else { return }
-        running = false
+        permissionRequest = nil
+        guard let stream = client else { return }
+        client = nil
+        stream.invalidateAndCancel()
+        accumulator.removeAll(keepingCapacity: true)
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        uploadQueue.async {
-            self.accumulator.removeAll(keepingCapacity: true)
-        }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    private func postChunk(_ data: Data) {
-        let base = desktopUrlProvider().trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard !base.isEmpty, let url = URL(string: "\(base)/api/audio/chunk") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
-        req.httpMethod = "POST"
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let tok = tokenProvider().trimmingCharacters(in: .whitespacesAndNewlines)
-        if !tok.isEmpty {
-            req.setValue(tok, forHTTPHeaderField: "X-XiaoJu-Token")
-        }
-        req.httpBody = data
-        URLSession.shared.dataTask(with: req).resume()
     }
 }

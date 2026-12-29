@@ -6,7 +6,7 @@ import Network
 final class DesktopDiscovery {
     static let serviceType = "_xiaoju-desk._tcp"
 
-    private let queue = DispatchQueue(label: "com.xiaoju.desk.discovery")
+    private let queue = DispatchQueue.main
     private var browser: NWBrowser?
     private var activeEndpoint: NWEndpoint?
     private var pendingConn: NWConnection?
@@ -28,18 +28,19 @@ final class DesktopDiscovery {
         let descriptor = NWBrowser.Descriptor.bonjour(type: Self.serviceType, domain: "local.")
         let nwBrowser = NWBrowser(for: descriptor, using: params)
 
-        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self else { return }
+        nwBrowser.browseResultsChangedHandler = { [weak self, weak nwBrowser] results, _ in
+            guard let self, let nwBrowser, self.browser === nwBrowser else { return }
             if let first = results.first {
                 if self.activeEndpoint != first.endpoint {
+                    if self.activeEndpoint != nil { self.onDesktopLost() }
                     self.activeEndpoint = first.endpoint
                     self.resolve(endpoint: first.endpoint)
                 }
             } else if self.activeEndpoint != nil {
                 self.activeEndpoint = nil
-                DispatchQueue.main.async {
-                    self.onDesktopLost()
-                }
+                self.pendingConn?.cancel()
+                self.pendingConn = nil
+                self.onDesktopLost()
             }
         }
 
@@ -66,7 +67,7 @@ final class DesktopDiscovery {
         let conn = NWConnection(to: endpoint, using: params)
         pendingConn = conn
         conn.stateUpdateHandler = { [weak self, weak conn] state in
-            guard let self, let conn else { return }
+            guard let self, let conn, self.pendingConn === conn else { return }
             switch state {
             case .ready:
                 if let remote = conn.currentPath?.remoteEndpoint,
@@ -76,9 +77,7 @@ final class DesktopDiscovery {
                     if !clean.lowercased().hasPrefix("fe80:") {
                         let formattedHost = clean.contains(":") ? "[\(clean)]" : clean
                         let url = "http://\(formattedHost):\(port.rawValue)"
-                        DispatchQueue.main.async {
-                            self.onDesktopFound(url)
-                        }
+                        self.onDesktopFound(url)
                     }
                 }
                 conn.stateUpdateHandler = nil
