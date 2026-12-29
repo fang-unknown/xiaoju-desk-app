@@ -165,8 +165,9 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
     let codex_dir = home.join(".codex");
     let codex_cfg = codex_dir.join("config.toml");
     let codex_content = fs::read_to_string(&codex_cfg).unwrap_or_default();
-    let codex_installed = contains_xiaoju_marker(&codex_content);
-    let codex_has_custom_notify = has_top_level_custom_codex_notify(&codex_content);
+    let notify = codex_notify(&codex_content);
+    let codex_installed = notify.is_some_and(is_codex_hook);
+    let codex_has_custom_notify = notify.is_some() && !codex_installed;
     let codex_status = HookStatus {
         tool: "codex".into(),
         label: "Codex".into(),
@@ -273,22 +274,96 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
     list
 }
 
-fn has_top_level_custom_codex_notify(raw: &str) -> bool {
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if t.starts_with('[') {
-            break;
-        }
-        if let Some((key, _)) = t.split_once('=') {
-            if key.trim() == "notify" && !contains_xiaoju_marker(t) {
-                return true;
-            }
-        }
+const CODEX_CREATED: &str = "# XiaoJu Desk created this Codex configuration\n";
+
+fn codex_notify_line(exe: &str) -> String {
+    let command = json!([exe, "hook", "codex-done"]);
+    format!("notify = {command}\n")
+}
+
+fn codex_notify(raw: &str) -> Option<&str> {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+        .split_inclusive('\n')
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .find(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                matches!(key.trim(), "notify" | "\"notify\"" | "'notify'")
+            })
+        })
+}
+
+fn is_codex_hook(line: &str) -> bool {
+    let Some((_, value)) = line.split_once('=') else { return false };
+    let Ok([exe, command, event]) = serde_json::from_str::<[String; 3]>(value.trim()) else {
+        return false;
+    };
+    contains_xiaoju_marker(&exe) && command == "hook" && event == "codex-done"
+}
+
+fn install_codex_hook(dir: &Path, exe: &str) -> Result<String, String> {
+    use std::io::Write;
+    if !dir.is_dir() {
+        return Err("未找到 ~/.codex 目录".into());
     }
-    false
+    let cfg = dir.join("config.toml");
+    let notify = codex_notify_line(exe);
+    if !cfg.try_exists().map_err(|e| e.to_string())? {
+        // A parallel first launch may create the file before we publish it.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        write!(tmp, "{CODEX_CREATED}{notify}").map_err(|e| e.to_string())?;
+        tmp.persist_noclobber(&cfg).map_err(|e| e.error.to_string())?;
+        return Ok("已创建 Codex 配置并接入完成通知".into());
+    }
+    let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
+    if let Some(line) = codex_notify(&raw) {
+        return Ok(if is_codex_hook(line) {
+            "Codex 已接入"
+        } else {
+            "已启用无侵入监听（保留现有 notify 配置）"
+        }.into());
+    }
+    let bak = dir.join("config.toml.xiaoju.bak");
+    if !bak.try_exists().map_err(|e| e.to_string())? {
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        tmp.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+        tmp.persist_noclobber(&bak).map_err(|e| e.error.to_string())?;
+    } else if !bak.is_file() {
+        return Err("无法备份 Codex 配置".into());
+    }
+    // Insert at the root without reformatting user data (including CRLF and BOM).
+    let mut updated = raw;
+    updated.insert_str(if updated.starts_with('\u{feff}') { 3 } else { 0 }, &notify);
+    fs::write(&cfg, updated).map_err(|e| e.to_string())?;
+    Ok("已无损接入 Codex（原配置已备份）".into())
+}
+
+fn uninstall_codex_hook(dir: &Path) -> Result<String, String> {
+    let cfg = dir.join("config.toml");
+    if !cfg.try_exists().map_err(|e| e.to_string())? {
+        return Ok("无需还原".into());
+    }
+    let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
+    let Some(line) = codex_notify(&raw).filter(|line| is_codex_hook(line)) else {
+        return Ok("无需还原".into());
+    };
+    if raw.strip_prefix(CODEX_CREATED) == Some(line) {
+        fs::remove_file(&cfg).map_err(|e| e.to_string())?;
+    } else {
+        let start = raw.len() - raw.strip_prefix('\u{feff}').unwrap_or(&raw).len();
+        let mut offset = start;
+        for part in raw[start..].split_inclusive('\n') {
+            if part == line {
+                break;
+            }
+            offset += part.len();
+        }
+        let end = offset + line.len();
+        let mut updated = raw;
+        updated.replace_range(offset..end, "");
+        let restored = updated.strip_prefix(CODEX_CREATED).unwrap_or(&updated);
+        fs::write(&cfg, restored).map_err(|e| e.to_string())?;
+    }
+    Ok("已移除 XiaoJu 的 Codex notify 配置".into())
 }
 
 pub fn install_hook(tool: &str) -> Result<String, String> {
@@ -305,41 +380,7 @@ pub fn install_hook(tool: &str) -> Result<String, String> {
             fs::write(&cfg, updated).map_err(|e| e.to_string())?;
             Ok("已无损接入 Claude Code（原配置已备份）".into())
         }
-        "codex" => {
-            let dir = home.join(".codex");
-            let cfg = dir.join("config.toml");
-            if !cfg.exists() {
-                return Err("未找到 ~/.codex/config.toml".into());
-            }
-            let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
-            if contains_xiaoju_marker(&raw) {
-                return Ok("Codex 已接入".into());
-            }
-            if has_top_level_custom_codex_notify(&raw) {
-                return Ok("已启用无侵入监听（保留现有 notify 配置）".into());
-            }
-            backup_once(&cfg);
-            // Must be placed at root level BEFORE the first [table] header,
-            // and JSON-escaped so Windows backslashes remain valid TOML.
-            let exe_lit = serde_json::to_string(&exe).unwrap_or_else(|_| format!("\"{}\"", exe));
-            let notify_line = format!("notify = [{}, \"hook\", \"codex-done\"]", exe_lit);
-            let mut out_lines: Vec<String> = Vec::new();
-            let mut inserted = false;
-            for l in raw.lines() {
-                if !inserted && l.trim_start().starts_with('[') {
-                    out_lines.push(notify_line.clone());
-                    out_lines.push(String::new());
-                    inserted = true;
-                }
-                out_lines.push(l.to_string());
-            }
-            if !inserted {
-                out_lines.push(notify_line);
-            }
-            let updated = format!("{}\n", out_lines.join("\n").trim_end());
-            fs::write(&cfg, updated).map_err(|e| e.to_string())?;
-            Ok("已无损接入 Codex（原配置已备份）".into())
-        }
+        "codex" => install_codex_hook(&home.join(".codex"), &exe),
         _ => Ok("该工具已通过无侵入文件监听自动支持".into()),
     }
 }
@@ -357,19 +398,7 @@ pub fn uninstall_hook(tool: &str) -> Result<String, String> {
             fs::write(&cfg, stripped).map_err(|e| e.to_string())?;
             Ok("已移除 XiaoJu 的 Claude Code Hooks".into())
         }
-        "codex" => {
-            let cfg = home.join(".codex").join("config.toml");
-            if !cfg.exists() {
-                return Ok("无需还原".into());
-            }
-            let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
-            let filtered: Vec<&str> = raw
-                .lines()
-                .filter(|l| !(l.trim().starts_with("notify") && contains_xiaoju_marker(l)))
-                .collect();
-            fs::write(&cfg, format!("{}\n", filtered.join("\n"))).map_err(|e| e.to_string())?;
-            Ok("已移除 XiaoJu 的 Codex notify 配置".into())
-        }
+        "codex" => uninstall_codex_hook(&home.join(".codex")),
         _ => Ok("无需操作".into()),
     }
 }
@@ -377,6 +406,58 @@ pub fn uninstall_hook(tool: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_first_config_and_repeated_install_restore_absence() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".codex");
+        let exe = r"C:\Program Files\XiaoJu Desk\xiaoju-desk-hook.exe";
+        assert!(install_codex_hook(&dir, exe).is_err());
+        fs::create_dir(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        install_codex_hook(&dir, exe).unwrap();
+        install_codex_hook(&dir, exe).unwrap();
+        let raw = fs::read_to_string(&cfg).unwrap();
+        assert_eq!(raw, format!("{CODEX_CREATED}{}", codex_notify_line(exe)));
+        assert!(raw.contains(r"C:\\Program Files\\XiaoJu Desk\\xiaoju-desk-hook.exe"));
+        assert!(!dir.join("config.toml.xiaoju.bak").exists());
+        uninstall_codex_hook(&dir).unwrap();
+        assert!(!cfg.exists());
+    }
+
+    #[test]
+    fn codex_preserves_edits_and_custom_notify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cfg = dir.join("config.toml");
+        let exe = "/Applications/XiaoJu Desk.app/xiaoju-desk-hook";
+        install_codex_hook(dir, exe).unwrap();
+        let edits = "# notes\r\n[profile]\r\nnotify = ['custom']";
+        fs::write(&cfg, format!("{}{edits}", fs::read_to_string(&cfg).unwrap())).unwrap();
+        uninstall_codex_hook(dir).unwrap();
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), edits);
+        let custom = "notify = ['custom']\n# xiaoju-desk-hook";
+        fs::write(&cfg, custom).unwrap();
+        install_codex_hook(dir, exe).unwrap();
+        uninstall_codex_hook(dir).unwrap();
+        assert_eq!(fs::read_to_string(cfg).unwrap(), custom);
+    }
+
+    #[test]
+    fn codex_preserves_first_backup_and_existing_file_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cfg = dir.join("config.toml");
+        let backup = dir.join("config.toml.xiaoju.bak");
+        let first = "\u{feff}# notes\r\n[profile]\r\nname = 'test'  ";
+        for content in [first, "", "# newer contents"] {
+            fs::write(&cfg, content).unwrap();
+            install_codex_hook(dir, "xiaoju-desk-hook").unwrap();
+            assert_eq!(fs::read_to_string(&backup).unwrap(), first);
+            uninstall_codex_hook(dir).unwrap();
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), content);
+        }
+    }
 
     #[test]
     fn test_claude_lossless_merge_and_strip() {
