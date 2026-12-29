@@ -115,6 +115,28 @@ jobs:
           path: packages/*
           if-no-files-found: error
 
+  windows-upgrade:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/')
+    needs: [preflight, desktop]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages-x86_64-pc-windows-msvc
+          path: packages
+      - name: Upgrade official v0.1.2 in place and verify settings
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          XIAOJU_TEST_RUNNER: ${{ runner.environment }}
+        run: python scripts/test_windows_packages.py --upgrade
+
   android:
     needs: preflight
     runs-on: ubuntu-latest

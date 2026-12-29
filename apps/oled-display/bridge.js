@@ -42,46 +42,93 @@
   }
 
   function loadLanToken() {
-    try {
-      const qs = new URLSearchParams(window.location.search || '');
-      const fromUrl = normalizeLanToken(qs.get('token') || '');
-      if (fromUrl) {
-        localStorage.setItem(TOKEN_KEY, fromUrl);
-        syncNativeLanToken(fromUrl);
-        qs.delete('token');
-        const nextSearch = qs.toString();
-        const cleanUrl = window.location.pathname + (nextSearch ? '?' + nextSearch : '') + (window.location.hash || '');
-        try { window.history.replaceState({}, '', cleanUrl); } catch (_) {}
-        return fromUrl;
-      }
-      const fromStorage = normalizeLanToken(localStorage.getItem(TOKEN_KEY) || '');
-      if (fromStorage) {
-        syncNativeLanToken(fromStorage);
-        return fromStorage;
-      }
-      const fromNative = normalizeLanToken(window.XiaoJuNative?.getLanToken?.() || '');
-      if (fromNative) {
-        localStorage.setItem(TOKEN_KEY, fromNative);
-        return fromNative;
-      }
-      return '';
-    } catch (_) {
-      return '';
+    const qs = new URLSearchParams(window.location.search || '');
+    if (qs.has('token')) {
+      const code = normalizeLanToken(qs.get('token'));
+      qs.delete('token');
+      const query = qs.toString();
+      const clean = location.pathname + (query ? '?' + query : '') + location.hash;
+      try { history.replaceState({}, '', clean); } catch (_) {}
+      return code;
     }
+    try {
+      // Native clients select credentials for the current desktop themselves.
+      if (window.XiaoJuNative) return normalizeLanToken(window.XiaoJuNative.getLanToken?.());
+      return normalizeLanToken(localStorage.getItem(TOKEN_KEY));
+    } catch (_) { return ''; }
   }
 
   let lanToken = loadLanToken();
+  let access = 'idle';
+  let checking = null;
+  let probe = null;
 
-  function setLanToken(tok) {
-    lanToken = normalizeLanToken(tok);
+  function storeCode(code) {
+    if (window.XiaoJuNative) return;
     try {
-      if (lanToken) localStorage.setItem(TOKEN_KEY, lanToken);
+      if (code) localStorage.setItem(TOKEN_KEY, code);
       else localStorage.removeItem(TOKEN_KEY);
     } catch (_) {}
-    syncNativeLanToken(lanToken);
-    hideAuthBanner();
-    connectEventStream();
-    window.dispatchEvent(new CustomEvent('xiaoju:token', { detail: { token: lanToken } }));
+  }
+
+  function setLanToken(tok, manual = false) {
+    const code = normalizeLanToken(tok);
+    if (!manual && code === lanToken && access !== 'idle') return;
+    lanToken = code;
+    verifyAccess(manual);
+  }
+
+  function blockAccess(status) {
+    access = 'blocked';
+    connectionGeneration++;
+    closeEventStream();
+    if (status === 401) storeCode('');
+    showAuthBanner(status === 429 ? '尝试次数过多，请稍等 1 分钟后重试' :
+      (lanToken ? '配对码无效，请核对电脑上的 6 位配对码' : '请在电脑「总览 → 连接副屏」查看 6 位配对码'));
+  }
+
+  // A single protected request must succeed before polling and SSE share a code.
+  // Otherwise a single mistyped PIN can consume the desktop's entire retry limit.
+  function verifyAccess(manual = false) {
+    const generation = ++connectionGeneration;
+    closeEventStream();
+    probe?.abort();
+    checking = null;
+    access = 'idle';
+    if (window.XiaoJuNative && (currentMode === 'standalone' || !apiBase)) {
+      hideAuthBanner();
+      return;
+    }
+    if (!nativeFetch) return;
+    access = 'checking';
+    if (authBannerEl) showAuthBanner('正在验证配对码…');
+    const headers = {};
+    if (lanToken) headers['X-XiaoJu-Token'] = lanToken;
+    if (clientId) headers['X-XiaoJu-Client-Id'] = clientId;
+    const controller = new AbortController();
+    probe = controller;
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    checking = nativeFetch(apiBase + '/api/presence', {
+      headers, cache: 'no-store', redirect: 'error', signal: controller.signal,
+    }).then(resp => {
+      if (generation !== connectionGeneration) return;
+      if (resp.status === 401 || resp.status === 429) {
+        blockAccess(resp.status);
+        return;
+      }
+      if (!resp.ok) throw new Error('连接失败');
+      access = 'ready';
+      storeCode(lanToken);
+      if (manual) syncNativeLanToken(lanToken);
+      hideAuthBanner();
+      connectEventStream();
+      window.dispatchEvent(new CustomEvent('xiaoju:token', { detail: { token: lanToken } }));
+    }).catch(() => {
+      if (generation !== connectionGeneration) return;
+      access = 'offline';
+      if (authBannerEl) showAuthBanner('暂时无法连接电脑，请检查网络后重试');
+      sseRetryTimer = setTimeout(() => verifyAccess(manual), 3000);
+    }).finally(() => clearTimeout(timeout));
   }
 
   function hideAuthBanner() {
@@ -91,8 +138,12 @@
     }
   }
 
-  function showAuthBanner() {
-    if (authBannerEl || !document.body) return;
+  function showAuthBanner(message) {
+    if (authBannerEl) {
+      authBannerEl.querySelector('span').textContent = message;
+      return;
+    }
+    if (!document.body) return;
     const el = document.createElement('div');
     el.style.cssText =
       'position:fixed;left:50%;top:max(18px,env(safe-area-inset-top));width:max-content;max-width:calc(100vw - 24px);box-sizing:border-box;transform:translateX(-50%);z-index:10000;' +
@@ -100,7 +151,9 @@
       'border:1px solid rgba(255,159,10,0.65);color:#fff;font-size:12px;' +
       'font-family:-apple-system,"PingFang SC",sans-serif;display:flex;align-items:center;gap:10px;' +
       'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);';
-    el.innerHTML = '<span>请在电脑「总览 → 连接副屏」查看 6 位配对码</span>';
+    const label = document.createElement('span');
+    label.textContent = message;
+    el.appendChild(label);
     if (window.XiaoJuNative && typeof window.XiaoJuNative.scanPairingQr === 'function') {
       const scanBtn = document.createElement('button');
       scanBtn.type = 'button';
@@ -122,9 +175,11 @@
       'background:rgba(255,255,255,0.12);color:#fff;font-size:11px;cursor:pointer;';
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const entered = window.prompt('请输入电脑上的 6 位配对码：', lanToken || '');
+      const entered = window.prompt('请输入电脑上的 6 位配对码：', '');
       const clean = String(entered || '').replace(/[\s-]+/g, '').trim();
-      if (clean) setLanToken(clean);
+      if (!clean) return;
+      if (!/^\d{6}$/.test(clean)) return showAuthBanner('请输入 6 位数字配对码');
+      setLanToken(clean, true);
     });
     btn.style.flexShrink = '0';
     el.appendChild(btn);
@@ -133,7 +188,7 @@
   }
 
   function appendTokenQuery(url) {
-    if (!lanToken) return url;
+    if (!lanToken || access !== 'ready') return url;
     if (url.includes('token=')) return url;
     return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(lanToken);
   }
@@ -147,7 +202,7 @@
 
   const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
   if (nativeFetch) {
-    window.fetch = function (input, init) {
+    window.fetch = async function (input, init) {
       let url = input;
       const rawUrlStr = typeof input === 'string'
         ? input
@@ -159,10 +214,18 @@
       const isApiReq = isRelApi
         || (apiBase && rawUrlStr.startsWith(apiBase + '/api/'))
         || rawUrlStr.startsWith(window.location.origin + '/api/');
+      const generation = connectionGeneration;
+      const protectedApi = isApiReq && !/\/api\/(ping(?:[?#]|$)|app_icon\/|node_push(?:[?#]|$))/.test(rawUrlStr);
+      if (protectedApi) {
+        if (access === 'checking') await checking;
+        if (generation !== connectionGeneration || access !== 'ready') {
+          throw new DOMException('等待配对', 'AbortError');
+        }
+      }
       let nextInit = init;
       if (isApiReq) {
         const headers = new Headers((init && init.headers) || (input && input.headers) || {});
-        if (lanToken && !headers.has('X-XiaoJu-Token')) {
+        if (protectedApi && lanToken && !headers.has('X-XiaoJu-Token')) {
           headers.set('X-XiaoJu-Token', lanToken);
         }
         if (clientId && !headers.has('X-XiaoJu-Client-Id')) {
@@ -170,16 +233,10 @@
         }
         nextInit = Object.assign({}, init || {}, { headers });
       }
-      const generation = connectionGeneration;
-      return nativeFetch(url, nextInit).then((resp) => {
-        if (isApiReq && generation !== connectionGeneration) throw new DOMException('连接已切换', 'AbortError');
-        if (resp && resp.status === 401 && isApiReq) {
-          showAuthBanner();
-        } else if (resp && resp.ok && isApiReq && authBannerEl) {
-          hideAuthBanner();
-        }
-        return resp;
-      });
+      const resp = await nativeFetch(url, nextInit);
+      if (isApiReq && generation !== connectionGeneration) throw new DOMException('连接已切换', 'AbortError');
+      if (protectedApi && (resp.status === 401 || resp.status === 429)) blockAccess(resp.status);
+      return resp;
     };
   }
 
@@ -361,11 +418,11 @@
     if (sseRetryTimer) clearTimeout(sseRetryTimer);
     sseRetryTimer = setTimeout(() => {
       sseRetryTimer = null;
-      connectEventStream();
+      verifyAccess();
     }, 3000);
   }
 
-  function connectEventStream() {
+  function closeEventStream() {
     if (sseRetryTimer) {
       clearTimeout(sseRetryTimer);
       sseRetryTimer = null;
@@ -374,7 +431,11 @@
       try { eventSource.close(); } catch (_) {}
       eventSource = null;
     }
-    if (typeof EventSource === 'undefined') return;
+  }
+
+  function connectEventStream() {
+    closeEventStream();
+    if (access !== 'ready' || typeof EventSource === 'undefined') return;
     if (window.XiaoJuNative && currentMode === 'standalone') return;
 
     const rawStreamUrl = apiBase ? `${apiBase}/api/stream` : '/api/stream';
@@ -496,7 +557,7 @@
     }
   }
 
-  connectEventStream();
+  verifyAccess();
 
   window.XiaoJuBridge = {
     isNative() {
@@ -535,18 +596,14 @@
       currentMode = mode || 'standalone';
       apiBase = (baseUrl || '').replace(/\/+$/, '');
       const changed = previousMode !== currentMode || previousBase !== apiBase;
-      if (changed) connectionGeneration++;
-      if (currentMode === 'standalone') {
-        hideAuthBanner();
-      } else {
-        try {
-          const nativeTok = normalizeLanToken(window.XiaoJuNative?.getLanToken?.() || '');
-          if (nativeTok && nativeTok !== lanToken) {
-            lanToken = nativeTok;
-          }
-        } catch (_) {}
+      if (changed && window.liveBeat) {
+        Object.assign(window.liveBeat, { energy: 0, beat: 0, bands: [], ts: 0 });
       }
-      connectEventStream();
+      const previousCode = lanToken;
+      try {
+        if (window.XiaoJuNative?.getLanToken) lanToken = normalizeLanToken(window.XiaoJuNative.getLanToken());
+      } catch (_) {}
+      if (changed || previousCode !== lanToken) verifyAccess();
       if (changed && currentMode === 'paired') {
         this.haptic('medium');
       }
