@@ -84,16 +84,16 @@ class MicStreamHelper(
             try {
                 // Discovery pings are public. Check a protected, read-only endpoint
                 // before capturing anything. This also works on older USB hubs.
-                val probe = request(base, "/api/display_env", token).build()
-                if (!execute(base, probe, verifyDesktop = true) || !ownsSession(base)) return@Thread
+                val credential = verifyDesktop(base, token) ?: return@Thread
+                if (!ownsSession(base)) return@Thread
                 recorder.startRecording()
                 while (ownsSession(base)) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read < 0) break
                     if (read == 0) continue
-                    val chunk = request(base, "/api/audio/chunk", token)
+                    val chunk = request(base, "/api/audio/chunk", credential)
                         .post(buf.toRequestBody(pcmMediaType, 0, read)).build()
-                    if (!execute(base, chunk)) break
+                    if (execute(base, chunk) { it.isSuccessful } != true) break
                 }
             } catch (_: Exception) {
             } finally {
@@ -134,17 +134,45 @@ class MicStreamHelper(
             if (token.isNotEmpty()) header("X-XiaoJu-Token", token)
         }
 
-    private fun execute(base: String, request: Request, verifyDesktop: Boolean = false): Boolean {
+    private fun verifyDesktop(base: String, token: String): String? {
+        val ping = execute(base, request(base, "/api/ping", "").build()) {
+            if (it.isSuccessful) JSONObject(it.body?.string().orEmpty()) else null
+        } ?: return null
+        if (ping.optString("app") != "xiaoju-desk" || !ping.optBoolean("ok", true)) return null
+        val required = ping.opt("auth_required") as? Boolean
+        if (required == true && token.isEmpty()) return null
+        // Legacy desktops may omit auth_required. Only send the saved token
+        // after a challenge, never to an open desktop or a redirect.
+        val credentials = when {
+            required == true -> listOf(token)
+            required == false || token.isEmpty() -> listOf("")
+            else -> listOf("", token)
+        }
+        for (credential in credentials) {
+            val probe = request(base, "/api/display_env", credential).build()
+            val status = execute(base, probe) {
+                if (it.code == 200 && JSONObject(it.body?.string().orEmpty()).opt("dark_mode") !is Boolean) {
+                    return@execute null
+                }
+                it.code
+            }
+            when (status) {
+                200 -> return credential
+                401 -> continue
+                else -> return null
+            }
+        }
+        return null
+    }
+
+    private fun <T> execute(base: String, request: Request, read: (okhttp3.Response) -> T): T? {
         val call = http.newCall(request)
         synchronized(this) {
-            if (!ownsSession(base)) return false
+            if (!ownsSession(base)) return null
             pending = call
         }
         return try {
-            call.execute().use { response ->
-                response.isSuccessful && (!verifyDesktop ||
-                    JSONObject(response.body?.string().orEmpty()).opt("dark_mode") is Boolean)
-            }
+            call.execute().use(read)
         } finally {
             synchronized(this) {
                 if (pending === call) pending = null

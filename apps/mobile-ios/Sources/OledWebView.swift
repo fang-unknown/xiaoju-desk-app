@@ -121,7 +121,7 @@ struct OledWebView: UIViewRepresentable {
             streamer.onRevalidate = { [weak self] in
                 guard let self else { return }
                 self.cancelProbe()
-                self.verified = nil
+                self.revokeAccess()
                 self.checkDesktop()
             }
             self.micStreamer = streamer
@@ -144,13 +144,16 @@ struct OledWebView: UIViewRepresentable {
                 onStartAmbientFft: { [weak self] in self?.ambientMeter?.start() ?? false },
                 onStopAmbientFft: { [weak self] in self?.ambientMeter?.stop() },
                 onCaptureCamera: { [weak self] in
-                    guard let self else { return }
+                    guard let self, let access = self.verified, !self.suspended else { return }
+                    let generation = self.probeGeneration
                     self.faceTracker?.stop()
                     self.cameraHelper.captureJpegBase64 { b64 in
                         guard let b64, !b64.isEmpty else { return }
                         let escaped = b64.replacingOccurrences(of: "\"", with: "")
                         let js = "fetch('/api/camera/upload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({image_b64:'\(escaped)'})});"
                         DispatchQueue.main.async {
+                            guard self.probeGeneration == generation, self.verified == access,
+                                  !self.suspended else { return }
                             self.webView?.evaluateJavaScript(js, completionHandler: nil)
                         }
                     }

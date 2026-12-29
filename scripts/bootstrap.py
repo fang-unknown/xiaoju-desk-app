@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIMES = {
     "macos": ("v1.12.35", "sherpa-onnx-v1.12.35-osx-universal2-shared-no-tts-lib.tar.bz2",
               "253d608ba8f691aa61a0f9f6423ba2c30793ac44486695dbaf9bfb10b0ff946a"),
-    "windows": ("v1.12.35", "sherpa-onnx-v1.12.35-win-x64-shared-MD-Release-no-tts-lib.tar.bz2",
-                "f2cfe16c35584d4ee122a48ffea260aa7143392259e919a30229db9a3b71c2ad"),
+    "windows": ("v1.12.35", "sherpa-onnx-v1.12.35-win-x64-shared-MT-Release-no-tts-lib.tar.bz2",
+                "2d94498937a7764551f8a8e40c2a4525c1df9219da3000bbc3f3ed6a213126dd"),
     "android": ("v2.0.4", "sherpa-onnx-2.0.4.aar",
                 "1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc"),
 }

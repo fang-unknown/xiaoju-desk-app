@@ -53,10 +53,19 @@ struct DesktopAccess: Equatable {
                   ping.app == "xiaoju-desk", ping.ok != false else { return .unavailable }
             if ping.auth_required == true && token.isEmpty { return .needsCode }
             try Task.checkCancellation()
-            let credential = ping.auth_required == false ? "" : token
+            // With no capability flag, try the legacy open endpoint before
+            // disclosing a stored code. Only a challenge warrants a retry.
+            var credential = ping.auth_required == true ? token : ""
             var request = URLRequest(url: checkURL, timeoutInterval: 3)
             if !credential.isEmpty { request.setValue(credential, forHTTPHeaderField: "X-XiaoJu-Token") }
-            let (data, result) = try await client.data(for: request)
+            var (data, result) = try await client.data(for: request)
+            if ping.auth_required == nil, !token.isEmpty,
+               (result as? HTTPURLResponse)?.statusCode == 401 {
+                try Task.checkCancellation()
+                credential = token
+                request.setValue(token, forHTTPHeaderField: "X-XiaoJu-Token")
+                (data, result) = try await client.data(for: request)
+            }
             switch (result as? HTTPURLResponse)?.statusCode {
             case 401, 403: return .needsCode
             case 429: return .throttled
