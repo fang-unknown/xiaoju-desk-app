@@ -20,6 +20,8 @@
 
 ## 下载与兼容性
 
+[查看 v0.1.3 候选版更新说明与升级注意事项](docs/RELEASE_NOTES.md)
+
 进入 [GitHub Releases](https://github.com/fang-unknown/xiaoju-desk-app/releases/latest)，展开 **Assets**，按文件名末尾选择。普通安装请选择安装包，跳过 `Source code`。下表区分已发布的 v0.1.2 与本仓库准备中的 v0.1.3，实际可下载文件以发布页为准。
 
 | 设备 | 选择哪个文件 | v0.1.2 供应情况 |

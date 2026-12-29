@@ -1663,7 +1663,7 @@
         shouldContinueFollowup = false;
         const cleanQuery = rawQuery.replace(/的(歌|歌曲)$/, '').replace(/的/g, ' ').trim() || rawQuery;
         const res = window.XiaoJuBridge.playSong(cleanQuery);
-        if (res?.ok) return `好的，为你播放 ${cleanQuery}。`;
+        if (res?.ok) return `已向播放器发送点歌请求，${cleanQuery}。`;
         return res?.error || `没能启动播放器播放 ${cleanQuery}。`;
       }
     }
@@ -2571,7 +2571,7 @@
     setChecked('xj-chk-auto-night', !!cfg.autoNightClock);
     setChecked('xj-chk-pixel-shift', cfg.pixelShift !== false);
     setChecked('xj-chk-night-dim', cfg.nightDim !== false);
-    setChecked('xj-chk-ambient', !!cfg.ambientOn);
+    setChecked('xj-chk-ambient', !!cfg.ambientOn && hasMicPermission());
     setChecked('xj-chk-hydrate', cfg.hydrateOn !== false);
 
     const selHydrate = document.getElementById('xj-hydrate-mins');
@@ -2671,7 +2671,8 @@
     const mediaCard = document.getElementById('xj-media-perm-card');
     const mediaBtn = document.getElementById('xj-btn-media-perm');
     if (mediaCard && mediaBtn) {
-      mediaCard.style.display = isNative ? 'block' : 'none';
+      const localMusic = isStandalone() && typeof window.XiaoJuNative?.getInstalledMusicApps === 'function';
+      mediaCard.style.display = localMusic ? 'block' : 'none';
       const granted = Boolean(window.XiaoJuBridge?.hasNotificationAccess?.());
       mediaBtn.textContent = granted ? '已授权读取本机音乐' : '去授权读取手机正在播放的音乐';
       mediaBtn.classList.toggle('active', !granted);
@@ -2685,19 +2686,17 @@
       }
 
       const musicSel = document.getElementById('xj-music-app');
-      if (isNative && musicSel) {
+      if (localMusic && musicSel) {
         const apps = window.XiaoJuBridge?.getInstalledMusicApps?.() || [];
         const preferred = window.XiaoJuBridge?.getPreferredMusicApp?.() || '';
         const sig = apps.map((a) => `${a.pkg}:${a.label}`).join('|');
         if (musicSel.dataset.sig !== sig) {
           musicSel.dataset.sig = sig;
           musicSel.innerHTML = '';
-          const autoOpt = document.createElement('option');
-          autoOpt.value = '';
-          autoOpt.textContent = apps.length > 0
-            ? `自动（跟随最近播放 · 检测到 ${apps.length} 个播放器）`
-            : '自动（未检测到常见音乐播放器）';
-          musicSel.appendChild(autoOpt);
+          musicSel.closest('.xj-row').style.display = apps.length ? '' : 'none';
+          if (apps.length > 1) {
+            musicSel.appendChild(new Option('自动（跟随最近播放）', ''));
+          }
           apps.forEach((a) => {
             const opt = document.createElement('option');
             opt.value = a.pkg;
@@ -2705,7 +2704,9 @@
             musicSel.appendChild(opt);
           });
         }
-        musicSel.value = Array.from(musicSel.options).some((o) => o.value === preferred) ? preferred : '';
+        musicSel.value = apps.length === 1 ? apps[0].pkg
+          : apps.some((app) => app.pkg === preferred) ? preferred : '';
+        musicSel.disabled = apps.length < 2;
       }
     }
 
@@ -3097,7 +3098,7 @@
                 <div class="xj-card-head"><span class="xj-card-title">本机音乐自动联动</span></div>
                 <button id="xj-btn-media-perm" class="xj-chip active" type="button" style="width:100%;">去授权读取手机正在播放的音乐</button>
                 <div class="xj-row" style="margin-top:10px;">
-                  <span class="xj-hint" style="white-space:nowrap;">默认播放器</span>
+                  <span class="xj-hint" style="white-space:nowrap;">点歌播放器</span>
                   <select id="xj-music-app" class="xj-sel">
                     <option value="">自动（跟随最近播放）</option>
                   </select>
@@ -4033,6 +4034,7 @@
     sheetEl.querySelectorAll('select.xj-sel-enhanced').forEach((sel) => {
       const btn = sel._xjCustomBtn;
       if (!btn) return;
+      btn.disabled = sel.disabled;
       const opt = sel.options[sel.selectedIndex];
       const lbl = btn.querySelector('.xj-select-btn-label');
       if (lbl) lbl.textContent = opt ? opt.textContent : '';
@@ -4372,6 +4374,11 @@
   });
 
   window.onXiaoJuAppResume = function () {
+    // Native capture is released on pause. Only resume a previously enabled
+    // standalone visualizer, never a denied request or a paired session.
+    if (isStandalone() && cfg.ambientOn && hasMicPermission()) {
+      window.XiaoJuBridge?.startAmbientFft?.();
+    }
     syncSheetControls();
     pollPhoneTelemetry();
   };

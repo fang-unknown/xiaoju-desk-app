@@ -117,9 +117,37 @@ class StandaloneVoiceEngine(
     private fun asrModelFile(): File = File(asrDir(), "model.int8.onnx")
     private fun asrTokensFile(): File = File(asrDir(), "tokens.txt")
 
-    fun isOfflineAsrInstalled(): Boolean =
-        asrModelFile().isFile && asrModelFile().length() > 50_000_000L &&
-            asrTokensFile().isFile && asrTokensFile().length() > 1024L
+    private fun completeAsr(dir: File): Boolean {
+        val model = File(dir, "model.int8.onnx")
+        val tokens = File(dir, "tokens.txt")
+        return model.isFile && model.length() > 50_000_000L &&
+            tokens.isFile && tokens.length() > 1024L
+    }
+
+    private fun previousAsr() = File(context.filesDir, "asr-sense-voice.previous")
+
+    private fun restoreAsrIfInterrupted(): Boolean =
+        asrDir().exists() || !previousAsr().exists() || previousAsr().renameTo(asrDir())
+
+    fun isOfflineAsrInstalled(): Boolean = synchronized(offlineAsrLock) {
+        restoreAsrIfInterrupted() && completeAsr(asrDir())
+    }
+
+    private fun installAsr(stage: File) = synchronized(offlineAsrLock) {
+        check(completeAsr(stage)) { "模型文件缺失或不完整" }
+        check(restoreAsrIfInterrupted()) { "无法恢复旧语音模型" }
+        val dir = asrDir()
+        val old = previousAsr()
+        check(!old.exists() || old.deleteRecursively()) { "无法清理旧语音模型" }
+        check(!dir.exists() || dir.renameTo(old)) { "无法备份语音模型" }
+        if (!stage.renameTo(dir)) {
+            restoreAsrIfInterrupted()
+            error("保存语音模型失败")
+        }
+        runCatching { offlineRecognizer?.release() }
+        offlineRecognizer = null
+        old.deleteRecursively()
+    }
 
     fun getOfflineAsrStatusJson(): String {
         val obj = JSONObject()
@@ -146,9 +174,6 @@ class StandaloneVoiceEngine(
 
         Thread({
             try {
-                val dir = asrDir()
-                if (!dir.exists()) dir.mkdirs()
-
                 val baseClean = desktopBaseUrl.trim().trimEnd('/')
                 val sources = mutableListOf<Pair<String, String>>()
                 if (baseClean.isNotEmpty()) {
@@ -172,16 +197,22 @@ class StandaloneVoiceEngine(
                 var lastErr: Exception? = null
                 var ok = false
                 for ((tokUrl, modUrl) in sources) {
+                    val stage = File(context.filesDir, "asr-sense-voice.pending")
                     try {
+                        check(!stage.exists() || stage.deleteRecursively()) { "无法清理下载目录" }
+                        check(stage.mkdir()) { "无法创建下载目录" }
                         Log.i(TAG, "Downloading offline ASR from $modUrl")
-                        val hdrToken = if (baseClean.isNotEmpty() && tokUrl.startsWith(baseClean)) lanToken else ""
-                        downloadFile(tokUrl, asrTokensFile(), 0, 5, hdrToken)
-                        downloadFile(modUrl, asrModelFile(), 5, 100, hdrToken)
+                        val hdrToken = if (baseClean.isNotEmpty() && tokUrl == "$baseClean/api/voice/asr_file/tokens.txt") lanToken else ""
+                        downloadFile(tokUrl, File(stage, "tokens.txt"), 0, 5, hdrToken)
+                        downloadFile(modUrl, File(stage, "model.int8.onnx"), 5, 100, hdrToken)
+                        installAsr(stage)
                         ok = true
                         break
                     } catch (e: Exception) {
                         Log.w(TAG, "Source failed ($modUrl): ${e.message}")
                         lastErr = e
+                    } finally {
+                        stage.deleteRecursively()
                     }
                 }
                 if (!ok) {
@@ -241,8 +272,9 @@ class StandaloneVoiceEngine(
     }
 
     fun deleteOfflineAsrModel(): Boolean {
-        if (downloadingAsr.get()) return false
         synchronized(offlineAsrLock) {
+            if (downloadingAsr.get()) return false
+            if (!restoreAsrIfInterrupted()) return false
             try {
                 offlineRecognizer?.release()
             } catch (_: Exception) {

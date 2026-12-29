@@ -277,7 +277,9 @@ class MainActivity : AppCompatActivity() {
             activity = this,
             modeProvider = { currentMode },
             desktopUrlProvider = { desktopBaseUrl },
-            onStartAmbientFft = { ambientMeter.start() },
+            onStartAmbientFft = {
+                resumedForAudio && currentMode == "standalone" && hasAudioPermission() && ambientMeter.start()
+            },
             onStopAmbientFft = { ambientMeter.stop() },
             onStartMicStream = { canStreamMic() && micStreamer.start() },
             onStopMicStream = { micStreamer.stop() },

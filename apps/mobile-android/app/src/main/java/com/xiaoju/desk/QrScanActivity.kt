@@ -17,9 +17,11 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.Surface
@@ -184,7 +186,10 @@ class QrScanActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            if (requestedCamera) return
+            if (requestedCamera) {
+                showCameraRetry()
+                return
+            }
             requestedCamera = true
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
         } else {
@@ -202,12 +207,31 @@ class QrScanActivity : AppCompatActivity() {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) attachSurfaceAndStart()
             } else {
-                hintText.text = "需要相机权限才能扫码"
+                showCameraRetry()
+            }
+        }
+    }
+
+    private fun showCameraRetry() {
+        val retry = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+        hintText.text = if (retry) "需要相机权限才能扫码 · 点此重试" else "需要相机权限才能扫码 · 点此打开设置"
+        hintText.setOnClickListener {
+            if (retry) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+            } else {
+                try {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    hintText.text = "请在系统设置中允许小橘使用相机"
+                }
             }
         }
     }
 
     private fun attachSurfaceAndStart() {
+        hintText.setOnClickListener(null)
+        hintText.isClickable = false
+        hintText.text = "对准电脑端二维码自动配对"
         if (textureView.isAvailable) {
             openCamera()
         } else {

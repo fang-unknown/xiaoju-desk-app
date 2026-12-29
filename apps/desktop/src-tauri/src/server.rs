@@ -1957,18 +1957,10 @@ async fn get_voice_asr_file(Path(name): Path<String>) -> impl IntoResponse {
     if name != "tokens.txt" && name != "model.int8.onnx" {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let root = crate::voice::model_manager::models_root_dir().join("asr-sense-voice-int8");
-    let direct = root.join(&name);
-    let nested = root
-        .join("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
-        .join(&name);
-    let target = if direct.is_file() {
-        direct
-    } else if nested.is_file() {
-        nested
-    } else {
+    let Some(dir) = crate::voice::model_manager::installed_dir("asr-sense-voice-int8") else {
         return (StatusCode::NOT_FOUND, "model file not installed on desktop").into_response();
     };
+    let target = dir.join(name);
     let Ok(file) = tokio::fs::File::open(&target).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "open failed").into_response();
     };

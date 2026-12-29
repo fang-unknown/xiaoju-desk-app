@@ -11,7 +11,7 @@ mod imp {
     use std::time::Duration;
 
     use crate::state::{now_secs, AppState};
-    use crate::voice::model_manager::{are_core_models_ready, models_root_dir};
+    use crate::voice::model_manager::{are_core_models_ready, installed_dir};
 
     const SAMPLE_RATE: usize = 16000;
     const CHUNK_SAMPLES: usize = 1600; // 100ms @ 16kHz
@@ -557,43 +557,6 @@ mod imp {
         lines
     }
 
-    fn find_model_file(dir: &Path, predicates: &[&dyn Fn(&str) -> bool]) -> Option<PathBuf> {
-        if !dir.is_dir() {
-            return None;
-        }
-        let mut dirs_to_scan = vec![dir.to_path_buf()];
-        if let Ok(rd) = fs::read_dir(dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    dirs_to_scan.push(p);
-                }
-            }
-        }
-        for pred in predicates {
-            for d in &dirs_to_scan {
-                if let Ok(rd) = fs::read_dir(d) {
-                    let mut matches: Vec<PathBuf> = rd
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.is_file()
-                                && p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .map(|s| pred(s))
-                                    .unwrap_or(false)
-                        })
-                        .collect();
-                    matches.sort();
-                    if let Some(first) = matches.into_iter().next() {
-                        return Some(first);
-                    }
-                }
-            }
-        }
-        None
-    }
-
     fn chunk_rms(samples: &[f32]) -> f32 {
         if samples.is_empty() {
             return 0.0;
@@ -1116,57 +1079,28 @@ mod imp {
             cfg.wake_word.trim().to_string()
         };
         let followup_sec = cfg.followup_window_sec.clamp(3, 15) as f32;
-        let models_dir = models_root_dir();
 
         std::thread::spawn(move || {
-            let kws_dir = models_dir.join("kws-wenetspeech-3.3m");
-            let asr_dir = models_dir.join("asr-sense-voice-int8");
-
-            let kws_tokens = find_model_file(&kws_dir, &[&|n| n == "tokens.txt"]);
-            let kws_encoder = find_model_file(
-                &kws_dir,
-                &[
-                    &|n| n.starts_with("encoder") && n.ends_with(".int8.onnx"),
-                    &|n| n.starts_with("encoder") && n.ends_with(".onnx"),
-                ],
-            );
-            let kws_decoder = find_model_file(
-                &kws_dir,
-                &[
-                    &|n| n.starts_with("decoder") && n.ends_with(".int8.onnx"),
-                    &|n| n.starts_with("decoder") && n.ends_with(".onnx"),
-                ],
-            );
-            let kws_joiner = find_model_file(
-                &kws_dir,
-                &[
-                    &|n| n.starts_with("joiner") && n.ends_with(".int8.onnx"),
-                    &|n| n.starts_with("joiner") && n.ends_with(".onnx"),
-                ],
-            );
-
-            let (Some(kws_tokens), Some(kws_encoder), Some(kws_decoder), Some(kws_joiner)) =
-                (kws_tokens, kws_encoder, kws_decoder, kws_joiner)
-            else {
+            let Some(kws_dir) = installed_dir("kws-wenetspeech-3.3m") else {
                 log_line("KWS model files incomplete");
                 set_phase(&state, "error", "", Some("唤醒词模型未就绪"));
                 return;
             };
 
+            let kws_tokens = kws_dir.join("tokens.txt");
+            let Some([kws_encoder, kws_decoder, kws_joiner]) =
+                crate::voice::model_manager::kws_weights(&kws_dir)
+            else {
+                set_phase(&state, "error", "", Some("唤醒词模型未就绪"));
+                return;
+            };
             let asr_files = if online_asr.is_none() {
-                let asr_tokens = find_model_file(&asr_dir, &[&|n| n == "tokens.txt"]);
-                let asr_model = find_model_file(
-                    &asr_dir,
-                    &[&|n| n == "model.int8.onnx", &|n| n == "model.onnx"],
-                );
-                match (asr_tokens, asr_model) {
-                    (Some(t), Some(m)) => Some((t, m)),
-                    _ => {
-                        log_line("Offline ASR model files incomplete");
-                        set_phase(&state, "error", "", Some("请先下载离线语音包或切换在线识别"));
-                        return;
-                    }
-                }
+                let Some((model, tokens)) = crate::voice::asr::find_sense_voice_model_files() else {
+                    log_line("Offline ASR model files incomplete");
+                    set_phase(&state, "error", "", Some("请先下载离线语音包或切换在线识别"));
+                    return;
+                };
+                Some((tokens, model))
             } else {
                 None
             };
@@ -1221,10 +1155,8 @@ mod imp {
             let mut asr_preload: Option<std::thread::JoinHandle<Option<SendAsrHandle>>> = None;
             const ASR_IDLE_UNLOAD_SECS: u64 = 300;
 
-            let vad_dir = models_dir.join("vad-silero");
-            let vad_handle = if let Some(vad_model) =
-                find_model_file(&vad_dir, &[&|n| n == "silero_vad.onnx", &|n| n.ends_with(".onnx")])
-            {
+            let vad_handle = if let Some(dir) = installed_dir("vad-silero") {
+                let vad_model = dir.join("silero_vad.onnx");
                 let c_vad = CString::new(vad_model.to_string_lossy().as_ref()).unwrap();
                 let h = unsafe { xj_vad_create(c_vad.as_ptr(), 0.35, 1) };
                 if h.is_null() {

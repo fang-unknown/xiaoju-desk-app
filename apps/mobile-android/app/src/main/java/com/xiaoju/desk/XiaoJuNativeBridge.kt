@@ -607,43 +607,38 @@ class XiaoJuNativeBridge(
         }
     }
 
+    private val youtubeClients = setOf("com.metrolist.music", "com.zionhuang.music", "com.google.android.apps.youtube.music")
+
+    // A launcher icon or a recent media session alone does not imply song search support.
+    private fun songTargets(): Map<String, String> {
+        val pm = activity.packageManager
+        val found = linkedMapOf<String, String>()
+        fun add(pkg: String, intent: Intent) {
+            if (pkg.isBlank() || pkg == activity.packageName || pkg in found) return
+            try {
+                val target = intent.setPackage(pkg).resolveActivityInfo(pm, 0) ?: return
+                if (target.packageName != pkg || !target.exported || !target.enabled) return
+                found[pkg] = pm.getApplicationLabel(target.applicationInfo).toString().ifBlank { pkg }
+            } catch (_: android.content.ActivityNotFoundException) {
+                // The app may have been removed between discovery and resolution.
+            } catch (_: SecurityException) {
+                // Restricted work profiles may not expose their apps.
+            }
+        }
+        for (pkg in youtubeClients) {
+            add(pkg, Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/watch?v=")))
+        }
+        add("com.netease.cloudmusic", Intent(Intent.ACTION_VIEW, Uri.parse("orpheus://song/")))
+        val search = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+        for (result in pm.queryIntentActivities(search, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)) {
+            add(result.activityInfo.packageName, Intent(search))
+        }
+        return found
+    }
+
     @JavascriptInterface
     fun getInstalledMusicApps(): String {
-        val pm = activity.packageManager
-        val found = LinkedHashMap<String, String>()
-        fun addIfInstalled(pkg: String) {
-            val clean = pkg.trim()
-            if (clean.isEmpty() || clean == activity.packageName || found.containsKey(clean)) return
-            try {
-                if (pm.getLaunchIntentForPackage(clean) == null) return
-                val appInfo = pm.getApplicationInfo(clean, 0)
-                val label = pm.getApplicationLabel(appInfo)?.toString()?.trim().orEmpty().ifEmpty { clean }
-                found[clean] = label
-            } catch (_: Exception) {
-            }
-        }
-
-        // 1. Saved preferred & last-used apps first
-        addIfInstalled(getSavedPreferredMusicPkg())
-        addIfInstalled(getSavedLastMusicPkg())
-        // 2. Curated popular music players (Metrolist, NetEase, QQ Music, Spotify, etc.)
-        for (pkg in knownMusicPackages) addIfInstalled(pkg)
-        // 3. Dynamically query any other installed apps declaring CATEGORY_APP_MUSIC or MEDIA_PLAY_FROM_SEARCH
-        val discoveryIntents = listOf(
-            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_MUSIC),
-            Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH),
-        )
-        for (intent in discoveryIntents) {
-            try {
-                val list = pm.queryIntentActivities(intent, 0)
-                for (ri in list) {
-                    val pkg = ri.activityInfo?.packageName.orEmpty()
-                    addIfInstalled(pkg)
-                }
-            } catch (_: Exception) {
-            }
-        }
-
+        val found = songTargets()
         val arr = org.json.JSONArray()
         for ((pkg, label) in found) {
             arr.put(JSONObject().put("pkg", pkg).put("label", label))
@@ -802,14 +797,6 @@ class XiaoJuNativeBridge(
         .followRedirects(true)
         .build()
 
-    private fun isPackageInstalled(pkg: String): Boolean {
-        return try {
-            activity.packageManager.getLaunchIntentForPackage(pkg) != null
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     private fun searchYouTubeMusicVideoId(query: String): String? {
         // 1. Try YouTube Music InnerTube search API (returns clean song videoId first)
         try {
@@ -886,150 +873,45 @@ class XiaoJuNativeBridge(
         }
     }
 
-    private fun openNetEaseSong(query: String): Boolean {
-        val pkg = "com.netease.cloudmusic"
-        if (!isPackageInstalled(pkg)) return false
-        val songId = searchNetEaseSongId(query)
-        val uris = ArrayList<String>()
-        if (songId != null) {
-            uris.add("orpheus://song/$songId")
-        }
-        val encoded = try { URLEncoder.encode(query, "UTF-8") } catch (_: Exception) { query }
-        uris.add("orpheus://search?keyword=$encoded")
-        for (u in uris) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(u)).apply {
-                    setPackage(pkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (intent.resolveActivity(activity.packageManager) != null) {
-                    activity.startActivity(intent)
-                    return true
-                }
-            } catch (_: Exception) {
-            }
-        }
-        return launchMusicPlayerInternal("netease")
-    }
-
     @JavascriptInterface
     fun playSong(query: String): String {
+        fun failure(message: String) = JSONObject().put("ok", false).put("error", message).toString()
         val q = query.trim()
-        if (q.isEmpty()) {
-            return JSONObject().put("ok", false).put("error", "请告诉我歌名或歌手").toString()
-        }
-        val preferredPkg = getSavedPreferredMusicPkg()
-        val savedPkg = preferredPkg.ifEmpty { getSavedLastMusicPkg() }
-        val ytClients = listOf("com.metrolist.music", "com.zionhuang.music", "com.google.android.apps.youtube.music")
+        if (q.isEmpty()) return failure("请告诉我歌名或歌手")
+        if (modeProvider() != "standalone") return failure("已连接电脑，请使用桌面端点歌")
+        val targets = songTargets()
+        val pkg = getSavedPreferredMusicPkg().takeIf { it in targets }
+            ?: getSavedLastMusicPkg().takeIf { it in targets }
+            ?: targets.keys.firstOrNull()
+            ?: return failure("未找到支持语音点歌的音乐播放器")
 
-        // 0. If user explicitly chose NetEase Cloud Music, open directly in NetEase (never hijack to Metrolist)
-        if (preferredPkg == "com.netease.cloudmusic") {
-            if (openNetEaseSong(q)) {
-                scheduleReturnToXiaoJu()
-                return JSONObject().put("ok", true).put("player", preferredPkg).put("query", q).toString()
+        fun launch(intent: Intent): Boolean {
+            intent.setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // A network lookup may have finished after the phone reconnected.
+            if (modeProvider() != "standalone") return false
+            return try {
+                if (intent.resolveActivity(activity.packageManager) == null) return false
+                activity.startActivity(intent)
+                true
+            } catch (_: android.content.ActivityNotFoundException) {
+                false
+            } catch (_: SecurityException) {
+                false
             }
         }
-
-        val preferredYtPkg = when {
-            savedPkg in ytClients && isPackageInstalled(savedPkg) -> savedPkg
-            savedPkg.isEmpty() -> ytClients.firstOrNull { isPackageInstalled(it) }
+        val uri = when (pkg) {
+            "com.netease.cloudmusic" -> searchNetEaseSongId(q)?.let { "orpheus://song/$it" }
+            in youtubeClients -> searchYouTubeMusicVideoId(q)?.let { "https://music.youtube.com/watch?v=$it&list=RDAMVM$it" }
             else -> null
         }
-
-        // 1. If Metrolist / InnerTune / YouTube Music is preferred (or auto-selected), deep-link with Radio queue (&list=RDAMVM<id>)
-        if (preferredYtPkg != null) {
-            val videoId = searchYouTubeMusicVideoId(q)
-            if (!videoId.isNullOrEmpty()) {
-                try {
-                    val uri = Uri.parse("https://music.youtube.com/watch?v=$videoId&list=RDAMVM$videoId")
-                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                        setPackage(preferredYtPkg)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    activity.startActivity(intent)
-                    scheduleReturnToXiaoJu()
-                    return JSONObject()
-                        .put("ok", true)
-                        .put("player", preferredYtPkg)
-                        .put("query", q)
-                        .put("videoId", videoId)
-                        .toString()
-                } catch (_: Exception) {
-                }
-            }
-        }
-
-        // 2. Standard Android MEDIA_PLAY_FROM_SEARCH (targeted to user's preferred player first)
-        try {
-            val pm = activity.packageManager
-            val baseIntent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+        val opened = uri != null && launch(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
+        if (!opened && !launch(Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                 putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
                 putExtra(SearchManager.QUERY, q)
                 putExtra(MediaStore.EXTRA_MEDIA_TITLE, q)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (savedPkg.isNotEmpty()) {
-                val targeted = Intent(baseIntent).setPackage(savedPkg)
-                if (targeted.resolveActivity(pm) != null) {
-                    activity.startActivity(targeted)
-                    scheduleReturnToXiaoJu()
-                    return JSONObject().put("ok", true).put("player", savedPkg).put("query", q).toString()
-                }
-            }
-            if (preferredPkg.isEmpty() && baseIntent.resolveActivity(pm) != null) {
-                activity.startActivity(baseIntent)
-                scheduleReturnToXiaoJu()
-                return JSONObject().put("ok", true).put("player", "system").put("query", q).toString()
-            }
-        } catch (_: Exception) {
-        }
-
-        // 3. If user explicitly selected a specific player (e.g. QQ Music / MusicFree / etc.), launch that player instead of hijacking to another app
-        if (preferredPkg.isNotEmpty() && isPackageInstalled(preferredPkg)) {
-            if (preferredPkg in ytClients) {
-                val encoded = try { URLEncoder.encode(q, "UTF-8") } catch (_: Exception) { q }
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=$encoded")).apply {
-                        setPackage(preferredPkg)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    activity.startActivity(intent)
-                    return JSONObject().put("ok", true).put("player", preferredPkg).put("query", q).toString()
-                } catch (_: Exception) {
-                }
-            }
-            try {
-                val launch = activity.packageManager.getLaunchIntentForPackage(preferredPkg)
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    activity.startActivity(launch)
-                    return JSONObject().put("ok", true).put("player", preferredPkg).put("query", q).toString()
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        // 4. Auto-mode fallback: NetEase or any installed YouTube Music client
-        if (savedPkg == "com.netease.cloudmusic" && openNetEaseSong(q)) {
-            scheduleReturnToXiaoJu()
-            return JSONObject().put("ok", true).put("player", savedPkg).put("query", q).toString()
-        }
-        val anyYtPkg = ytClients.firstOrNull { isPackageInstalled(it) }
-        if (anyYtPkg != null) {
-            val encoded = try { URLEncoder.encode(q, "UTF-8") } catch (_: Exception) { q }
-            val fallbackUrl = "https://music.youtube.com/search?q=$encoded"
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)).apply {
-                    setPackage(anyYtPkg)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(intent)
-                return JSONObject().put("ok", true).put("player", anyYtPkg).put("query", q).toString()
-            } catch (_: Exception) {
-            }
-        }
-
-        return JSONObject().put("ok", false).put("error", "未找到支持语音点歌的音乐播放器").toString()
+            })) return failure("未能向播放器发送点歌请求")
+        scheduleReturnToXiaoJu()
+        return JSONObject().put("ok", true).put("player", pkg).put("query", q).toString()
     }
 
     @JavascriptInterface

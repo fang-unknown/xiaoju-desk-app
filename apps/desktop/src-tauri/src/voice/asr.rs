@@ -1,36 +1,14 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
 use crate::state::{now_secs, AppState};
-use crate::voice::model_manager::models_root_dir;
-
-fn find_file_recursive_1(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for ent in entries.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                let nested = p.join(name);
-                if nested.is_file() {
-                    return Some(nested);
-                }
-            }
-        }
-    }
-    None
-}
 
 pub fn find_sense_voice_model_files() -> Option<(PathBuf, PathBuf)> {
-    let base = models_root_dir().join("asr-sense-voice-int8");
-    let model = find_file_recursive_1(&base, "model.int8.onnx")?;
-    let tokens = find_file_recursive_1(&base, "tokens.txt")?;
-    Some((model, tokens))
+    let base = super::model_manager::installed_dir("asr-sense-voice-int8")?;
+    Some((base.join("model.int8.onnx"), base.join("tokens.txt")))
 }
 
 pub fn find_sherpa_cli() -> Option<PathBuf> {
