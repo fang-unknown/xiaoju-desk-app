@@ -12,7 +12,6 @@ import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
-import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -515,28 +514,19 @@ class StandaloneVoiceEngine(
     private fun acquireListeningAudioFocus() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    .setAcceptsDelayedFocusGain(false)
-                    .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener(audioFocusListener)
-                    .build()
-                audioFocusReq = req
-                am.requestAudioFocus(req)
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(
-                    audioFocusListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE,
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
                 )
-            }
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+            audioFocusReq = req
+            am.requestAudioFocus(req)
         } catch (e: Exception) {
             Log.w(TAG, "acquireListeningAudioFocus failed: ${e.message}")
         }
@@ -545,13 +535,8 @@ class StandaloneVoiceEngine(
     private fun releaseListeningAudioFocus() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusReq?.let { am.abandonAudioFocusRequest(it) }
-                audioFocusReq = null
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(audioFocusListener)
-            }
+            audioFocusReq?.let { am.abandonAudioFocusRequest(it) }
+            audioFocusReq = null
         } catch (e: Exception) {
             Log.w(TAG, "releaseListeningAudioFocus failed: ${e.message}")
         }
@@ -592,6 +577,10 @@ class StandaloneVoiceEngine(
     }
 
     private fun createAudioRecordWithAec(minBuf: Int): AudioRecord? {
+        // Model loading can outlast a one-time microphone permission.
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return null
         // Prefer VOICE_RECOGNITION for full far-field ASR mic gain (VOICE_COMMUNICATION attenuates far-field on many Qualcomm/Flyme ROMs)
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -611,6 +600,9 @@ class StandaloneVoiceEngine(
                     return rec
                 }
                 rec.release()
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Microphone permission revoked", e)
+                return null
             } catch (e: Exception) {
                 Log.w(TAG, "AudioRecord init failed for source=$src: ${e.message}")
             }
@@ -661,7 +653,7 @@ class StandaloneVoiceEngine(
 
         val recorder = createAudioRecordWithAec(minBuf)
         if (recorder == null) {
-            Log.e(TAG, "AudioRecord init failed on all sources")
+            if (isSessionActive(gen)) onPhase("error", "无法使用麦克风，请检查录音权限和设备占用情况")
             try { kwsStream?.release() } catch (_: Exception) {}
             try { spotter?.release() } catch (_: Exception) {}
             if (sessionGen.get() == gen) running.set(false)
@@ -678,7 +670,11 @@ class StandaloneVoiceEngine(
 
             while (isSessionActive(gen)) {
                 val read = recorder.read(pcmBuf, 0, pcmBuf.size)
-                if (read <= 0) continue
+                if (read < 0) {
+                    if (isSessionActive(gen)) onPhase("error", "麦克风已断开，请检查录音权限和设备")
+                    break
+                }
+                if (read == 0) continue
 
                 var sumSq = 0.0
                 for (i in 0 until read) {
@@ -807,20 +803,20 @@ class StandaloneVoiceEngine(
                     if (isSessionActive(gen)) {
                         pendingTranscript?.let { onTranscript(it) }
                     }
+                    if (!wakeEnabled) break // One-shot listening must release the microphone.
                     if (spotter != null && kwsStream != null) {
                         spotter.reset(kwsStream)
                     }
                 }
             }
+        } catch (e: SecurityException) {
+            if (isSessionActive(gen)) onPhase("error", "请允许使用麦克风")
         } catch (e: Exception) {
             Log.e(TAG, "Voice loop error", e)
         } finally {
             releaseListeningAudioFocus()
-            try {
-                recorder.stop()
-                recorder.release()
-            } catch (_: Exception) {
-            }
+            try { recorder.stop() } catch (_: IllegalStateException) {}
+            recorder.release()
             try {
                 kwsStream?.release()
                 spotter?.release()

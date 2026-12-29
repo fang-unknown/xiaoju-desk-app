@@ -413,7 +413,7 @@ pub fn spawn_busy_watcher(state: AppState) {
             Some(h) => h,
             None => return,
         };
-        let mut specs: Vec<(&str, PathBuf, Vec<&str>, usize)> = vec![
+        let specs: Vec<(&str, PathBuf, Vec<&str>, usize)> = vec![
             ("codex", home.join(".codex").join("sessions"), vec![".jsonl"], 5),
             ("claude", home.join(".claude").join("projects"), vec![".jsonl"], 5),
             (
@@ -423,17 +423,17 @@ pub fn spawn_busy_watcher(state: AppState) {
                 5,
             ),
             ("gemini", home.join(".gemini").join("tmp"), vec![".json"], 4),
+            #[cfg(target_os = "macos")]
+            (
+                "gemini",
+                home.join("Library")
+                    .join("Caches")
+                    .join("com.google.GeminiMacOS")
+                    .join("Gemini"),
+                vec!["store-wal", ".store"],
+                3,
+            ),
         ];
-        #[cfg(target_os = "macos")]
-        specs.push((
-            "gemini",
-            home.join("Library")
-                .join("Caches")
-                .join("com.google.GeminiMacOS")
-                .join("Gemini"),
-            vec!["store-wal", ".store"],
-            3,
-        ));
 
         let mut offsets: HashMap<PathBuf, u64> = HashMap::new();
         let mut last_seen_mtime: HashMap<String, f64> = HashMap::new();

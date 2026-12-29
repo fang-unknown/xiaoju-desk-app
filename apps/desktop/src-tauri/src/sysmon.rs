@@ -7,6 +7,7 @@ use xiaoju_core::{CampNodeConfig, PeripheralEvent, PowerNetState};
 use crate::state::AppState;
 
 /// Parse `netstat -ibn` output on macOS and sum `(rx_bytes, tx_bytes)` across physical `en*` `<Link#...>` rows.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_netstat_bytes(raw: &str) -> (u64, u64) {
     let mut rx_total: u64 = 0;
     let mut tx_total: u64 = 0;
@@ -38,6 +39,7 @@ pub fn parse_macos_netstat_bytes(raw: &str) -> (u64, u64) {
 }
 
 /// Parse `pmset -g batt` output on macOS into `(has_battery, battery_pct, charging, plugged_in)`.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_pmset_batt(raw: &str) -> (bool, u8, bool, bool) {
     let low = raw.to_lowercase();
     let plugged_in = low.contains("'ac power'");
@@ -60,6 +62,7 @@ pub fn parse_macos_pmset_batt(raw: &str) -> (bool, u8, bool, bool) {
 }
 
 /// Parse `H:MM remaining` from `pmset -g batt` output into total remaining minutes.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_pmset_rem_min(raw: &str) -> Option<u32> {
     for line in raw.lines() {
         if !line.contains("InternalBattery") {
@@ -607,6 +610,7 @@ pub fn classify_peripheral_name(name: &str, minor_type: &str) -> Option<&'static
 }
 
 /// Parse `system_profiler SPBluetoothDataType -json` output into connected headphone/gamepad events.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_bt_profiler_json(raw: &str) -> Vec<PeripheralEvent> {
     let Ok(root) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();

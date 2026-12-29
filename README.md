@@ -1,102 +1,75 @@
-# XiaoJu Desk
+# XiaoJu Desk · 小橘
 
-将闲置旧手机（Android / iPhone / iPad）或电脑副屏变成 **AI Agent 桌面实体控制台 + 离线语音伴侣 + 音乐律动终端**。
+**让闲置手机变成陪你写代码的 AI 桌宠。** Agent 工作时，小橘戴上眼镜。需要你确认时，伸手点一下副屏。下班放首歌，它戴上耳机陪你听。
 
-![XiaoJu Desk 界面总览](./docs/ui-overview.jpg)
+[**下载最新版**](https://github.com/fang-unknown/xiaoju-desk-app/releases/latest) · [快速上手](#快速上手) · [故障排查](docs/TROUBLESHOOTING.md) · [English](README.en.md) · [源码公开，非商业许可](LICENSE)
 
-## 使用方式
+> **Intel Mac 用户请注意**　[公开版 v0.1.2](https://github.com/fang-unknown/xiaoju-desk-app/releases/tag/v0.1.2) 缺少 Intel 安装包。旧更新器可能选错架构，请保留现有安装，等发布页提供 `_x64.dmg` 后手动下载。不要安装 `_aarch64.dmg`。
 
-- **桌面合体模式（推荐：电脑端 + 手机/平板副屏）**：
-  - **电脑端 + 安卓 App（完全体）**：同 Wi-Fi 下 mDNS 自动发现秒连，旧手机瞬间变身电脑的 AI Agent 实体控制台（活跃状态、5H/7D 额度光环、触控震动审批、实时日志流）、听歌/看视频陪伴舞台，同时开放手机物理亮度、相机识物与无线拾音；电脑离线时手机无缝退回单机模式。
-  - **电脑端 + iPhone / iPad 扫码（免装手机 App）**：电脑端自带局域网副屏服务，iPhone / iPad 等设备用浏览器扫码添加到主屏幕（PWA）即可直接当副屏使用。
-- **单机伴侣模式（只装安卓 App）**：不需要电脑，旧安卓手机装上即变纯黑 OLED AI 桌宠、本地离线语音助手、环境音 FFT 律动台与本机听歌陪伴终端。
+## 快速上手
 
-## 核心功能
+**只有一台安卓手机？** 安装下方 APK，打开后留在「独立模式」，就能体验猫眼互动和番茄钟。无需电脑、编程工具或 API Key。
 
-1. **影音陪伴（听歌舞台 + 复古 CRT 小电视）**：
-   - 全自动接管 macOS（MediaRemote + CoreAudio）与 Windows（SMTC + WASAPI）主流播放器，听歌自动切到耳机律动舞台，原版封面、滚动歌词与实时 FFT 频谱随鼓点律动；
-   - 看视频自动切换为复古 CRT 显像管小电视陪看，主流平台自动换台，偶发信号起雪花时拍一下屏幕立刻恢复清晰；
-   - 适配 Apple Music / Spotify / 网易云 / QQ 音乐 / YouTube Music，以及 YouTube / B 站 / 抖音 / 爱奇艺 / 腾讯视频 / PotPlayer / VLC / mpv / IINA / QuickTime 等网页与本地播放器。
-2. **纯黑 OLED 桌宠与桌面陪伴感知**：
-   - 昼夜天气联动大眼桌宠营地，防烧屏漂移，戳眼睛、摸摸头有丰富互动反馈；
-   - 支持夜间自动切换床头时钟（复古黄铜指针 / 机械翻页两套表盘可选）；
-   - 写文档或看资料时自动戴上金丝圆框眼镜陪读，开语音会议自动亮起 `ON AIR` 勿扰灯箱；内置番茄钟、在座检测、久坐喝水提醒与离座护屏。
-3. **主机与 HomeLab 监控面板**：
-   - 开箱自带本机 CPU 负载、内存、磁盘与网络实时监控；
-   - 支持局域网服务状态巡检，并可接入多台电脑/服务器资源接口翻页查看，节点掉线或超时自动红眼报警。
-4. **Vibe Coding 专属 AI Agent 控制台 & 无线麦克风**：
-   - 同时盯着 **Claude Code / Codex / Antigravity / Gemini / Cursor** 等多个 AI Agent 的运行状态、实时日志流与 **5H / 7D 额度光环**，支持副屏触控震动审批、语音放行/拒绝与后台派活；
-   - **旧手机变电脑无线麦克风**：解决 Mac mini / 台式机没带麦克风的痛点，连上后旧手机即可作为电脑麦克风，配合输入法直接语音写代码。
-5. **纯 Rust 离线语音、睁眼识物 & 双向 MCP**：
-   - 内置 `sherpa-onnx` + SenseVoice 离线唤醒词与语音转写，按需下载模型；
-   - 大模型统一走 OpenAI 兼容协议，支持调用手机摄像头睁眼识物，并可通过双向 MCP 接入 Home Assistant 等外部服务，动动嘴就能控制家里智能家居。
+**想把手机当电脑副屏？**
 
-## 目录结构
+1. **电脑上打开小橘。** Mac 打开 DMG，将应用拖入「应用程序」。Windows 运行安装程序，或完整解压便携包后启动应用。
+2. **手机和电脑接入同一可信局域网。** 在电脑「总览」找到「连接副屏」。待发布的 v0.1.3 默认隐藏配对信息，等服务显示「运行中」后，点「连接副屏」或新手引导里的「查看二维码」。安卓 App 轻触屏幕，点右上角齿轮 →「总览 → 扫码配对」。iPhone、iPad 或其他手机可直接用系统相机扫码，在浏览器中打开。
+3. **先试一次互动。** 轻触手机上的猫眼。要看编程任务，在电脑「Agent 与 MCP → 本机编程工具接入」选择已安装的工具，再启动一个新任务。要听歌，直接在电脑用支持的播放器放首歌。
 
-```text
-xiaoju-desk-app/
-├── README.md
-├── docs/                       # 架构与各端设计文档
-├── crates/
-│   └── xiaoju-core/            # 桌面端共享 Rust 核心（配置 / 协议 / 共享模型）
-└── apps/
-    ├── oled-display/           # 共享纯黑 OLED Canvas 前端（手机 App / PWA / 桌面小窗共用）
-    ├── desktop/                # Tauri v2 (Rust) 桌面客户端（macOS / Windows）
-    ├── mobile-android/         # Android Kotlin 极薄原生壳
-    └── mobile-ios/             # iOS Swift 极薄原生壳
-```
+配对后如「连接副屏」仍展开，请将它收起。v0.1.2 未连接或断线时可能自动展开。录屏、截图前请遮住二维码、配对码和完整连接地址。[连不上或配对码泄露了？](docs/TROUBLESHOOTING.md#连接与配对)
 
-## 下载与安装
+## 下载与兼容性
 
-### 一键命令安装 / 升级（推荐，免浏览器隔离弹窗）
+进入 [GitHub Releases](https://github.com/fang-unknown/xiaoju-desk-app/releases/latest)，展开 **Assets**，按文件名末尾选择。普通安装请选择安装包，跳过 `Source code`。下表区分已发布的 v0.1.2 与本仓库准备中的 v0.1.3，实际可下载文件以发布页为准。
 
-- **macOS（自动识别 Apple Silicon / Intel）**：
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-macos.sh | bash
-  ```
-- **Windows（PowerShell）**：
-  ```powershell
-  irm https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-windows.ps1 | iex
-  ```
-- **Windows（CMD 命令提示符）**：
-  ```cmd
-  powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/fang-unknown/xiaoju-desk-app/main/scripts/install-windows.ps1 | iex"
-  ```
+| 设备 | 选择哪个文件 | v0.1.2 供应情况 |
+| --- | --- | --- |
+| Mac，Apple 芯片（M 系列） | `_aarch64.dmg` | 有，未经 Apple 公证，[查看安装提示](docs/TROUBLESHOOTING.md#安装与更新) |
+| Mac，Intel 处理器 | `_x64.dmg` | 缺失 |
+| Windows x64 | `_x64-setup.exe` 安装版或 `-windows-x64-portable.zip` 便携版 | 两种都有 |
+| Android 8.0 及以上，ARM64 系统 | 普通版 `-android.apk`，仅含 `arm64-v8a` | 有 |
+| Android 8.0 及以上，x86_64 系统 | 兼容版 `-android-x86_64.apk`，含 `arm64-v8a` 和 `x86_64` | 缺失 |
+| iPhone、iPad 或其他带浏览器的设备 | 扫电脑端二维码，无需安装 | 网页副屏随桌面端提供，无 iOS 安装包 |
 
-### 手动下载安装包
+**Mac 首次打开**　当前发行构建采用临时签名，未经 Apple 公证。把小橘拖入「应用程序」并尝试打开一次。如果系统只提示无法验证开发者或无法确认 App 安全，先[核对下载来源和 SHA-256](docs/TROUBLESHOOTING.md#如何核对下载文件)。确认可信后，可前往「系统设置 → 隐私与安全性」，找到 XiaoJu Desk，点「仍要打开」并按提示确认。[Apple 操作说明](https://support.apple.com/zh-cn/102445)
 
-也可直接前往 [GitHub Releases](../../releases) 下载对应平台的预编译安装包（Windows `.exe` 安装包 / 免安装便携 ZIP、macOS Apple Silicon / Intel `.dmg`、Android `.apk`）。
+**Windows 首次运行**　安装版和便携版均未使用 Windows 代码签名证书，可能出现「未知发布者」或 [SmartScreen 提示](https://learn.microsoft.com/zh-cn/windows/apps/package-and-deploy/smartscreen-reputation)。先核对文件来源和摘要。若系统提示恶意软件、文件损坏，或校验不通过，请停止安装，保留系统保护设置。
 
-- **macOS 手动安装说明**：由于开源版本未使用 Apple 付费开发者证书公证，从浏览器下载的 `.dmg` 首次打开可能提示 **「“XiaoJu Desk”已损坏，无法打开」**。将 `XiaoJu Desk.app` 拖入「应用程序」后，在终端执行以下一行命令去掉浏览器下载隔离标记即可正常打开：
-  ```bash
-  xattr -cr "/Applications/XiaoJu Desk.app"
-  ```
-- **Windows 手动安装说明**：浏览器下载首次运行若出现 SmartScreen 蓝框提示，点击 **「更多信息」→「仍要运行」** 即可。
+**安卓怎么选？** v0.1.2 仅提供 ARM64 包。待发布的 v0.1.3 中，ARM64 手机首选普通版，x86_64 设备选兼容版。兼容版虽沿用 `-android-x86_64.apk` 文件名，也包含 ARM64 支持。两包均须能在 ARM64 手机上覆盖升级 v0.1.2。核验后任选一个适配的包安装，无需卸载旧版。[升级步骤](docs/TROUBLESHOOTING.md#安装与更新)
 
-> 装好客户端后，后续版本更新可直接在桌面端设置页点击 **「立即更新」**，由客户端后台下载并原地更新，不再触发浏览器隔离弹窗。
+![小橘的音乐律动、复古电视、主机监控、翻页时钟、阅读、会议、告警和 Agent 工作场景](docs/ui-overview.jpg)
 
-## 本地构建
+## 可以怎么玩
 
-### 桌面端（macOS / Windows）
+| 场景 | 小橘能做什么 |
+| --- | --- |
+| 写代码 | 查看 Claude Code、Codex、Cursor、Gemini、Antigravity 等工具的状态。日志、用量和触控审批取决于具体工具及接入方式。 |
+| 听歌、看视频 | 显示曲目、封面、歌词和频谱，或切换到复古小电视。可用数据取决于播放器和系统权限。 |
+| 阅读、专注和休息 | 开番茄钟，看床头时钟或会议指示灯。OLED 画面支持微幅漂移和夜间压暗。 |
+| 管理电脑和家庭服务器 | 查看 CPU、内存、磁盘和网络状态，添加监控节点，关注服务掉线告警。 |
+| 语音和识物 | 按需下载离线语音包。安卓连接电脑后可手动开启无线拾音，v0.1.3 全新安装默认关闭，升级保留已保存的选择。配置兼容模型后可分析画面，通过 MCP 调用已授权的服务。 |
 
-```bash
-cd apps/desktop/src-tauri
-cargo tauri build
-```
+## 常见问题
 
-### Android 端（需 JDK 17 与 Android SDK）
+**连接电脑和独立模式有什么区别？** 连接后，桌面端负责 Agent、电脑监控、音乐和语音。安卓在「小橘设置 → 桌面连接」点「断开」可切回独立模式，使用手机自己的配置和语音模型。网页副屏依赖电脑端运行。
 
-```bash
-cd apps/mobile-android
-gradle assembleRelease
-```
+**点「立即说话」没有反应？** 安卓独立模式先进入「AI 与语音」，选择本地离线识别，点「下载语音包」或「一键下载」，等到「已就绪」后按提示授权麦克风。连接电脑时请检查电脑端的语音设置。[更多排查步骤](docs/TROUBLESHOOTING.md#语音与权限)
 
-## 隐私说明
+**安装包如何校验？** 对照发布页中的 SHA-256。v0.1.3 的发布流程还要求提供 `SHA256SUMS`、`SHA256SUMS.sig` 和构建证明。新版桌面端与 Android 自动安装前会核对独立发行签名及摘要。v0.1.2 没有这套签名清单。[手动验证和升级说明](docs/TROUBLESHOOTING.md#安装与更新)
 
-- 所有离线语音识别、桌面状态感知、Agent 日志监听与本地记忆均在你的设备本地完成，不上传任何代码、录音或屏幕内容。
-- 官方发行版默认启用版本更新检查（仅用于查询最新版本，随时可在设置页或通过环境变量 `DO_NOT_TRACK=1` 关闭）；源码自行构建的版本默认不发送更新检查请求。
+## 隐私与权限
 
-## 开源与许可协议
+- 手机和电脑通过局域网 HTTP 通信，配对后可能传输运行状态、日志、音频或画面。请保持安全配对开启，仅在可信网络使用。
+- 离线语音转写在本机完成。在线识别、视觉模型、对话和 MCP 工具可能把音频、截图、相机画面或工具结果发给你配置的服务。仅在需要时授权麦克风、摄像头和屏幕录制。
+- v0.1.2 的桌面端合并了更新与统计开关，关闭后仍可能发起更新检查。v0.1.3 将两项分开。配置统计服务的新版官方客户端默认统计装机量，首次提示可点「关闭统计」，确认或在前台停留 30 秒后开始。上报内容包括随机安装标识、系统、平台、架构和版本。普通源码构建和网页副屏默认不参与。[完整数据说明与关闭方法](PRIVACY.md)
+
+## 构建与贡献
+
+从源码运行请先看[构建指南](docs/BUILD.md)，准备原生运行库后再编译。桌面端使用 Rust 和 Tauri，Android 与 iOS 原生应用和网页共用 [OLED 界面](apps/oled-display/)。[iOS 工程](apps/mobile-ios/README.md)需要在 Mac 上自行构建和签名。
+
+[贡献指南](CONTRIBUTING.md) · [发布验收清单](docs/RELEASE_CHECKLIST.md) · [故障排查](docs/TROUBLESHOOTING.md) · [反馈问题](https://github.com/fang-unknown/xiaoju-desk-app/issues) · [第三方模型与运行库](THIRD_PARTY_NOTICES.md)
+
+## 源码与非商业许可
 
 本项目采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)** 许可协议：
 

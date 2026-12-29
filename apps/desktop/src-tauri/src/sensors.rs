@@ -56,6 +56,7 @@ fn read_macos_thermal_level() -> &'static str {
 }
 
 /// Parse `ioreg -r -d 1 -c IOAccelerator` output for Apple Silicon / Intel GPU utilization & in-use memory.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_ioaccelerator_gpu(raw: &str) -> (Option<u8>, Option<u64>) {
     let mut util: Option<u8> = None;
     let mut mem_mb: Option<u64> = None;
@@ -1018,6 +1019,7 @@ async fn sample_next_calendar_meeting() -> CalendarNextState {
 // ============================================================================
 
 /// Parse `lsappinfo info -only StatusLabel <app>` output, e.g. `"StatusLabel"={ "label"="3" }`.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_status_label_count(raw: &str) -> u32 {
     if let Some(pos) = raw.find("\"label\"=") {
         let rest = &raw[pos + 8..];

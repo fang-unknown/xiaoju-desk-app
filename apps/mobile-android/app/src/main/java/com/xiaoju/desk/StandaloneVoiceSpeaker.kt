@@ -5,7 +5,6 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
@@ -52,26 +51,17 @@ class StandaloneVoiceSpeaker(
     private fun acquireDuckFocus() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    .setOnAudioFocusChangeListener(duckFocusListener)
-                    .build()
-                duckFocusReq = req
-                am.requestAudioFocus(req)
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(
-                    duckFocusListener,
-                    AudioManager.STREAM_MUSIC,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
                 )
-            }
+                .setOnAudioFocusChangeListener(duckFocusListener)
+                .build()
+            duckFocusReq = req
+            am.requestAudioFocus(req)
         } catch (_: Exception) {
         }
     }
@@ -79,13 +69,8 @@ class StandaloneVoiceSpeaker(
     private fun releaseDuckFocus() {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                duckFocusReq?.let { am.abandonAudioFocusRequest(it) }
-                duckFocusReq = null
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(duckFocusListener)
-            }
+            duckFocusReq?.let { am.abandonAudioFocusRequest(it) }
+            duckFocusReq = null
         } catch (_: Exception) {
         }
     }

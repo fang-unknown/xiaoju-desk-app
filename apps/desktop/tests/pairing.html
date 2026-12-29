@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>配对信息隔离回归</title>
+<!-- Serve apps/desktop on loopback and open /tests/pairing.html in a browser. -->
+<pre id="result">正在测试…</pre>
+<iframe title="隔离桌面端" width="920" height="650"></iframe>
+<script>
+const result = document.getElementById('result');
+const frame = document.querySelector('iframe');
+const fake = {
+  clients: 1, failed: false, code: '314159', auth: true, requests: [],
+  async invoke(command, args = {}) {
+    if (command === 'get_app_config') return {lan_auth_enabled:true, lan_pair_token:fake.code};
+    if (command === 'rotate_lan_pair_token') fake.code = '271828';
+    if (command === 'save_lan_auth_enabled') fake.auth = args.enabled;
+    if (command === 'retry_listener') fake.failed = fake.occupied;
+    if (command !== 'get_desktop_summary') return [];
+    fake.requests.push(args.pairingForClients);
+    // Always supply sample secrets, even in stale or invalid replies, to test the UI guard.
+    const reply = {
+      listener: fake.failed ? {state:'failed', message:'端口已占用'} : {state:'running'},
+      lan_url: 'http://192.0.2.45:54321' + (fake.auth ? '?token=' + fake.code : ''),
+      qr_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+      port:54321, connected_clients:fake.clients, active_apps:[], ai_quotas:{}
+    };
+    if (fake.delay) {
+      fake.delay = false;
+      await new Promise(resolve => { fake.release = resolve; });
+    }
+    return reply;
+  }
+};
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+async function run() {
+  const html = await (await fetch('../src-ui/index.html')).text();
+  const loaded = new Promise(resolve => frame.onload = resolve);
+  fake.delay = true;
+  frame.srcdoc = html.replace('<head>', `<head><base href="../src-ui/">
+    <meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
+    <script>
+      window.__TAURI__ = {core:{invoke:parent.fakeInvoke}};
+      window.fetch = async () => new Response('{}');
+      window.setInterval = () => 0;
+    <\/script>`);
+  await loaded;
+  const win = frame.contentWindow;
+  const doc = frame.contentDocument;
+  const el = id => doc.getElementById(id);
+  const card = el('pair-details-card');
+  const toggle = card.querySelector('summary');
+  const check = (ok, name) => {
+    if (!ok) throw Error(name);
+    result.textContent += '\n通过 · ' + name;
+  };
+  const hidden = () => !card.open && !card.querySelector('#qr-box svg') &&
+    !/192\.0\.2\.45|314\s?159|271\s?828/.test(card.textContent) &&
+    el('btn-copy-lan-token').style.display === 'none';
+  const shown = () => card.open && !!el('qr-box').querySelector('svg') &&
+    el('lan-url').textContent === 'http://192.0.2.45:54321' &&
+    el('lan-auth-desc').textContent.includes(fake.code.slice(0,3)+' '+fake.code.slice(3));
+  check(hidden() && fake.requests[0] === null, '配置先返回，首屏不泄露');
+  fake.release(); await tick();
+  check(hidden(), '已连接时默认收起');
+  toggle.click(); await tick();
+  check(shown(), '手动展开，地址不含凭证');
+  await win.refreshSummary();
+  check(shown(), '同一连接下轮询不打断扫码');
+  el('btn-rotate-lan-token').click(); await tick();
+  check(shown() && !card.textContent.includes('314 159'), '重置后只显示新码');
+  toggle.click(); await tick();
+  check(hidden(), '收起清除二维码和配对码');
+  fake.delay = true;
+  toggle.click(); toggle.click(); fake.release(); await tick();
+  check(hidden(), '晚到的响应不会再次显示');
+  el('ob-act-pair').click(); await tick();
+  check(shown(), '首次引导可主动查看');
+  fake.clients = 0; await win.refreshSummary();
+  check(hidden(), '断线收起');
+  toggle.click(); await tick();
+  check(shown(), '未连接时可主动查看');
+  fake.clients = 1; await win.refreshSummary();
+  check(hidden(), '重新连接收起');
+  toggle.click(); await tick();
+  fake.failed = fake.occupied = true; await win.refreshSummary();
+  check(hidden(), '监听失败清除信息');
+  toggle.click(); await tick();
+  check(card.open && !card.querySelector('svg') && !card.textContent.includes('271 828'), '失败时只能查看端口设置');
+  el('retry-listener').click(); await tick();
+  check(hidden() && el('listener-error').style.display !== 'none', '仍被占用时重试');
+  fake.occupied = false; el('retry-listener').click(); await tick();
+  check(hidden() && el('listener-error').style.display === 'none', '重试成功不自动展示');
+  toggle.click(); await tick();
+  check(shown(), '恢复后手动展开');
+  win.switchTab('agents'); win.switchTab('overview');
+  check(hidden(), '切换页面收起');
+  result.textContent += '\n全部通过';
+}
+window.fakeInvoke = fake.invoke;
+run().catch(error => { result.textContent += '\n失败 · ' + error.message; });
+</script>

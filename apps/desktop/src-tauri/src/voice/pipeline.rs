@@ -1,6 +1,8 @@
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
 use xiaoju_core::{VoiceConfig, VoicePipelineState};
 

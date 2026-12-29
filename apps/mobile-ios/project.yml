@@ -9,25 +9,20 @@ targets:
   XiaoJuDeskMobile:
     type: application
     platform: iOS
+    # Generate a shared scheme for xcodebuild on a clean CI runner.
+    scheme: {}
     sources:
       - path: Sources
-    resources:
-      - path: Resources/oled-display
+      - path: ../oled-display
         type: folder
-        optional: true
-    info:
-      path: Info.plist
+        buildPhase: resources
     settings:
       base:
+        INFOPLIST_FILE: Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.xiaoju.desk
-        MARKETING_VERSION: "0.1.0"
+        MARKETING_VERSION: "0.1.3"
         CURRENT_PROJECT_VERSION: "1"
-        SWIFT_VERSION: "5.9"
+        SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UIStatusBarHidden: YES
         INFOPLIST_KEY_UIViewControllerBasedStatusBarAppearance: NO
-    preBuildScripts:
-      - name: Sync Shared OLED Display Assets
-        script: |
-          mkdir -p "${SRCROOT}/Resources/oled-display"
-          rsync -a --delete "${SRCROOT}/../oled-display/" "${SRCROOT}/Resources/oled-display/"

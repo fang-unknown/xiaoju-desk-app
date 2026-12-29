@@ -92,6 +92,10 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             desktopBaseUrl: "",
             detectedDesktopUrl: "",
             pairedMicEnabled: true,
+            needsNotice: \(TelemetryClient.shared.needsStatisticsNotice),
+            telemetryEnabled: \(TelemetryClient.shared.isEnabled),
+            statisticsAvailable: \(TelemetryClient.shared.statisticsAvailable),
+            statisticsEnabled: \(TelemetryClient.shared.statisticsEnabled),
             safeArea: { left: 0, right: 0, top: 0, bottom: 0 },
             model: "\(UIDevice.current.model)",
             os: "iOS \(UIDevice.current.systemVersion)"
@@ -136,9 +140,18 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             getOfflineAsrStatus() {
               return JSON.stringify({ installed: false, downloading: false, progressPct: 0, error: "" });
             },
-            setTelemetryEnabled(enabled) { post("setTelemetryEnabled", Boolean(enabled)); },
+            statisticsAvailable() { return !!window.__xiaojuNativeState.statisticsAvailable; },
+            needsStatisticsNotice() { return !!window.__xiaojuNativeState.needsNotice; },
+            isStatisticsEnabled() { return !!window.__xiaojuNativeState.statisticsEnabled; },
+            setStatisticsEnabled(enabled) {
+              window.__xiaojuNativeState.needsNotice = false;
+              window.__xiaojuNativeState.statisticsEnabled = !!enabled;
+              post("setStatisticsEnabled", !!enabled);
+            },
+            setTelemetryEnabled(enabled) { window.__xiaojuNativeState.telemetryEnabled = !!enabled; post("setTelemetryEnabled", Boolean(enabled)); },
             isTelemetryEnabled() { return window.__xiaojuNativeState.telemetryEnabled !== false; },
-            checkForUpdates() { post("checkForUpdates", true); },
+            checkForUpdates: window.__xiaojuNativeState.statisticsAvailable
+              ? () => post("checkForUpdates", true) : undefined,
             getUpdateStatus() { return window.__xiaojuNativeState.lastUpdate || ""; },
             saveSecret(name, value) {
               const k = String(name || "").trim();
@@ -213,7 +226,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             case "stopMicStream":
                 self.onStopMicStream()
             case "setPairedMicEnabled":
-                let enabled = (body["payload"] as? Bool) ?? true
+                let enabled = (body["payload"] as? Bool) ?? false
                 self.onSetPairedMicEnabled(enabled)
             case "setManualDesktopUrl":
                 let url = (body["payload"] as? String) ?? ""
@@ -239,6 +252,8 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
                     let cfgStr = (obj["cfg"] as? String) ?? "{}"
                     self.speakStandalone(text: text, cfgJson: cfgStr)
                 }
+            case "setStatisticsEnabled":
+                TelemetryClient.shared.statisticsEnabled = (body["payload"] as? Bool) ?? false
             case "setTelemetryEnabled":
                 let enabled = (body["payload"] as? Bool) ?? true
                 TelemetryClient.shared.isEnabled = enabled
@@ -436,6 +451,9 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             "free_gb": disk.freeGb,
             "wifi_ok": true,
             "safeArea": currentSafeAreaDict(),
+            "needsNotice": TelemetryClient.shared.needsStatisticsNotice,
+            "statisticsAvailable": TelemetryClient.shared.statisticsAvailable,
+            "statisticsEnabled": TelemetryClient.shared.statisticsEnabled,
             "telemetryEnabled": TelemetryClient.shared.isEnabled,
             "lastUpdate": TelemetryClient.shared.cachedUpdateJSON,
             "secrets": Self.loadAllKeychainSecrets(),

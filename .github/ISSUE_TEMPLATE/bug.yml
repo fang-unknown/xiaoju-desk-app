@@ -1,0 +1,46 @@
+name: 报告故障
+description: 反馈安装、配对、独立模式或日常使用中遇到的问题。
+title: "[故障] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这里的内容会公开。** 疑似漏洞请勿在此描述，请通过仓库 Security 页私密报告，若没有该入口，请用空白 Issue 询问私下联系方式。
+        请勿上传完整日志或配置文件。请在上传前遮住二维码、配对码、地址、令牌、设备标识、用户名和项目路径。
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: 涉及哪些平台或模式？
+      multiple: true
+      options:
+        - macOS
+        - Windows
+        - Android 连接电脑
+        - Android 独立模式
+        - iOS 原生应用
+        - 网页副屏或 PWA
+        - 其他或不确定
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 应用及系统版本
+      description: 连接问题请填写两端版本。网页请注明浏览器，源码构建可填提交号。查不到时填“不确定”。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 故障发生前做了什么？
+      description: 请按顺序列出操作。偶发问题请说明出现频率或最近一次发生时的情况。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 期望发生什么，实际看到了什么？
+      description: 如有报错，可附脱敏后的提示文字或局部截图。
+    validations:
+      required: true

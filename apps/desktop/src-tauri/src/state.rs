@@ -220,6 +220,7 @@ impl Default for InnerState {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub listener_status: Arc<RwLock<crate::server::ListenerStatus>>,
     pub port: u16,
     pub lan_ip: String,
     pub inner: Arc<RwLock<InnerState>>,
@@ -237,6 +238,7 @@ impl AppState {
     pub fn new(port: u16, lan_ip: String) -> Self {
         let (events_tx, _) = broadcast::channel(128);
         Self {
+            listener_status: Arc::new(RwLock::new(crate::server::ListenerStatus::Starting)),
             port,
             lan_ip,
             inner: Arc::new(RwLock::new(InnerState::default())),

@@ -1,0 +1,24 @@
+name: 功能建议
+description: 描述使用场景、遇到的不便和希望达到的效果。
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **这里的内容会公开。** 请勿附上配对码、二维码、设备地址、令牌、私人对话或项目资料。
+        涉及安全漏洞时请勿公开细节，若仓库 Security 页没有私密报告入口，请用空白 Issue 询问私下联系方式。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 在什么场景下遇到了不便？
+      description: 请注明涉及的平台、独立或连接模式，以及目前需要怎样操作。
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 希望怎样改进？
+      description: 可以举一个具体例子，说明改进后你能更方便地完成什么。
+    validations:
+      required: true

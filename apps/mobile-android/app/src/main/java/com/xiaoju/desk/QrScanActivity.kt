@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Matrix
+import android.hardware.display.DisplayManager
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
@@ -47,6 +49,31 @@ class QrScanActivity : AppCompatActivity() {
 
     private lateinit var textureView: TextureView
     private lateinit var hintText: TextView
+    private var requestedCamera = false
+    private var sensorOrientation = 90
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (textureView.display?.displayId == displayId) updatePreviewTransform()
+        }
+    }
+
+    // TextureView handles sensor orientation but not the display's rotation.
+    private fun updatePreviewTransform() {
+        val rotation = (textureView.display?.rotation ?: return) * 90
+        val w = textureView.width.toFloat()
+        val h = textureView.height.toFloat()
+        if (w == 0f || h == 0f) return
+        val portraitBuffer = sensorOrientation % 180 != 0
+        val bw = if (portraitBuffer) 720f else 1280f
+        val bh = if (portraitBuffer) 1280f else 720f
+        val scale = if (rotation % 180 == 0) maxOf(w / bw, h / bh) else maxOf(w / bh, h / bw)
+        textureView.setTransform(Matrix().apply {
+            setScale(scale * bw / w, scale * bh / h, w / 2, h / 2)
+            postRotate(-rotation.toFloat(), w / 2, h / 2)
+        })
+    }
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -81,7 +108,10 @@ class QrScanActivity : AppCompatActivity() {
         )
 
         val dp = resources.displayMetrics.density
-        val boxSize = (240 * dp).toInt()
+        val height = resources.configuration.screenHeightDp
+        val compact = height < 500
+        val boxSize = (minOf(240, (height - if (compact) 168 else 220).coerceAtLeast(80),
+            resources.configuration.screenWidthDp - 32) * dp).toInt()
         val scanFrame = View(this).apply {
             background = GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
@@ -112,7 +142,7 @@ class QrScanActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = (56 * dp).toInt()
+                topMargin = ((if (compact) 12 else 56) * dp).toInt()
             }
         )
 
@@ -139,15 +169,23 @@ class QrScanActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = (44 * dp).toInt()
+                bottomMargin = ((if (compact) 12 else 44) * dp).toInt()
             }
         )
 
         setContentView(root)
+        textureView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePreviewTransform() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            if (requestedCamera) return
+            requestedCamera = true
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
         } else {
             attachSurfaceAndStart()
@@ -162,7 +200,7 @@ class QrScanActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_CAMERA) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                attachSurfaceAndStart()
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) attachSurfaceAndStart()
             } else {
                 hintText.text = "需要相机权限才能扫码"
             }
@@ -185,6 +223,7 @@ class QrScanActivity : AppCompatActivity() {
     }
 
     private fun openCamera() {
+        if (cameraThread != null) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) return
@@ -205,6 +244,9 @@ class QrScanActivity : AppCompatActivity() {
             null
         } ?: return
 
+        sensorOrientation = manager.getCameraCharacteristics(camId)
+            .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        updatePreviewTransform()
         val reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
         reader.setOnImageAvailableListener({ r ->
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -250,6 +292,10 @@ class QrScanActivity : AppCompatActivity() {
         try {
             manager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (cameraHandler !== handler) {
+                        camera.close()
+                        return
+                    }
                     cameraDevice = camera
                     startPreview(camera, reader.surface, handler)
                 }
@@ -331,6 +377,8 @@ class QrScanActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        textureView.surfaceTextureListener = null
         closeCamera()
     }
 

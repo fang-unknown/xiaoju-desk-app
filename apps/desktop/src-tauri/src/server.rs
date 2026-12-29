@@ -2082,7 +2082,33 @@ async fn get_mobile_sync_config() -> impl IntoResponse {
     }))
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "state", content = "message", rename_all = "lowercase")]
+pub enum ListenerStatus {
+    Starting,
+    Running,
+    Failed(String),
+}
+
+async fn bind_listener(port: u16) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
+        .await
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::AddrInUse => format!("端口 {port} 已被占用。请关闭占用端口的程序后重试，或修改端口并重新打开小橘。"),
+            _ => format!("无法监听端口 {port}，请检查网络权限后重试（{err}）"),
+        })
+}
+
 pub async fn run_server(state: AppState) {
+    let listener = match bind_listener(state.port).await {
+        Ok(listener) => listener,
+        Err(message) => {
+            *state.listener_status.write().unwrap() = ListenerStatus::Failed(message);
+            return;
+        }
+    };
+    let status = state.listener_status.clone();
+    #[cfg(not(test))]
     let port = state.port;
     let app = Router::new()
         .route("/", get(index_html))
@@ -2171,12 +2197,40 @@ pub async fn run_server(state: AppState) {
         .layer(middleware::from_fn_with_state(state.clone(), cors_middleware))
         .with_state(state);
 
-    let addr = format!("0.0.0.0:{}", port);
-    if let Ok(listener) = tokio::net::TcpListener::bind(&addr).await {
-        let _ = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await;
-    }
+    *status.write().unwrap() = ListenerStatus::Running;
+    #[cfg(not(test))]
+    crate::discovery::spawn_mdns_advertiser(port);
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await;
+    let message = result.err().map(|e| e.to_string()).unwrap_or_default();
+    *status.write().unwrap() = ListenerStatus::Failed(format!("副屏服务已停止，请重试。{message}"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn occupied_port_reports_error_then_recovers() {
+    let first = bind_listener(0).await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    let state = AppState::new(port, "127.0.0.1".into());
+    run_server(state.clone()).await;
+    assert!(matches!(&*state.listener_status.read().unwrap(),
+        ListenerStatus::Failed(reason) if reason.contains(&port.to_string())));
+    drop(first);
+    let task = tokio::spawn(run_server(state.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if matches!(*state.listener_status.read().unwrap(), ListenerStatus::Running) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ping = client.get(format!("http://127.0.0.1:{port}/api/ping"))
+        .send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+    assert_eq!(ping["app"], "xiaoju-desk");
+    task.abort();
 }

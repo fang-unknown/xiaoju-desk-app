@@ -53,6 +53,9 @@ struct OledWebView: UIViewRepresentable {
         private var motionHelper: MotionSensorHelper?
         private var faceTracker: FaceTrackerHelper?
         private var telemetryTimer: Timer?
+        private var desktopProbe: URLSessionDataTask?
+        private var probeGeneration = 0
+        private var missedProbes = 0
         private let cameraHelper = CameraSnapshotHelper()
 
         private let stateLock = NSLock()
@@ -143,31 +146,20 @@ struct OledWebView: UIViewRepresentable {
                 onStopFaceTrack: { [weak self] in
                     self?.faceTracker?.stop()
                 },
-                onStartMicStream: { [weak self] in self?.micStreamer?.start() ?? false },
+                onStartMicStream: { [weak self] in
+                    guard let self, self.readState({ self.currentMode == "paired" && self.pairedMicEnabled }) else { return false }
+                    return self.micStreamer?.start() ?? false
+                },
                 onStopMicStream: { [weak self] in self?.micStreamer?.stop() },
                 onSetManualDesktopUrl: { [weak self] raw in
                     guard let self else { return }
                     let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     UserDefaults.standard.set(clean, forKey: "xiaoju_manual_desktop_url")
-                    if !clean.isEmpty {
-                        self.writeState {
-                            self.manualDesktopUrl = clean
-                            self.forceStandalone = false
-                            self.currentMode = "paired"
-                            self.desktopBaseUrl = clean
-                        }
-                        self.ambientMeter?.stop()
-                        self.ensurePairedMicStreaming()
-                    } else {
-                        self.writeState {
-                            self.manualDesktopUrl = ""
-                            self.forceStandalone = true
-                            self.currentMode = "standalone"
-                            self.desktopBaseUrl = ""
-                        }
-                        self.micStreamer?.stop()
+                    self.writeState {
+                        self.manualDesktopUrl = clean
+                        self.forceStandalone = clean.isEmpty
                     }
-                    self.notifyModeToWebView()
+                    self.changeTarget(clean)
                 },
                 onReconnectDesktop: { [weak self] in
                     guard let self else { return }
@@ -176,15 +168,7 @@ struct OledWebView: UIViewRepresentable {
                     let fallback = self.readState {
                         !self.detectedDesktopUrl.isEmpty ? self.detectedDesktopUrl : self.manualDesktopUrl
                     }
-                    if !fallback.isEmpty {
-                        self.writeState {
-                            self.currentMode = "paired"
-                            self.desktopBaseUrl = fallback
-                        }
-                        self.ambientMeter?.stop()
-                        self.ensurePairedMicStreaming()
-                        self.notifyModeToWebView()
-                    }
+                    if !fallback.isEmpty { self.changeTarget(fallback) }
                 },
                 onScanDesktops: { [weak self] in
                     guard let self else { return }
@@ -227,8 +211,6 @@ struct OledWebView: UIViewRepresentable {
             if !saved.isEmpty {
                 self.writeState {
                     self.manualDesktopUrl = saved
-                    self.currentMode = "paired"
-                    self.desktopBaseUrl = saved
                 }
             }
 
@@ -242,26 +224,13 @@ struct OledWebView: UIViewRepresentable {
                             && !self.forceStandalone
                             && !(self.currentMode == "paired" && !self.desktopBaseUrl.isEmpty && self.desktopBaseUrl != baseUrl)
                     }
-                    guard shouldAccept else { return }
-                    self.writeState {
-                        self.currentMode = "paired"
-                        self.desktopBaseUrl = baseUrl
-                    }
-                    self.ambientMeter?.stop()
-                    self.ensurePairedMicStreaming()
-                    self.notifyModeToWebView()
+                    if shouldAccept { self.changeTarget(baseUrl) }
                 },
                 onDesktopLost: { [weak self] in
                     guard let self else { return }
                     self.writeState { self.detectedDesktopUrl = "" }
                     let shouldDrop = self.readState { self.manualDesktopUrl.isEmpty }
-                    guard shouldDrop else { return }
-                    self.writeState {
-                        self.currentMode = "standalone"
-                        self.desktopBaseUrl = ""
-                    }
-                    self.micStreamer?.stop()
-                    self.notifyModeToWebView()
+                    if shouldDrop { self.changeTarget("") }
                 }
             )
             disc.start()
@@ -302,6 +271,7 @@ struct OledWebView: UIViewRepresentable {
             self.telemetryTimer?.invalidate()
             self.telemetryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 guard let self, let webView = self.webView, let bridge = self.bridge else { return }
+                self.checkDesktop()
                 let syncJs = bridge.syncStateScript()
                 if !syncJs.isEmpty {
                     webView.evaluateJavaScript(syncJs, completionHandler: nil)
@@ -314,6 +284,7 @@ struct OledWebView: UIViewRepresentable {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
+                self?.cancelProbe()
                 self?.discovery?.stop()
                 self?.ambientMeter?.stop()
                 self?.micStreamer?.stop()
@@ -327,11 +298,12 @@ struct OledWebView: UIViewRepresentable {
             ) { [weak self] _ in
                 self?.discovery?.start()
                 self?.motionHelper?.start()
+                self?.checkDesktop()
                 self?.ensurePairedMicStreaming()
                 self?.notifyModeToWebView()
             }
             lifecycleObservers = [bgObs, fgObs]
-            ensurePairedMicStreaming()
+            checkDesktop()
         }
 
         private func ensurePairedMicStreaming() {
@@ -426,12 +398,9 @@ struct OledWebView: UIViewRepresentable {
                 writeState {
                     self.forceStandalone = false
                     self.manualDesktopUrl = parsedBaseUrl
-                    self.desktopBaseUrl = parsedBaseUrl
-                    self.currentMode = "paired"
                 }
                 UserDefaults.standard.set(parsedBaseUrl, forKey: "xiaoju_manual_desktop_url")
-                ambientMeter?.stop()
-                ensurePairedMicStreaming()
+                changeTarget(parsedBaseUrl)
             }
             let tokLit = Self.jsQuote(readState { self.lanPairToken })
             DispatchQueue.main.async { [weak self] in
@@ -447,7 +416,65 @@ struct OledWebView: UIViewRepresentable {
             notifyModeToWebView()
         }
 
+        private func cancelProbe() {
+            probeGeneration += 1
+            desktopProbe?.cancel()
+            desktopProbe = nil
+        }
+
+        private func changeTarget(_ target: String) {
+            cancelProbe()
+            missedProbes = 0
+            if readState({ currentMode == "paired" && desktopBaseUrl != target }) {
+                micStreamer?.stop()
+                writeState {
+                    currentMode = "standalone"
+                    desktopBaseUrl = ""
+                }
+                notifyModeToWebView()
+            }
+            if !target.isEmpty { checkDesktop() }
+        }
+
+        // Manual URLs and scanned codes can outlive a desktop session or a network change.
+        private func checkDesktop() {
+            guard desktopProbe == nil, UIApplication.shared.applicationState != .background else { return }
+            let target = readState { forceStandalone ? "" : (manualDesktopUrl.isEmpty ? detectedDesktopUrl : manualDesktopUrl) }
+            guard !target.isEmpty, let url = URL(string: target + "/api/ping") else { return }
+            let generation = probeGeneration
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+            let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+                let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let alive = (response as? HTTPURLResponse)?.statusCode == 200 && json?["app"] as? String == "xiaoju-desk"
+                DispatchQueue.main.async {
+                    guard let self, self.probeGeneration == generation else { return }
+                    self.desktopProbe = nil
+                    let paired = self.readState { self.currentMode == "paired" }
+                    self.missedProbes = alive ? 0 : self.missedProbes + 1
+                    if !alive && !paired && self.missedProbes == 1 {
+                        self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('xiaoju:connection-failed'))", completionHandler: nil)
+                    }
+                    if alive {
+                        if !paired {
+                            self.writeState {
+                                self.currentMode = "paired"
+                                self.desktopBaseUrl = target
+                            }
+                            self.ambientMeter?.stop()
+                            self.notifyModeToWebView()
+                            self.ensurePairedMicStreaming()
+                        }
+                    } else if paired && self.missedProbes >= 2 {
+                        self.changeTarget("")
+                    }
+                }
+            }
+            desktopProbe = task
+            task.resume()
+        }
+
         func stopAll() {
+            cancelProbe()
             telemetryTimer?.invalidate()
             telemetryTimer = nil
             for obs in lifecycleObservers {

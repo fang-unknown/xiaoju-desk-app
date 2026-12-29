@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,7 +69,6 @@ pub struct NativeNowPlayingSnapshot {
 
 static LATEST_NOW_PLAYING: OnceLock<Mutex<Option<NativeNowPlayingSnapshot>>> = OnceLock::new();
 static LATEST_LIVE_BEAT: OnceLock<Mutex<Option<LiveBeat>>> = OnceLock::new();
-static LAST_AUDIO_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
 static NOWPLAYING_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static SYSBEAT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -111,17 +110,9 @@ fn set_latest_now_playing(snap: NativeNowPlayingSnapshot) {
 }
 
 fn set_latest_live_beat(beat: LiveBeat) {
-    if beat.energy >= 2.0 {
-        LAST_AUDIO_ACTIVE_MS.store(now_ms(), Ordering::Relaxed);
-    }
     if let Ok(mut g) = LATEST_LIVE_BEAT.get_or_init(|| Mutex::new(None)).lock() {
         *g = Some(beat);
     }
-}
-
-fn is_system_audio_active() -> bool {
-    let last = LAST_AUDIO_ACTIVE_MS.load(Ordering::Relaxed);
-    last > 0 && now_ms().saturating_sub(last) <= 2_500
 }
 
 fn fnv1a_hex16(s: &str) -> String {

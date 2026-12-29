@@ -8,11 +8,6 @@
   - 同 Wi-Fi 下 `DesktopDiscovery`（`NsdManager`）自动发现桌面端 `_xiaoju-desk._tcp.` 服务，3 秒内无感切换为 `paired` 副屏模式，电脑离线后自动退回单机模式。
 - **原生硬件桥接（`window.XiaoJuNative`）**：提供 `setKeepScreenOn`、`setBrightness`、`haptic`、`getMode`、`getDesktopBaseUrl`、`startAmbientFft`、`stopAmbientFft`、`getDeviceInfo`。
 
-## 本地构建命令（需安装 Android SDK 与 JDK 17）
+## 本地构建
 
-```bash
-cd apps/mobile-android
-gradle assembleRelease
-```
-
-产物位于 `app/build/outputs/apk/release/app-release-unsigned.apk`。
+请按[构建指南](../../docs/BUILD.md#android)准备 AAR 并使用随仓库提供的 Gradle Wrapper。

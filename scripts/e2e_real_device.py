@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,21 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def active_phone_mic(window_dump, audio_dump):
+    """Match only the focused XiaoJu package's current recording, never the event history."""
+    focus = re.search(r"mCurrentFocus=.*?\s(com\.xiaoju\.desk(?:\.\w+)*)/", window_dump)
+    if not focus:
+        return False
+    package = re.escape(focus.group(1))
+    lines = audio_dump.splitlines()
+    for previous, session in zip(lines, lines[1:]):
+        if (re.search(r"active\?\s+true\b", previous)
+                and re.search(rf"\bpack:\s*{package}(?=\s|$)", session)
+                and re.search(r"\bsilenced:\s*false\b", session)):
+            return True
+    return False
 
 
 class E2ERunner:
@@ -328,8 +344,9 @@ class E2ERunner:
         try:
             rev = subprocess.check_output(["adb", "reverse", "--list"], text=True, timeout=4)
             audio = subprocess.check_output(["adb", "shell", "dumpsys", "audio"], text=True, timeout=4)
-            has_rev = "8089" in rev
-            has_rec = "com.xiaoju.desk" in audio and "silenced:false" in audio
+            window = subprocess.check_output(["adb", "shell", "dumpsys", "window"], text=True, timeout=4)
+            has_rev = any(line.split()[-2:] == ["tcp:8089", "tcp:8089"] for line in rev.splitlines())
+            has_rec = active_phone_mic(window, audio)
             if has_rev and has_rec:
                 self.record("Phone Mic & ADB Reverse Tunnel", "PASS", "tcp:8089 active, AudioRecord unsilenced")
             else:

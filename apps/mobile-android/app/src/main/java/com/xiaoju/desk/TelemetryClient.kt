@@ -19,12 +19,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Zero-dependency anonymous install heartbeat + in-app update checker & APK installer for Android.
- * - Uses a random UUID v4 stored in SharedPreferences (never collects IMEI / Android ID / IP).
- * - Checks custom XIAOJU_UPDATE_ENDPOINT first (if configured), then falls back to GitHub Releases.
- * - Downloads APK via CN-accessible mirror (gh-proxy.com) first, falling back to direct GitHub.
- */
+// Install only a signed release matching both the GitHub digest and the installed APK signer.
 class TelemetryClient(context: Context) {
 
     private val appContext = context.applicationContext
@@ -36,10 +31,26 @@ class TelemetryClient(context: Context) {
     @Volatile
     private var cachedResultJson: String = ""
 
-    fun isEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, true)
+    fun isEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, BuildConfig.UPDATE_ENDPOINT.isNotBlank())
+
+    private val dnt = System.getenv("DO_NOT_TRACK").orEmpty() in listOf("1", "true", "TRUE")
+    fun statisticsAvailable() = !dnt && resolveEndpoint().startsWith("https://")
+
+    fun needsStatisticsNotice() = BuildConfig.OFFICIAL_BUILD && statisticsAvailable() &&
+        resolveEndpoint() == BuildConfig.UPDATE_ENDPOINT && isEnabled() && !prefs.contains("statistics_opt_in")
+
+    fun statisticsEnabled() = prefs.getBoolean("statistics_opt_in", false)
+
+    fun setStatisticsEnabled(enabled: Boolean) {
+        val edit = prefs.edit().putBoolean("statistics_opt_in", enabled)
+        edit.apply()
+        if (enabled) heartbeat()
+    }
 
     fun setEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_ENABLED, enabled).apply()
+        val edit = prefs.edit().putBoolean(KEY_ENABLED, enabled)
+        if (!isEnabled() && !prefs.contains("statistics_opt_in")) edit.putBoolean("statistics_opt_in", false)
+        edit.apply()
     }
 
     fun getCachedUpdateJson(): String = cachedResultJson
@@ -97,13 +108,19 @@ class TelemetryClient(context: Context) {
             val latestVer = tag.trimStart('v', 'V').ifEmpty { currentVer }
             val hasUpdate = isNewerVersion(latestVer, currentVer)
             var apkUrl = ""
+            var digest = ""
             val assets = obj.optJSONArray("assets")
+            val suffix = if (Build.SUPPORTED_64_BIT_ABIS.firstOrNull() == "x86_64") "-x86_64" else ""
+            val name = "XiaoJu-Desk-$tag-android$suffix.apk"
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val a = assets.optJSONObject(i) ?: continue
-                    val name = a.optString("name", "").lowercase()
                     val url = a.optString("browser_download_url", "")
-                    if (name.endsWith(".apk") && url.isNotEmpty()) {
+                    val hash = a.optString("digest")
+                    if (tag.matches(Regex("v[0-9]+[.][0-9]+[.][0-9]+")) &&
+                        url == "https://github.com/fang-unknown/xiaoju-desk-app/releases/download/$tag/$name" &&
+                        hash.matches(Regex("sha256:[a-f0-9]{64}"))) {
+                        digest = hash.removePrefix("sha256:")
                         apkUrl = url
                         break
                     }
@@ -116,6 +133,7 @@ class TelemetryClient(context: Context) {
                 .put("latest_ver", latestVer)
                 .put("has_update", hasUpdate)
                 .put("download_url", apkUrl)
+                .put("sha256", digest)
                 .put("release_url", releaseUrl)
                 .put("changelog", changelog)
                 .put("source", "github")
@@ -126,23 +144,19 @@ class TelemetryClient(context: Context) {
         }
     }
 
-    fun checkForUpdatesAsync(manual: Boolean = false, onResult: ((String) -> Unit)? = null) {
+    fun heartbeat() {
+        if (!statisticsEnabled() || !statisticsAvailable()) return
         executor.execute {
-            val currentVer = BuildConfig.VERSION_NAME
             val endpoint = resolveEndpoint()
-            val allowed = isEnabled()
             val today = utcDayStamp()
-
-            var endpointObj: JSONObject? = null
-            var endpointErr: String? = null
-
-            if (endpoint.isNotEmpty()) {
-                val shouldRecordHeartbeat = allowed && prefs.getString(KEY_LAST_PING_DAY, "") != today
-                val installId = if (shouldRecordHeartbeat) ensureInstallId() else ""
+            if (statisticsEnabled() && !dnt && endpoint.startsWith("https://") &&
+                prefs.getString(KEY_LAST_PING_DAY, "") != today) {
+                val installId = ensureInstallId()
                 val payload = JSONObject()
                     .put("install_id", installId)
                     .put("platform", "android")
-                    .put("app_ver", currentVer)
+                    .put("arch", Build.SUPPORTED_ABIS.firstOrNull().orEmpty())
+                    .put("app_ver", BuildConfig.VERSION_NAME)
                     .put("os_ver", "Android ${Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT}")
                     .toString()
 
@@ -152,59 +166,73 @@ class TelemetryClient(context: Context) {
                         requestMethod = "POST"
                         connectTimeout = 4500
                         readTimeout = 6000
+                        instanceFollowRedirects = false
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
                     val code = conn.responseCode
-                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                    val body = stream?.let { s ->
-                        BufferedReader(InputStreamReader(s, Charsets.UTF_8)).use { it.readText() }
-                    }.orEmpty()
-                    if (code in 200..299 && body.isNotEmpty()) {
-                        val obj = JSONObject(body)
-                        val latestVer = obj.optString("latest_ver", currentVer).trimStart('v', 'V')
-                        val hasUpd = obj.optBoolean("has_update", isNewerVersion(latestVer, currentVer))
-                        obj.put("current_ver", currentVer)
-                        obj.put("latest_ver", latestVer)
-                        obj.put("has_update", hasUpd)
-                        endpointObj = obj
-                        if (allowed) {
-                            prefs.edit().putString(KEY_LAST_PING_DAY, today).apply()
-                        }
-                    } else {
-                        endpointErr = "HTTP $code"
-                    }
-                } catch (e: Exception) {
-                    endpointErr = e.message ?: "网络请求失败"
+                    if (code in 200..299) prefs.edit().putString(KEY_LAST_PING_DAY, today).apply()
+                } catch (_: Exception) {
+                    // Optional statistics must not prevent a manual update check.
                 } finally {
                     conn?.disconnect()
                 }
             }
+        }
+    }
 
-            // If custom endpoint already reports a newer version with download_url, use it;
-            // otherwise fall back to GitHub Releases latest so newly published releases are always found.
-            val finalObj: JSONObject = if (endpointObj != null &&
-                endpointObj.optBoolean("has_update", false) &&
-                endpointObj.optString("download_url", "").isNotBlank()
-            ) {
-                endpointObj
-            } else {
-                val ghObj = checkGitHubLatestRelease(currentVer)
-                when {
-                    ghObj != null -> ghObj
-                    endpointObj != null -> endpointObj
-                    else -> JSONObject()
-                        .put("current_ver", currentVer)
-                        .put("latest_ver", currentVer)
-                        .put("has_update", false)
-                        .put("error", if (manual) (endpointErr ?: "无法连接更新服务器，请检查网络") else JSONObject.NULL)
-                }
-            }
-
+    fun checkForUpdatesAsync(manual: Boolean = false, onResult: ((String) -> Unit)? = null) {
+        executor.execute {
+            val currentVer = BuildConfig.VERSION_NAME
+            if (!manual && (!isEnabled() || dnt)) return@execute
+            val finalObj = checkGitHubLatestRelease(currentVer) ?: JSONObject()
+                .put("current_ver", currentVer)
+                .put("has_update", false)
+                .put("error", "无法连接 GitHub，请检查网络")
             val resStr = finalObj.toString()
             cachedResultJson = resStr
             onResult?.invoke(resStr)
+        }
+    }
+
+    private fun releaseFile(url: String): ByteArray {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 6000
+            connection.readTimeout = 10000
+            return connection.inputStream.use { stream ->
+                val buffer = java.io.ByteArrayOutputStream()
+                val block = ByteArray(2048)
+                while (true) {
+                    val n = stream.read(block)
+                    if (n < 0) break
+                    check(buffer.size() + n <= 16384) { "签名文件过大" }
+                    buffer.write(block, 0, n)
+                }
+                buffer.toByteArray()
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun verifyRelease(url: String, expected: String) {
+        val base = url.substringBeforeLast('/')
+        val manifest = releaseFile("$base/SHA256SUMS")
+        val signature = releaseFile("$base/SHA256SUMS.sig")
+        val key = appContext.assets.open("oled-display/release-key.pem").bufferedReader().useLines {
+            it.filterNot { line -> line.startsWith("-----") }.joinToString("")
+        }
+        val publicKey = java.security.KeyFactory.getInstance("RSA").generatePublic(
+            java.security.spec.X509EncodedKeySpec(android.util.Base64.decode(key, android.util.Base64.DEFAULT))
+        )
+        val verifier = java.security.Signature.getInstance("SHA256withRSA")
+        verifier.initVerify(publicKey)
+        verifier.update(manifest)
+        check(verifier.verify(signature) &&
+            "$expected  ${url.substringAfterLast('/')}" in manifest.decodeToString().lines()) {
+            "发行签名校验失败，已取消安装"
         }
     }
 
@@ -228,10 +256,15 @@ class TelemetryClient(context: Context) {
         }
         downloadExecutor.execute {
             try {
+                val release = checkGitHubLatestRelease(BuildConfig.VERSION_NAME)
+                    ?: error("无法获取官方发布信息")
+                check(release.optBoolean("has_update") && release.optString("download_url") == rawUrl) {
+                    "未找到匹配的官方新版安装包，请重新检查更新"
+                }
+                val expected = release.getString("sha256")
+                verifyRelease(rawUrl, expected)
                 // On Android 8+, check "install unknown apps" permission before downloading
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    !appContext.packageManager.canRequestPackageInstalls()
-                ) {
+                if (!appContext.packageManager.canRequestPackageInstalls()) {
                     onProgress(
                         JSONObject()
                             .put("state", "need_permission")
@@ -250,26 +283,14 @@ class TelemetryClient(context: Context) {
                     return@execute
                 }
 
-                val candidates = if (rawUrl.startsWith("https://github.com/fang-unknown/xiaoju-desk-app/")) {
-                    GH_MIRROR_PREFIXES.map { "$it$rawUrl" } + rawUrl
-                } else {
-                    listOf(rawUrl)
-                }
-
                 val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
                 val apkFile = File(updatesDir, "xiaoju-update.apk")
                 if (apkFile.exists()) apkFile.delete()
 
                 var downloaded = false
                 var lastErr = "下载失败"
-                for ((idx, cand) in candidates.withIndex()) {
-                    val label = if (candidates.size > 1 && idx < GH_MIRROR_PREFIXES.size) {
-                        "国内加速节点 ${idx + 1}"
-                    } else if (candidates.size > 1) {
-                        "GitHub 直连"
-                    } else {
-                        "官方高速通道"
-                    }
+                val label = "GitHub"
+                run download@{
                     onProgress(
                         JSONObject()
                             .put("state", "downloading")
@@ -279,7 +300,7 @@ class TelemetryClient(context: Context) {
                     )
                     var conn: HttpURLConnection? = null
                     try {
-                        conn = (URL(cand).openConnection() as HttpURLConnection).apply {
+                        conn = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
                             requestMethod = "GET"
                             instanceFollowRedirects = true
                             connectTimeout = 10000
@@ -289,8 +310,9 @@ class TelemetryClient(context: Context) {
                         val code = conn.responseCode
                         if (code !in 200..299) {
                             lastErr = "$label 返回 HTTP $code"
-                            continue
+                            return@download
                         }
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
                         val totalBytes = conn.contentLengthLong
                         var readBytes = 0L
                         var lastEmitPct = -1
@@ -301,6 +323,7 @@ class TelemetryClient(context: Context) {
                                 while (true) {
                                     val n = input.read(buf)
                                     if (n <= 0) break
+                                    digest.update(buf, 0, n)
                                     output.write(buf, 0, n)
                                     readBytes += n
                                     val now = System.currentTimeMillis()
@@ -308,7 +331,7 @@ class TelemetryClient(context: Context) {
                                     if (pct != lastEmitPct && (now - lastEmitAt >= 250 || pct >= 99)) {
                                         lastEmitPct = pct
                                         lastEmitAt = now
-                                        val mb = String.format("%.1f", readBytes / (1024.0 * 1024.0))
+                                        val mb = String.format(java.util.Locale.ROOT, "%.1f", readBytes / (1024.0 * 1024.0))
                                         val msg = if (totalBytes > 0) "下载中 $pct%（${mb} MB）" else "已下载 ${mb} MB…"
                                         onProgress(
                                             JSONObject()
@@ -321,17 +344,21 @@ class TelemetryClient(context: Context) {
                                 }
                             }
                         }
-                        // Validate APK size (> 1 MB) and ZIP header ("PK")
-                        if (apkFile.length() > 1024 * 1024) {
-                            val hdr = ByteArray(2)
-                            apkFile.inputStream().use { it.read(hdr) }
-                            if (hdr[0] == 'P'.code.toByte() && hdr[1] == 'K'.code.toByte()) {
-                                downloaded = true
-                                break
-                            }
+                        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                        check(actual == expected) { "APK SHA-256 校验失败" }
+                        val pm = appContext.packageManager
+                        @Suppress("DEPRECATION")
+                        val signatures = android.content.pm.PackageManager.GET_SIGNATURES
+                        val archive = pm.getPackageArchiveInfo(apkFile.path, signatures)
+                        val installed = pm.getPackageInfo(appContext.packageName, signatures)
+                        @Suppress("DEPRECATION")
+                        check(archive != null && archive.packageName == installed.packageName &&
+                            archive.versionCode > installed.versionCode &&
+                            !archive.signatures.isNullOrEmpty() &&
+                            archive.signatures.contentEquals(installed.signatures)) {
+                            "APK 包名、版本或签名与当前应用不兼容"
                         }
-                        lastErr = "$label 下载的安装包不完整"
-                        apkFile.delete()
+                        downloaded = true
                     } catch (e: Exception) {
                         lastErr = "$label 失败: ${e.message ?: "网络异常"}"
                         apkFile.delete()
@@ -392,10 +419,5 @@ class TelemetryClient(context: Context) {
         private const val KEY_ENDPOINT = "endpoint_override"
         private const val GITHUB_RELEASES_LATEST_API =
             "https://api.github.com/repos/fang-unknown/xiaoju-desk-app/releases/latest"
-        private val GH_MIRROR_PREFIXES = listOf(
-            "https://gh-proxy.com/",
-            "https://ghproxy.net/",
-            "https://wget.la/",
-        )
     }
 }

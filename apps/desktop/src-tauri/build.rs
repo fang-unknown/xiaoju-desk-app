@@ -18,6 +18,11 @@ fn main() {
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     if target_os == "macos" {
+        // Tauri validates nested executables before signing the outer app.
+        // Unlike arm64, ld does not ad-hoc sign Intel executables by default.
+        if target_arch == "x86_64" {
+            println!("cargo:rustc-link-arg-bins=-Wl,-adhoc_codesign");
+        }
         let helpers_dir = std::path::PathBuf::from(&manifest_dir).join("helpers");
         let _ = std::fs::create_dir_all(&helpers_dir);
         let swift_target = match target_arch.as_str() {
@@ -84,7 +89,7 @@ fn main() {
             .compile("sherpa_bridge");
         println!("cargo:rustc-link-search=native={}", libs_dir.display());
         println!("cargo:rustc-link-lib=dylib=sherpa-onnx-c-api");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+        // tauri-build emits the Frameworks rpath for the bundled macOS libraries.
         if std::env::var("PROFILE").as_deref() != Ok("release") {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", libs_dir.display());
         }

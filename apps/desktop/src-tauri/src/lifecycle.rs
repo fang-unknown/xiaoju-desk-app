@@ -20,6 +20,7 @@ pub fn unregister_child_pid(pid: u32) {
 
 /// Register a spawned `std::process::Child` and reap it on a background thread
 /// so exited helpers never linger as `<defunct>` zombies.
+#[cfg(target_os = "macos")]
 pub fn track_and_reap_child(mut child: std::process::Child) {
     let pid = child.id();
     register_child_pid(pid);

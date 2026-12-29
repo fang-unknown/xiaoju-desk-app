@@ -11,17 +11,23 @@ android {
         applicationId = "com.xiaoju.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
 
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
-
+        buildConfigField("boolean", "OFFICIAL_BUILD", (System.getenv("XIAOJU_OFFICIAL_BUILD") == "1").toString())
         val updateEndpoint = (project.findProperty("XIAOJU_UPDATE_ENDPOINT") as String?)
             ?: System.getenv("XIAOJU_UPDATE_ENDPOINT")
             ?: ""
         buildConfigField("String", "UPDATE_ENDPOINT", "\"${updateEndpoint.replace("\"", "\\\"")}\"")
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = true
+        }
     }
 
     buildFeatures {
@@ -44,11 +50,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-            signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (!System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -69,13 +72,22 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            excludes += setOf("**/libsherpa-onnx-cxx-api.so")
+            excludes += setOf("**/libsherpa-onnx-cxx-api.so", "**/armeabi-v7a/*.so", "**/x86/*.so")
         }
     }
 }
 
+// Legacy Android clients may install either APK. Both must run on ARM64.
+androidComponents.onVariants { variant ->
+    variant.outputs.filter { output ->
+        output.filters.any { it.identifier == "x86_64" }
+    }.forEach { it.enabled.set(false) }
+}
+
 val syncOledAssets by tasks.registering(Sync::class) {
     from(rootProject.file("../oled-display"))
+    from(rootProject.file("../../THIRD_PARTY_NOTICES.md"))
+    from(rootProject.file("../../scripts/release-key.pem"))
     into(layout.projectDirectory.dir("src/main/assets/oled-display"))
 }
 
@@ -84,9 +96,8 @@ tasks.named("preBuild").configure {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.appcompat:appcompat:1.8.0")
+    implementation("androidx.webkit:webkit:1.18.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.zxing:core:3.5.3")
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))

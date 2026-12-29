@@ -11,6 +11,8 @@ final class TelemetryClient {
     private let keyEnabled = "xiaoju.telemetry.enabled"
     private let keyInstallId = "xiaoju.telemetry.install_id"
     private let keyEndpoint = "xiaoju.telemetry.endpoint"
+    private let keyCheckedDay = "xiaoju.updates.checkedDay"
+    private var sending = false
     private let keyLastPingDay = "xiaoju.telemetry.last_ping_day"
 
     private let cacheLock = NSLock()
@@ -30,13 +32,32 @@ final class TelemetryClient {
 
     private init() {
         if defaults.object(forKey: keyEnabled) == nil {
-            defaults.set(true, forKey: keyEnabled)
+            defaults.set(!resolveEndpoint().isEmpty, forKey: keyEnabled)
+        }
+    }
+
+    var statisticsAvailable: Bool { resolveEndpoint().hasPrefix("https://") }
+
+    var needsStatisticsNotice: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "XiaoJuOfficialBuild") as? String == "1" &&
+        ProcessInfo.processInfo.environment["DO_NOT_TRACK"] != "1" &&
+        statisticsAvailable && isEnabled && defaults.object(forKey: "xiaoju.statistics.optIn") == nil
+    }
+
+    var statisticsEnabled: Bool {
+        get { defaults.bool(forKey: "xiaoju.statistics.optIn") }
+        set {
+            defaults.set(newValue, forKey: "xiaoju.statistics.optIn")
+            if newValue { heartbeat() }
         }
     }
 
     var isEnabled: Bool {
         get { defaults.bool(forKey: keyEnabled) }
-        set { defaults.set(newValue, forKey: keyEnabled) }
+        set {
+            if !isEnabled && defaults.object(forKey: "xiaoju.statistics.optIn") == nil { statisticsEnabled = false }
+            defaults.set(newValue, forKey: keyEnabled)
+        }
     }
 
     private var currentAppVersion: String {
@@ -71,13 +92,40 @@ final class TelemetryClient {
         return "day-\(day)"
     }
 
+    // Called on the main thread at foreground entry and while the display stays active.
+    func heartbeat() {
+        let today = utcDayStamp()
+        guard !sending, statisticsEnabled, statisticsAvailable,
+              ProcessInfo.processInfo.environment["DO_NOT_TRACK"] != "1",
+              defaults.string(forKey: keyLastPingDay) != today,
+              let url = URL(string: resolveEndpoint()) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "install_id": ensureInstallId(), "platform": "ios", "app_ver": currentAppVersion,
+            "os_ver": "iOS \(UIDevice.current.systemVersion)"
+        ])
+        sending = true
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
+            let ok = (200...299).contains((response as? HTTPURLResponse)?.statusCode ?? 0)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sending = false
+                if ok { self.defaults.set(today, forKey: self.keyLastPingDay) }
+            }
+        }.resume()
+    }
+
     func checkForUpdates(manual: Bool = false, completion: ((String) -> Void)? = nil) {
         let curVer = currentAppVersion
         let endpoint = resolveEndpoint()
-        let allowed = isEnabled
+        let dnt = ProcessInfo.processInfo.environment["DO_NOT_TRACK"] == "1"
+        let allowed = isEnabled && !dnt
         let today = utcDayStamp()
 
-        if endpoint.isEmpty {
+        if !endpoint.hasPrefix("https://") {
             if manual {
                 let err = serializeJSON([
                     "current_ver": curVer,
@@ -92,15 +140,13 @@ final class TelemetryClient {
         }
 
         if !manual {
-            if !allowed || defaults.string(forKey: keyLastPingDay) == today {
+            if !allowed || defaults.string(forKey: keyCheckedDay) == today {
                 return
             }
         }
 
         guard let url = URL(string: endpoint) else { return }
-        let installId = allowed ? ensureInstallId() : ""
         let payload: [String: Any] = [
-            "install_id": installId,
             "platform": "ios",
             "app_ver": curVer,
             "os_ver": "iOS \(UIDevice.current.systemVersion)",
@@ -134,7 +180,7 @@ final class TelemetryClient {
                 let jsonStr = self.serializeJSON(obj)
                 self.cachedUpdateJSON = jsonStr
                 if allowed {
-                    self.defaults.set(today, forKey: self.keyLastPingDay)
+                    self.defaults.set(today, forKey: self.keyCheckedDay)
                 }
                 completion?(jsonStr)
             } else if manual {

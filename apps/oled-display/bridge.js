@@ -8,6 +8,7 @@
   let noSleepActive = false;
   let wakeHintEl = null;
   let eventSource = null;
+  let connectionGeneration = 0;
   let currentMode = window.XiaoJuNative?.getMode?.() || 'pwa';
   let apiBase = (window.XiaoJuNative?.getDesktopBaseUrl?.() || '').replace(/\/+$/, '');
   const TOKEN_KEY = 'xiaoju_lan_token';
@@ -94,12 +95,12 @@
     if (authBannerEl || !document.body) return;
     const el = document.createElement('div');
     el.style.cssText =
-      'position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:10000;' +
+      'position:fixed;left:50%;top:max(18px,env(safe-area-inset-top));width:max-content;max-width:calc(100vw - 24px);box-sizing:border-box;transform:translateX(-50%);z-index:10000;' +
       'padding:10px 16px;border-radius:14px;background:rgba(15,23,42,0.92);' +
       'border:1px solid rgba(255,159,10,0.65);color:#fff;font-size:12px;' +
       'font-family:-apple-system,"PingFang SC",sans-serif;display:flex;align-items:center;gap:10px;' +
       'backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);';
-    el.innerHTML = '<span>🔒 局域网安全锁已开启</span>';
+    el.innerHTML = '<span>请在电脑「总览 → 连接副屏」查看 6 位配对码</span>';
     if (window.XiaoJuNative && typeof window.XiaoJuNative.scanPairingQr === 'function') {
       const scanBtn = document.createElement('button');
       scanBtn.type = 'button';
@@ -115,7 +116,7 @@
     }
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.textContent = '输配对码';
+    btn.textContent = '输入配对码';
     btn.style.cssText =
       'padding:4px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.28);' +
       'background:rgba(255,255,255,0.12);color:#fff;font-size:11px;cursor:pointer;';
@@ -125,6 +126,7 @@
       const clean = String(entered || '').replace(/[\s-]+/g, '').trim();
       if (clean) setLanToken(clean);
     });
+    btn.style.flexShrink = '0';
     el.appendChild(btn);
     document.body.appendChild(el);
     authBannerEl = el;
@@ -168,7 +170,9 @@
         }
         nextInit = Object.assign({}, init || {}, { headers });
       }
+      const generation = connectionGeneration;
       return nativeFetch(url, nextInit).then((resp) => {
+        if (isApiReq && generation !== connectionGeneration) throw new DOMException('连接已切换', 'AbortError');
         if (resp && resp.status === 401 && isApiReq) {
           showAuthBanner();
         } else if (resp && resp.ok && isApiReq && authBannerEl) {
@@ -378,6 +382,7 @@
     try {
       const es = new EventSource(streamUrl);
       es.onmessage = (ev) => {
+        if (eventSource !== es) return;
         try {
           const msg = JSON.parse(ev.data);
           if (!msg || !msg.type) return;
@@ -478,6 +483,7 @@
         } catch (_) {}
       };
       es.onerror = () => {
+        if (eventSource !== es) return;
         if (es.readyState === EventSource.CLOSED) {
           try { es.close(); } catch (_) {}
           if (eventSource === es) eventSource = null;
@@ -524,8 +530,12 @@
       try { window.XiaoJuNative?.scanPairingQr?.(); } catch (_) {}
     },
     onModeChange(mode, baseUrl) {
+      const previousMode = currentMode;
+      const previousBase = apiBase;
       currentMode = mode || 'standalone';
       apiBase = (baseUrl || '').replace(/\/+$/, '');
+      const changed = previousMode !== currentMode || previousBase !== apiBase;
+      if (changed) connectionGeneration++;
       if (currentMode === 'standalone') {
         hideAuthBanner();
       } else {
@@ -537,11 +547,11 @@
         } catch (_) {}
       }
       connectEventStream();
-      if (currentMode === 'paired') {
+      if (changed && currentMode === 'paired') {
         this.haptic('medium');
       }
       window.dispatchEvent(new CustomEvent('xiaoju:mode', {
-        detail: { mode: currentMode, apiBase },
+        detail: { mode: currentMode, apiBase, changed },
       }));
     },
     haptic(style = 'light') {
@@ -577,7 +587,7 @@
           return Boolean(window.XiaoJuNative.isPairedMicEnabled());
         }
       } catch (_) {}
-      return true;
+      return false;
     },
     setPairedMicEnabled(enabled) {
       try { window.XiaoJuNative?.setPairedMicEnabled?.(Boolean(enabled)); } catch (_) {}

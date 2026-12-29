@@ -126,13 +126,16 @@ class MainActivity : AppCompatActivity() {
     private var forceStandalone: Boolean = false
 
     @Volatile
-    private var pairedMicEnabled: Boolean = true
+    private var pairedMicEnabled: Boolean = false
+    @Volatile private var resumedForAudio = false
 
     @Volatile
     private var healthThreadRunning: Boolean = false
-    private var healthThread: Thread? = null
+    @Volatile private var healthThread: Thread? = null
 
-    private var micPermissionRequested = false
+    @Volatile private var micPermissionRequested = false
+    @Volatile private var pendingMicDesktop = ""
+    private var awaitingMicSettings = false
 
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -149,19 +152,10 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_RECORD_AUDIO = 1001
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.BLACK)
-            overScrollMode = View.OVER_SCROLL_NEVER
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-        }
-        setContentView(webView)
+        createOledView()
         configureImmersiveOledWindow()
 
         ambientMeter = AmbientAudioMeter(this) { energy, beat, bands ->
@@ -191,7 +185,7 @@ class MainActivity : AppCompatActivity() {
             lanPairTokenMap[lastDesktopUrl]?.let { if (it.isNotEmpty()) lanPairToken = it }
         }
 
-        micStreamer = MicStreamHelper(this, { desktopBaseUrl }, { lanPairToken })
+        micStreamer = MicStreamHelper(this, { if (canStreamMic()) desktopBaseUrl else "" }, { url -> lanPairTokenMap[url].orEmpty() })
         telemetry = TelemetryClient(this)
         standaloneSpeaker = StandaloneVoiceSpeaker(this) { speaking ->
             standaloneVoice.setSpeakingMuted(speaking)
@@ -275,7 +269,8 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
-        pairedMicEnabled = prefs.getBoolean("paired_mic_enabled", true)
+        // A saved desktop or RECORD_AUDIO permission is not consent to stream.
+        pairedMicEnabled = prefs.getBoolean("paired_mic_enabled", false)
 
         val bridge = XiaoJuNativeBridge(
             activity = this,
@@ -283,12 +278,19 @@ class MainActivity : AppCompatActivity() {
             desktopUrlProvider = { desktopBaseUrl },
             onStartAmbientFft = { ambientMeter.start() },
             onStopAmbientFft = { ambientMeter.stop() },
-            onStartMicStream = { micStreamer.start() },
+            onStartMicStream = { canStreamMic() && micStreamer.start() },
             onStopMicStream = { micStreamer.stop() },
             onStartFaceTrack = { ms -> faceTracker.start(ms) },
             onStopFaceTrack = { faceTracker.stop() },
             pairedMicEnabledProvider = { pairedMicEnabled },
+            onRequestMicrophone = { requestMicrophone() },
             onSetPairedMicEnabled = { enabled ->
+                if (enabled && !hasAudioPermission()) {
+                    pendingMicDesktop = desktopBaseUrl
+                    requestMicrophone()
+                    return@XiaoJuNativeBridge
+                }
+                pendingMicDesktop = ""
                 pairedMicEnabled = enabled
                 prefs.edit().putBoolean("paired_mic_enabled", enabled).apply()
                 if (enabled) {
@@ -302,8 +304,7 @@ class MainActivity : AppCompatActivity() {
                 syncStandaloneVoiceState()
             },
             onTriggerStandaloneListen = {
-                if (currentMode == "standalone") {
-                    ensureAudioPermissionForStandalone()
+                if (resumedForAudio && currentMode == "standalone" && hasAudioPermission()) {
                     standaloneVoice.triggerManualListen()
                 }
             },
@@ -337,12 +338,8 @@ class MainActivity : AppCompatActivity() {
                     forceStandalone = false
                     lastDesktopUrl = clean
                     prefs.edit().putString("last_desktop_url", clean).apply()
-                    activateTokenForDesktop(clean)
-                    currentMode = "paired"
-                    desktopBaseUrl = clean
-                    ambientMeter.stop()
-                    standaloneVoice.stop()
-                    ensurePairedMicStreaming()
+                    // The health probe is the single authority for manual connections.
+                    probeManualTarget()
                 } else {
                     if (desktopBaseUrl.isNotEmpty()) {
                         lastDesktopUrl = desktopBaseUrl
@@ -353,8 +350,8 @@ class MainActivity : AppCompatActivity() {
                     desktopBaseUrl = ""
                     micStreamer.stop()
                     syncStandaloneVoiceState()
+                    notifyModeToWebView()
                 }
-                notifyModeToWebView()
             },
             onReconnectDesktop = {
                 forceStandalone = false
@@ -366,7 +363,7 @@ class MainActivity : AppCompatActivity() {
                         list.size > 1 && preferred.isNotEmpty() && list.any { it.url == preferred } -> preferred
                         else -> ""
                     }
-                    if (picked.isNotEmpty()) {
+                    if (picked.isNotEmpty() && probeDesktopPing(picked) && !forceStandalone) {
                         lastDesktopUrl = picked
                         prefs.edit().putString("last_desktop_url", picked).apply()
                         activateTokenForDesktop(picked)
@@ -419,43 +416,8 @@ class MainActivity : AppCompatActivity() {
             onUpdateProgress = { json -> notifyUpdateProgressToWebView(json) },
         )
         nativeBridge = bridge
-        webView.addJavascriptInterface(bridge, "XiaoJuNative")
-
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
-
-        webView.webChromeClient = object : android.webkit.WebChromeClient() {
-            override fun onConsoleMessage(cm: android.webkit.ConsoleMessage): Boolean {
-                val msg = cm.message()
-                if (msg.contains("[XiaoJuVoice]")) {
-                    android.util.Log.i("XiaoJuVoice", msg)
-                } else if (cm.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
-                    android.util.Log.e("XiaoJuWebView", "${cm.sourceId()}:${cm.lineNumber()} $msg")
-                }
-                return super.onConsoleMessage(cm)
-            }
-        }
-
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest,
-            ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
-            }
-
-            override fun onPageFinished(view: WebView, url: String) {
-                notifyModeToWebView()
-            }
-        }
-
-        val localIndexUrl = listOf(
-            "https",
-            "://",
-            "appassets.androidplatform.net/assets/oled-display/index.html",
-        ).joinToString("")
-        webView.loadUrl(localIndexUrl)
+        bridge.statisticsWindowFocused = hasWindowFocus()
+        loadOledPage(bridge)
 
         discovery = DesktopDiscovery(
             context = this,
@@ -463,7 +425,7 @@ class MainActivity : AppCompatActivity() {
                 detectedDesktopUrl = baseUrl
                 notifyDesktopAvailableToWebView(baseUrl)
                 // 手动独立模式不自动劫持
-                if (forceStandalone) return@DesktopDiscovery
+                if (forceStandalone || !probeDesktopPing(baseUrl)) return@DesktopDiscovery
                 // 若已有手动/扫码绑定的桌面端：只有当旧地址依然在线时才锁住；
                 // 如果电脑切了 Wi-Fi 导致旧 IP 已经 ping 不通，则自动切到新发现的桌面端并提示！
                 if (manualDesktopUrl.isNotEmpty() && manualDesktopUrl != baseUrl) {
@@ -491,6 +453,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     baseUrl
                 }
+                if (forceStandalone) return@DesktopDiscovery
                 lastDesktopUrl = target
                 prefs.edit().putString("last_desktop_url", target).apply()
                 activateTokenForDesktop(target)
@@ -584,13 +547,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val heartbeatTick = object : Runnable {
+        override fun run() {
+            telemetry.heartbeat()
+            webView.postDelayed(this, 15 * 60 * 1000L)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        nativeBridge?.statisticsWindowFocused = hasFocus
+    }
+
     override fun onResume() {
         super.onResume()
-        if (::webView.isInitialized) webView.onResume()
+        resumedForAudio = true
+        nativeBridge?.statisticsWindowFocused = hasWindowFocus()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.removeCallbacks(heartbeatTick)
+            webView.post(heartbeatTick)
+        }
         configureImmersiveOledWindow()
         discovery.start()
         startManualHealthMonitor()
         motionHelper.start()
+        applyPendingMicChoice()
+        if (awaitingMicSettings) {
+            awaitingMicSettings = false
+            pendingMicDesktop = ""
+        }
         ensurePairedMicStreaming()
         syncStandaloneVoiceState()
         MediaObserverService.ensureRebind(this)
@@ -621,15 +607,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun probeManualTarget() = runOnUiThread {
+        micStreamer.stop()
+        currentMode = "standalone"
+        desktopBaseUrl = ""
+        notifyModeToWebView()
+        startManualHealthMonitor()
+    }
+
     private fun startManualHealthMonitor() {
         stopManualHealthMonitor()
         healthThreadRunning = true
         val t = Thread {
             var missCount = 0
-            while (healthThreadRunning) {
+            while (healthThreadRunning && healthThread === Thread.currentThread()) {
                 val target = manualDesktopUrl.trim().trimEnd('/')
                 if (!forceStandalone && target.isNotEmpty()) {
                     val alive = probeDesktopPing(target)
+                    if (healthThread !== Thread.currentThread() || !healthThreadRunning) return@Thread
+                    if (forceStandalone || manualDesktopUrl != target) continue
                     if (alive) {
                         missCount = 0
                         if (currentMode != "paired" || desktopBaseUrl != target) {
@@ -644,6 +640,13 @@ class MainActivity : AppCompatActivity() {
                         }
                     } else {
                         missCount += 1
+                        if (missCount == 1 && currentMode == "standalone") {
+                            runOnUiThread {
+                                if (!forceStandalone && manualDesktopUrl == target && currentMode == "standalone") {
+                                    webView.evaluateJavascript("window.dispatchEvent(new Event('xiaoju:connection-failed'))", null)
+                                }
+                            }
+                        }
                         if (currentMode == "paired" && desktopBaseUrl == target && missCount >= 2) {
                             currentMode = "standalone"
                             desktopBaseUrl = ""
@@ -679,25 +682,45 @@ class MainActivity : AppCompatActivity() {
         healthThread = null
     }
 
+    private fun canStreamMic() = resumedForAudio && pairedMicEnabled &&
+        currentMode == "paired" && desktopBaseUrl.isNotEmpty()
+
     private fun ensurePairedMicStreaming() {
-        if (!pairedMicEnabled || currentMode != "paired" || desktopBaseUrl.isEmpty()) {
+        if (!canStreamMic()) {
             micStreamer.stop()
             return
         }
-        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) {
+        if (hasAudioPermission()) {
             micStreamer.start()
-        } else if (!micPermissionRequested) {
-            micPermissionRequested = true
-            runOnUiThread {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQ_RECORD_AUDIO,
-                )
-            }
+        } else {
+            micStreamer.stop()
+            if (!micPermissionRequested) requestMicrophone()
         }
+    }
+
+    private fun hasAudioPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    // Return to system settings only after an explicit retry following denial.
+    private fun requestMicrophone() = runOnUiThread {
+        if (hasAudioPermission()) return@runOnUiThread
+        if (micPermissionRequested && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            awaitingMicSettings = true
+            nativeBridge?.openMicrophoneSettings()
+            return@runOnUiThread
+        }
+        micPermissionRequested = true
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+    }
+
+    private fun applyPendingMicChoice() {
+        if (pendingMicDesktop.isEmpty() || !hasAudioPermission()) return
+        if (currentMode == "paired" && pendingMicDesktop == desktopBaseUrl) {
+            pairedMicEnabled = true
+            getSharedPreferences("xiaoju_prefs", MODE_PRIVATE).edit().putBoolean("paired_mic_enabled", true).apply()
+        }
+        pendingMicDesktop = ""
     }
 
     override fun onRequestPermissionsResult(
@@ -706,29 +729,12 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_RECORD_AUDIO &&
-            grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
-            ensurePairedMicStreaming()
-            syncStandaloneVoiceState()
-        }
-    }
-
-    private fun ensureAudioPermissionForStandalone(): Boolean {
-        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        if (!granted && !micPermissionRequested) {
-            micPermissionRequested = true
-            runOnUiThread {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQ_RECORD_AUDIO,
-                )
-            }
-        }
-        return granted
+        if (requestCode != REQ_RECORD_AUDIO) return
+        applyPendingMicChoice()
+        pendingMicDesktop = ""
+        ensurePairedMicStreaming()
+        syncStandaloneVoiceState()
+        webView.evaluateJavascript("window.onXiaoJuAppResume?.()", null)
     }
 
     private fun syncStandaloneVoiceState() {
@@ -738,13 +744,19 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             JSONObject()
         }
-        val shouldRun = currentMode == "standalone"
+        val shouldRun = resumedForAudio && currentMode == "standalone"
         if (!shouldRun) {
             standaloneVoice.stop()
             return
         }
-        val enabled = o.optBoolean("enabled", true)
-        if (enabled) ensureAudioPermissionForStandalone()
+        val ready = if (o.optString("asrMode") == "online") {
+            o.optString("asrBaseUrl").isNotBlank() && o.optString("asrModel").isNotBlank()
+        } else {
+            standaloneVoice.isOfflineAsrInstalled()
+        }
+        val wakeRequested = o.optBoolean("enabled", true)
+        if (ready && wakeRequested && !hasAudioPermission() && !micPermissionRequested) requestMicrophone()
+        val enabled = wakeRequested && ready && hasAudioPermission()
         standaloneVoice.configure(
             enabled = enabled,
             wakeWordRaw = o.optString("wakeWord", "小橘"),
@@ -757,6 +769,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        resumedForAudio = false
+        if (::webView.isInitialized) webView.removeCallbacks(heartbeatTick)
+        nativeBridge?.statisticsWindowFocused = false
         super.onPause()
         stopManualHealthMonitor()
         discovery.stop()
@@ -780,6 +795,88 @@ class MainActivity : AppCompatActivity() {
             try { webView.destroy() } catch (_: Exception) {}
         }
         super.onDestroy()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createOledView() {
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            overScrollMode = View.OVER_SCROLL_NEVER
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        }
+        setContentView(webView)
+    }
+
+    private fun loadOledPage(bridge: XiaoJuNativeBridge) {
+        webView.addJavascriptInterface(bridge, "XiaoJuNative")
+
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
+        webView.webChromeClient = object : android.webkit.WebChromeClient() {
+            override fun onConsoleMessage(cm: android.webkit.ConsoleMessage): Boolean {
+                val msg = cm.message()
+                if (msg.contains("[XiaoJuVoice]")) {
+                    android.util.Log.i("XiaoJuVoice", msg)
+                } else if (cm.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                    android.util.Log.e("XiaoJuWebView", "${cm.sourceId()}:${cm.lineNumber()} $msg")
+                }
+                return super.onConsoleMessage(cm)
+            }
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                view.removeCallbacks(heartbeatTick)
+                (view.parent as? android.view.ViewGroup)?.removeView(view)
+                view.destroy()
+                if (view !== webView || isFinishing || isDestroyed) return true
+                createOledView()
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    webView.post(heartbeatTick)
+                }
+                if (detail.didCrash()) {
+                    // Avoid repeatedly loading a page that crashed its renderer.
+                    val retry = android.widget.Button(this@MainActivity).apply {
+                        text = "显示异常，点击重新加载"
+                        setOnClickListener {
+                            (parent as? android.view.ViewGroup)?.removeView(this)
+                            loadOledPage(bridge)
+                        }
+                    }
+                    addContentView(retry, android.widget.FrameLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                        android.view.Gravity.CENTER,
+                    ))
+                } else {
+                    loadOledPage(bridge)
+                }
+                return true
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                return assetLoader.shouldInterceptRequest(request.url)
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                notifyModeToWebView()
+            }
+        }
+
+        val localIndexUrl = listOf(
+            "https",
+            "://",
+            "appassets.androidplatform.net/assets/oled-display/index.html",
+        ).joinToString("")
+        webView.loadUrl(localIndexUrl)
     }
 
     private fun configureImmersiveOledWindow() {
@@ -862,15 +959,11 @@ class MainActivity : AppCompatActivity() {
             forceStandalone = false
             manualDesktopUrl = parsedBaseUrl
             lastDesktopUrl = parsedBaseUrl
-            desktopBaseUrl = parsedBaseUrl
-            currentMode = "paired"
             prefs.edit()
                 .putString("manual_desktop_url", parsedBaseUrl)
                 .putString("last_desktop_url", parsedBaseUrl)
                 .apply()
-            ambientMeter.stop()
-            standaloneVoice.stop()
-            ensurePairedMicStreaming()
+            probeManualTarget()
         }
 
         val tokEsc = JSONObject.quote(lanPairToken)

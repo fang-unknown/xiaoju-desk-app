@@ -513,7 +513,9 @@ pub fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
+    pub statistics: Option<bool>,
+    #[serde(default = "default_update_check")]
     pub enabled: bool,
     #[serde(default)]
     pub install_id: String,
@@ -523,10 +525,15 @@ pub struct TelemetryConfig {
     pub last_ping_day: String,
 }
 
+fn default_update_check() -> bool {
+    option_env!("XIAOJU_UPDATE_ENDPOINT").is_some_and(|s| !s.trim().is_empty())
+}
+
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: default_update_check(),
+            statistics: None,
             install_id: String::new(),
             endpoint: String::new(),
             last_ping_day: String::new(),

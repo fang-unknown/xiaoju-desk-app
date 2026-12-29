@@ -2228,7 +2228,58 @@
     askStandaloneAi(clean);
   };
 
+  function hasMicPermission() {
+    return window.XiaoJuNative?.hasMicrophonePermission?.() !== false;
+  }
+
+  function requestMic() {
+    if (window.XiaoJuNative?.requestMicrophone) window.XiaoJuNative.requestMicrophone();
+    else window.XiaoJuNative?.openMicrophoneSettings?.();
+  }
+
+  function voiceAction(status) {
+    const native = window.XiaoJuNative;
+    if (!native) return 'listen';
+    if (!native.triggerStandaloneListen) return 'unsupported';
+    if (cfg.asrMode === 'local') {
+      if (status?.downloading) return 'progress';
+      if (!status?.installed) return 'download';
+    } else {
+      const asr = getEffectiveAsrConfig();
+      if (!asr.baseUrl.trim() || !asr.model.trim()) return 'configure';
+    }
+    return hasMicPermission() ? 'listen' : 'permission';
+  }
+
+  function syncVoiceAction(status) {
+    const btn = document.getElementById('xj-btn-voice');
+    if (!btn) return;
+    const action = voiceAction(status);
+    btn.disabled = action === 'progress' || action === 'unsupported';
+    btn.textContent = {
+      progress: `下载中 ${status?.progressPct || 0}%`,
+      download: status?.error ? '重新下载语音包' : '下载语音包 · 约 230 MB',
+      configure: '配置在线识别',
+      permission: '授权麦克风',
+      listen: '🎙 立即说话',
+      unsupported: '当前设备暂不支持',
+    }[action];
+    const wake = document.getElementById('xj-chk-wake');
+    if (wake) {
+      wake.checked = cfg.wakeEnabled && action === 'listen';
+      wake.disabled = action !== 'listen' && action !== 'permission';
+    }
+  }
+
   function startVoiceRecognition() {
+    const status = window.XiaoJuBridge?.getOfflineAsrStatus?.();
+    const action = voiceAction(status);
+    if (action === 'permission') { requestMic(); return; }
+    if (action !== 'listen') {
+      document.getElementById('xj-model-sec-asr')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (action === 'download') document.getElementById('xj-btn-dl-offline-asr')?.click();
+      return;
+    }
     if (window.XiaoJuBridge?.isNative?.()) {
       const wakeInp = document.getElementById('xj-wake-word');
       if (wakeInp && wakeInp.value.trim() && wakeInp.value.trim() !== cfg.wakeWord) {
@@ -2359,9 +2410,15 @@
 
   function renderOfflineAsrModelUi(st) {
     const status = st || window.XiaoJuBridge?.getOfflineAsrStatus?.() || { installed: false, downloading: false, progressPct: 0, error: '' };
+    syncVoiceAction(status);
     const desc = document.getElementById('xj-offline-asr-desc');
     const act = document.getElementById('xj-offline-asr-action');
     if (!desc || !act) return;
+    if (window.XiaoJuNative && !window.XiaoJuNative.downloadOfflineAsrModel) {
+      desc.textContent = '当前设备不支持本地语音识别';
+      act.replaceChildren();
+      return;
+    }
     if (status.error) {
       desc.textContent = `下载失败：${status.error}`;
       desc.style.color = '#fca5a5';
@@ -2490,8 +2547,10 @@
       pairedAddr.textContent = `桌面端地址：${base || '自动发现中'}`;
     }
 
-    const micOn = window.XiaoJuBridge?.isPairedMicEnabled?.() ?? true;
-    setChecked('xj-chk-paired-mic', micOn);
+    const micControl = document.getElementById('xj-chk-paired-mic');
+    if (micControl) micControl.closest('.xj-switch-row').style.display = isNative ? '' : 'none';
+    const micOn = window.XiaoJuBridge?.isPairedMicEnabled?.() ?? false;
+    setChecked('xj-chk-paired-mic', micOn && hasMicPermission());
 
     const pct = cfg.brightness >= 0 ? Math.round(cfg.brightness * 100) : 70;
     ['xj-brightness', 'xj-brightness-paired'].forEach((id) => {
@@ -2933,6 +2992,11 @@
           </div>
           <button id="xj-btn-close" class="xj-close" type="button">✕</button>
         </div>
+        <details id="xj-update-options" style="display:none;padding:6px 14px;font-size:12px">
+          <summary>版本更新与隐私</summary>
+          ${renderToggleRow('xj-auto-update', '自动检查更新', '关闭后仍可手动检查')}
+          ${renderToggleRow('xj-statistics', '参与使用统计', '每天最多发送一次随机安装标识、平台、架构和版本，关闭后停止发送。')}
+        </details>
         <div id="xj-update-bar" style="display:none;padding:8px 14px;border-bottom:1px solid rgba(56,189,248,0.22);background:rgba(14,165,233,0.12);align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div style="min-width:0;flex:1;">
             <div id="xj-update-title" style="font-size:12px;font-weight:600;color:#e0f2fe;">检查更新中…</div>
@@ -2971,7 +3035,7 @@
               <span class="xj-hint" style="white-space:nowrap;">屏幕亮度</span>
               <input id="xj-brightness-paired" type="range" min="5" max="100" value="70" style="flex:1;accent-color:#0a84ff;" />
             </div>
-            ${renderToggleRow('xj-chk-paired-mic', '手机作为电脑无线麦克风', '开启后电脑语音优先使用手机麦克风')}
+            ${renderToggleRow('xj-chk-paired-mic', '手机作为电脑无线麦克风', '开启后会持续将麦克风声音发送给已连接的电脑')}
             ${renderToggleRow('xj-chk-motion-paired', '陀螺仪眼神随动', '倾斜手机眼神跟随，摇一摇会晕眩')}
             ${renderToggleRow('xj-chk-facedown-paired', '扣放桌面自动休眠与静音', '屏幕朝下休眠并联动电脑静音、暂停')}
           </div>
@@ -2996,6 +3060,7 @@
                   <button id="xj-btn-qr-pair" class="xj-chip" type="button">扫码配对</button>
                   <button id="xj-btn-pair" class="xj-chip active" type="button">连接</button>
                 </div>
+                <div id="xj-pair-error" role="status" style="color:#fca5a5;font-size:12px"></div>
               </div>
 
               <div class="xj-card" id="xj-bond-card-standalone"></div>
@@ -3111,7 +3176,7 @@
 
               <div class="xj-card">
                 <div class="xj-card-head"><span class="xj-card-title">2. 怎么叫醒小橘（内置离线唤醒）</span></div>
-                ${renderToggleRow('xj-chk-wake', '开启语音唤醒', '独立模式下直接喊唤醒词即可唤醒小橘')}
+                ${renderToggleRow('xj-chk-wake', '开启语音唤醒', '开启后会在手机上持续监听唤醒词')}
                 <div class="xj-row">
                   <span class="xj-hint" style="white-space:nowrap;">唤醒词</span>
                   <input id="xj-wake-word" class="xj-inp" type="text" placeholder="任意中文唤醒词，如：小橘、小粉、小蓝" />
@@ -3261,6 +3326,51 @@
       const btnInstall = document.getElementById('xj-btn-install-update');
       if (!hasNativeUpdater || !btnCheck || !bar) return;
 
+      const native = window.XiaoJuNative;
+      if (native.isStatisticsEnabled && native.isTelemetryEnabled) {
+        document.getElementById('xj-update-options').style.display = '';
+        const auto = document.getElementById('xj-auto-update');
+        const stats = document.getElementById('xj-statistics');
+        auto.checked = native.isTelemetryEnabled();
+        stats.checked = native.isStatisticsEnabled();
+        if (!native.statisticsAvailable?.()) stats.closest('label').style.display = 'none';
+        auto.onchange = () => native.setTelemetryEnabled(auto.checked);
+        stats.onchange = () => native.setStatisticsEnabled(stats.checked);
+        if (native.needsStatisticsNotice?.()) {
+          const note = document.createElement('aside');
+          note.setAttribute('role', 'status');
+          note.style.cssText = 'position:fixed;left:50%;bottom:max(12px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(420px,82vw);padding:14px 16px;border:1px solid #334155;border-radius:16px;background:#101722f7;color:#e2e8f0;font:13px/1.6 system-ui;z-index:2147483646;text-align:left';
+          note.innerHTML = `<b>帮助小橘统计装机量</b>
+            <div style="color:#b8c6d9;margin-top:4px">默认开启，30 秒后开始。每天仅发送随机安装标识、平台、架构和版本，不含文件或对话。可随时在「版本更新与隐私」关闭。</div>
+            <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px">
+              <button class="xj-chip" type="button">关闭统计</button>
+              <button class="xj-chip" type="button">知道了</button>
+            </div>`;
+          let timer;
+          const choose = value => {
+            clearInterval(timer);
+            native.setStatisticsEnabled(value);
+            stats.checked = value;
+            note.remove();
+            stats.onchange = () => native.setStatisticsEnabled(stats.checked);
+          };
+          stats.checked = true;
+          stats.onchange = () => choose(stats.checked);
+          const [disable, accept] = note.querySelectorAll('button');
+          disable.onclick = () => choose(false);
+          accept.onclick = () => choose(true);
+          document.body.appendChild(note);
+          // Android WebView can be visible without DOM focus. Pause for system dialogs.
+          let visibleTicks = 0;
+          timer = setInterval(() => {
+            if (document.hidden || native.isStatisticsWindowFocused?.() === false) {
+              visibleTicks = 0;
+            } else if (++visibleTicks >= 60) {
+              choose(true);
+            }
+          }, 500);
+        }
+      }
       btnCheck.style.display = '';
       let latestDownloadUrl = '';
       let latestVer = '';
@@ -3289,7 +3399,7 @@
         const cur = String(info.current_ver || currentVer || '');
         const lat = String(info.latest_ver || cur || '');
         const hasUpd = Boolean(info.has_update);
-        const dlUrl = String(info.download_url || info.release_url || '').trim();
+        const dlUrl = String(info.download_url || '').trim();
         const err = info.error ? String(info.error) : '';
         currentVer = cur || currentVer;
         syncVerBadge(currentVer);
@@ -3304,7 +3414,7 @@
           bar.style.display = 'flex';
           titleEl.textContent = `发现新版本 v${lat}（当前 v${cur}）`;
           subEl.style.color = '#94a3b8';
-          subEl.textContent = '支持高速通道下载，下载后自动调起系统安装器覆盖升级';
+          subEl.textContent = dlUrl ? '验证发行签名、文件摘要与应用签名后安装' : '暂无适配本机的可验证安装包';
           if (dlUrl && typeof window.XiaoJuNative?.downloadAndInstallUpdate === 'function') {
             btnInstall.style.display = '';
             btnInstall.disabled = false;
@@ -3459,20 +3569,47 @@
     });
 
     // Paired mode bindings
+    // The system prompt must follow a user gesture. A denied grant never arms a future stream.
+    for (const id of ['xj-chk-wake', 'xj-chk-ambient']) {
+      document.getElementById(id)?.addEventListener('change', ev => {
+        if (!ev.target.checked || hasMicPermission()) return;
+        ev.stopImmediatePropagation();
+        ev.target.checked = false;
+        requestMic();
+      }, true);
+    }
     document.getElementById('xj-chk-paired-mic')?.addEventListener('change', (ev) => {
-      window.XiaoJuBridge?.setPairedMicEnabled?.(!!ev.target.checked);
+      const enabled = ev.target.checked;
+      if (!hasMicPermission()) ev.target.checked = false;
+      window.XiaoJuBridge?.setPairedMicEnabled?.(enabled);
       window.XiaoJuBridge?.haptic?.('light');
     });
     const connectManual = (inputId) => {
-      const raw = document.getElementById(inputId)?.value?.trim() || '';
-      if (!raw) return;
-      const url = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`;
+      const input = document.getElementById(inputId);
+      const raw = input.value.trim();
+      const error = document.getElementById('xj-pair-error');
+      let target;
+      try {
+        target = new URL(/^https?:\/\//i.test(raw) ? raw : 'http://' + raw);
+        if (!target.hostname || target.username || target.password || target.pathname !== '/') throw Error();
+      } catch (_) {
+        error.textContent = '请填写电脑「总览 → 连接副屏」中的地址和端口';
+        return;
+      }
+      error.textContent = '';
+      const url = target.origin;
+      input.value = url;
       cfg.manualUrl = url;
-      cfg.lastDesktopUrl = url;
       saveCfg();
+      const btn = document.getElementById('xj-btn-pair');
+      btn.textContent = '连接中…';
       window.XiaoJuBridge?.setManualDesktopUrl?.(url);
-      closeSheet();
     };
+    window.addEventListener('xiaoju:connection-failed', () => {
+      if (!isStandalone()) return;
+      document.getElementById('xj-btn-pair').textContent = '重试';
+      document.getElementById('xj-pair-error').textContent = '未找到小橘。请确认电脑端已启动、在同一网络，并核对地址和端口。';
+    });
     const triggerQrPair = () => {
       closeSheet();
       window.XiaoJuBridge?.scanPairingQr?.();
@@ -3704,6 +3841,7 @@
       cfg.asrBaseUrl = document.getElementById('xj-asr-base')?.value?.trim() || '';
       cfg.asrApiKey = document.getElementById('xj-asr-key')?.value?.trim() || '';
       cfg.asrModel = document.getElementById('xj-asr-model')?.value?.trim() || '';
+      syncVoiceAction(window.XiaoJuBridge?.getOfflineAsrStatus?.());
       cfg.ttsBaseUrl = document.getElementById('xj-tts-base')?.value?.trim() || '';
       cfg.ttsApiKey = document.getElementById('xj-tts-key')?.value?.trim() || '';
       cfg.ttsModel = document.getElementById('xj-tts-model')?.value?.trim() || '';
@@ -4206,6 +4344,10 @@
     const mode = ev?.detail?.mode || 'standalone';
     const base = (ev?.detail?.apiBase || '').trim();
     if (mode === 'paired') {
+      const connect = document.getElementById('xj-btn-pair');
+      if (connect) connect.textContent = '连接';
+      const error = document.getElementById('xj-pair-error');
+      if (error) error.textContent = '';
       if (base && cfg.lastDesktopUrl !== base) {
         cfg.lastDesktopUrl = base;
         saveCfg();
@@ -4213,7 +4355,7 @@
       ambientRunning = false;
       stopWebAudioFftFallback();
       window.XiaoJuBridge?.stopAmbientFft?.();
-      if (sheetEl?.classList.contains('open')) closeSheet();
+      if (ev.detail.changed && sheetEl?.classList.contains('open')) closeSheet();
     } else {
       window.resetDesktopRuntimeState?.();
       applyLocalPrefs();
@@ -4226,6 +4368,7 @@
 
   window.addEventListener('xiaoju:asr-model', (ev) => {
     renderOfflineAsrModelUi(ev?.detail);
+    if (!ev?.detail?.downloading && isStandalone()) syncNativeStandaloneVoice();
   });
 
   window.onXiaoJuAppResume = function () {

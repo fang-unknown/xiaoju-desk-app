@@ -1,20 +1,41 @@
-# XiaoJu Desk iOS 极薄原生壳
+# XiaoJu Desk · iOS 原生端
 
-面向旧 iPhone / iPad 的 2–3 MB 极薄原生壳（纯 Swift + 系统框架，零第三方依赖）：
+支持 iOS / iPadOS 16 及以上。只想把手机或平板当副屏时，可以直接用系统相机扫描桌面端的二维码，在 Safari 打开，无需编译。二维码含配对凭据，请勿公开。
 
-- **零重复前端资产**：构建前由 `project.yml` 内的脚本自动同步仓库里的 `apps/oled-display` 到 `Resources/oled-display`，通过 `OledSchemeHandler`（`xiaoju://oled/index.html`）离线加载，断网零白屏。
-- **单机可用 + Bonjour 自动合体**：
-  - 未发现电脑时运行在 `standalone` 单机模式（`AmbientAudioMeter` 采集环境音律动、`UIScreen.main.brightness` 物理亮度、`isIdleTimerDisabled` 常亮护屏、Taptic 线性震动）。
-  - 同 Wi-Fi 下 `DesktopDiscovery`（`NWBrowser`）自动发现 Mac 桌面端广播的 `_xiaoju-desk._tcp` 服务，自动切入 `paired` 副屏模式，电脑离线后无感退回单机模式。
-- **与 Android 100% 同协议的 `window.XiaoJuNative`**：一份 `apps/oled-display/bridge.js` 同时驱动 Android 与 iOS 原生壳。
+原生端使用 Swift 和系统框架。首次连接时允许访问本地网络，应用通过 Bonjour（`_xiaoju-desk._tcp`）寻找电脑。未连接时可使用独立模式。麦克风用于环境音律动或无线拾音，相机用于扫码、识物或追脸。详见[隐私说明](../../PRIVACY.md)。
 
-## 本地生成 Xcode 工程并真机运行
+## 从源码运行
 
-```bash
+在 Mac 上安装完整 Xcode 和 XcodeGen。仅有 Command Line Tools 无法编译 iOS 应用。使用 Homebrew 时可执行 `brew install xcodegen`。先确认当前命令行能找到 Xcode 和模拟器 SDK。
+
+```sh
+xcodebuild -version
+xcrun --sdk iphonesimulator --show-sdk-path
+xcodegen --version
+```
+
+若已安装 Xcode 但系统仍指向 `CommandLineTools`，请在 [Xcode 的 Settings → Locations](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) 中选择完整 Xcode 的命令行工具。若找不到模拟器 SDK，请确认 Xcode 已安装 iOS 平台支持。
+
+从仓库根目录运行以下命令。保留同级的 `apps/oled-display` 目录，生成工程时会引用它。
+
+```sh
 cd apps/mobile-ios
-brew install xcodegen   # 首次需要
 xcodegen generate
 open XiaoJuDeskMobile.xcodeproj
 ```
 
-在 Xcode 中选择你的 Apple ID 签名并连接 iPhone 即可直接真机运行。注：无付费开发者账号时，免费个人签名每 7 天需要续签一次；如果不想定期续签，也可以继续使用桌面端托管的零安装 Safari PWA 模式。
+选择 `XiaoJuDeskMobile` 方案和目标设备。真机运行时，在 Signing & Capabilities 选择自己的开发团队，按 Xcode 提示设置唯一的 Bundle Identifier。不要把个人签名信息写进仓库。添加或删除 Swift 源文件后请重新生成工程。
+
+## 验证模拟器构建
+
+在 `apps/mobile-ios` 中生成工程后，使用与持续集成相同的方案执行以下命令。此步骤无需真机签名。
+
+```sh
+xcodebuild -project XiaoJuDeskMobile.xcodeproj -scheme XiaoJuDeskMobile \
+  -configuration Debug -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
+```
+
+构建后应用包的 `oled-display/` 目录中应存在 `index.html`、`bridge.js` 和 `standalone.js`，供 `OledSchemeHandler` 离线加载。工程引用仓库中的 `Info.plist`，生成工程时应保留其中的权限说明和 Bonjour 服务名。
+
+真机验收时先断网冷启动，确认能加载猫眼画面，再加入可信局域网测试扫码配对、授权拒绝与恢复、电脑离线后切回独立模式。

@@ -124,6 +124,7 @@ function syncVoiceSectionVisibility() {
 }
 
 function switchTab(tab) {
+  if (tab !== 'overview') hidePairing();
   activeTab = tab;
   document.querySelectorAll('.nav-item').forEach((el) => {
     el.classList.toggle('active', el.getAttribute('data-tab') === tab);
@@ -253,43 +254,141 @@ function flashButtonText(btn, text) {
   }, 1200);
 }
 
-let lastRenderedQrSvg = '';
+const pairCard = document.getElementById('pair-details-card');
+const pairQr = document.getElementById('qr-box');
+const pairUrl = document.getElementById('lan-url');
+const pairDescription = document.getElementById('lan-auth-desc');
+const pairAuth = document.getElementById('chk-lan-auth');
+const pairCopy = document.getElementById('btn-copy-lan-token');
+const pairRotate = document.getElementById('btn-rotate-lan-token');
+const pairOnboarding = document.getElementById('ob-act-pair');
+let listenerReady = false;
+let pairStatus = '';
+let pairClients = 0;
+let revealFor = null;
+let visiblePin = '';
+let summaryRequest = 0;
+let summaryApplied = 0;
+
+function clearPairingContent() {
+  visiblePin = '';
+  pairQr.textContent = listenerReady ? '加载中…' : '暂不可连接';
+  pairUrl.textContent = listenerReady ? '加载中…' : '服务未就绪';
+  pairDescription.textContent = '仅在查看配对信息时显示配对码';
+  pairCopy.style.display = pairRotate.style.display = 'none';
+}
+
+function hidePairing() {
+  revealFor = null;
+  pairCard.open = false;
+  clearPairingContent();
+}
+
+function openPairing() {
+  pairCard.open = true;
+  clearPairingContent();
+  // An unavailable service only exposes port settings. Recovery requires a new click.
+  revealFor = listenerReady ? pairClients : null;
+  if (revealFor !== null) refreshSummary();
+}
+
+pairCard.querySelector('summary').addEventListener('click', ev => {
+  ev.preventDefault();
+  if (pairCard.open) hidePairing();
+  else openPairing();
+});
+pairCard.addEventListener('toggle', () => {
+  if (!pairCard.open) hidePairing();
+});
+window.addEventListener('pagehide', hidePairing);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hidePairing();
+});
+
+function renderPairing(s, count, requested) {
+  if (pairStatus !== s.listener.state || pairClients !== count) {
+    pairStatus = s.listener.state;
+    pairClients = count;
+    hidePairing();
+  }
+  pairOnboarding.disabled = !listenerReady;
+  if (!listenerReady || !pairCard.open || revealFor === null || requested !== revealFor) return;
+  if (!s.lan_url || !s.qr_svg) {
+    hidePairing();
+    return;
+  }
+  const [address, query] = s.lan_url.split('?');
+  const pin = new URLSearchParams(query).get('token') || '';
+  if (pairUrl.textContent === address && visiblePin === pin && pairQr.firstElementChild) return;
+  pairUrl.textContent = address;
+  pairQr.innerHTML = s.qr_svg;
+  visiblePin = pin;
+  pairDescription.textContent = pin
+    ? `已开启 · 配对码 ${pin.slice(0, 3)} ${pin.slice(3)}（二维码已自动内嵌）`
+    : '未开启，局域网内的设备无需配对码即可连接';
+  pairCopy.style.display = pairRotate.style.display = pin ? '' : 'none';
+}
+
+const retryListener = document.getElementById('retry-listener');
+retryListener.addEventListener('click', async () => {
+  hidePairing();
+  retryListener.disabled = true;
+  try {
+    await invoke('retry_listener');
+    await refreshSummary();
+  } catch (err) {
+    document.getElementById('listener-message').textContent = '重试失败：' + err;
+  } finally {
+    retryListener.disabled = false;
+  }
+});
+
+function fetchLocal(url, options) {
+  if (!listenerReady) throw new Error('副屏服务未就绪，请在总览检查端口');
+  return fetch(url, options);
+}
 
 async function refreshSummary() {
   if (!invoke) return;
+  const request = ++summaryRequest;
+  const requested = revealFor;
   try {
-    const s = await invoke('get_desktop_summary');
-    document.getElementById('lan-url').textContent = s.lan_url;
+    const s = await invoke('get_desktop_summary', { pairingForClients: requested });
+    if (request < summaryApplied) return;
+    summaryApplied = request;
+    const failed = s.listener.state === 'failed';
+    listenerReady = s.listener.state === 'running';
+    const stateLabel = failed ? '监听失败' : listenerReady ? '运行中' : '启动中';
+    document.getElementById('listener-error').style.display = failed ? 'flex' : 'none';
+    document.getElementById('listener-message').textContent = s.listener.message || '';
+    retryListener.textContent = '重试端口 ' + s.port;
+    document.querySelectorAll('#btn-copy-mcp,#btn-copy-mcp-snippet,button[data-pomo-min],button[data-pomo-stop]').forEach(el => el.disabled = !listenerReady);
     document.getElementById('mcp-url').textContent = s.mcp_endpoint || '--';
-    if (s.qr_svg !== lastRenderedQrSvg) {
-      lastRenderedQrSvg = s.qr_svg || '';
-      document.getElementById('qr-box').innerHTML = lastRenderedQrSvg;
-    }
     const portBadge = document.getElementById('sidebar-port-badge');
     if (portBadge && s.port) {
-      activeServerPort = s.port;
-      portBadge.textContent = `运行中 · :${s.port}`;
+      if (s.port !== activeServerPort || window._listenerReady !== listenerReady) {
+        activeServerPort = s.port;
+        window._listenerReady = listenerReady;
+        updateCampPushCommand();
+      }
+      portBadge.textContent = `${stateLabel} · :${s.port}`;
     }
 
-    const connCount = Number(s.connected_clients) || 0;
+    const connCount = listenerReady ? Number(s.connected_clients) || 0 : 0;
     const isConnected = connCount > 0;
     obState.step1 = isConnected;
     renderOnboarding();
-    const pairCard = document.getElementById('pair-details-card');
+    renderPairing(s, connCount, requested);
     const pairBadge = document.getElementById('pair-conn-badge');
     const pairSub = document.getElementById('pair-conn-sub');
     if (pairBadge) {
-      pairBadge.textContent = isConnected ? `已连接 ${connCount} 台` : '未连接';
+      pairBadge.textContent = !listenerReady ? stateLabel : isConnected ? `已连接 ${connCount} 台` : '未连接';
       pairBadge.style.color = isConnected ? 'var(--green)' : 'var(--text-secondary)';
     }
     if (pairSub) {
-      pairSub.textContent = isConnected
-        ? `${s.lan_url || ''} · 点击展开查看二维码、端口与安全配对`
-        : '手机扫码或打开局域网地址即可变身 OLED 副屏';
-    }
-    if (pairCard && window._lastPairConnected !== isConnected) {
-      window._lastPairConnected = isConnected;
-      pairCard.open = !isConnected;
+      pairSub.textContent = listenerReady
+        ? '点击查看二维码、局域网地址与配对设置'
+        : '副屏服务未就绪，点击查看端口设置';
     }
 
     const appsEl = document.getElementById('active-apps');
@@ -384,6 +483,10 @@ async function refreshSummary() {
       renderOnboarding();
     }
   } catch (e) {
+    if (request >= summaryApplied) {
+      summaryApplied = request;
+      hidePairing();
+    }
     console.error(e);
   }
 }
@@ -541,7 +644,12 @@ async function loadAppConfig() {
     applyDesktopThemeAccent(cfg?.theme_color || '#29e3ff');
     const telEl = document.getElementById('telemetry-enabled');
     if (telEl && cfg?.telemetry) {
-      telEl.checked = cfg.telemetry.enabled !== false;
+      telEl.checked = !!cfg.telemetry.enabled;
+      const stats = document.getElementById('statistics-enabled');
+      const [available, firstRun] = await invoke('statistics_available');
+      stats.checked = firstRun || !!cfg.telemetry.statistics;
+      stats.closest('.cell').style.display = available ? '' : 'none';
+      if (firstRun) showStatisticsNotice();
     }
     renderMcpServers(cfg?.mcp_servers || []);
     if (cfg?.sensing) {
@@ -595,20 +703,8 @@ async function loadAppConfig() {
         }
       }
     }
-    const lanAuthChk = document.getElementById('chk-lan-auth');
-    const copyTokBtn = document.getElementById('btn-copy-lan-token');
-    const rotateBtn = document.getElementById('btn-rotate-lan-token');
-    const lanAuthDesc = document.getElementById('lan-auth-desc');
-    window.__xiaojuLanPairToken = cfg?.lan_pair_token || '';
-    const fmtPin = (t) => (t && t.length === 6 ? `${t.slice(0, 3)} ${t.slice(3)}` : t);
-    if (lanAuthChk) {
-      lanAuthChk.checked = !!cfg?.lan_auth_enabled;
-      if (copyTokBtn) copyTokBtn.style.display = cfg?.lan_auth_enabled ? '' : 'none';
-      if (rotateBtn) rotateBtn.style.display = cfg?.lan_auth_enabled ? '' : 'none';
-      if (lanAuthDesc && cfg?.lan_auth_enabled && cfg?.lan_pair_token) {
-        lanAuthDesc.textContent = `已开启 · 配对码 ${fmtPin(cfg.lan_pair_token)}（二维码已自动内嵌）`;
-      }
-    }
+    pairAuth.checked = !!cfg?.lan_auth_enabled;
+    pairAuth.disabled = false;
     if (cfg?.node_alerts) {
       const na = cfg.node_alerts;
       const setV = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
@@ -1349,11 +1445,9 @@ document.getElementById('btn-dismiss-onboarding')?.addEventListener('click', () 
   renderOnboarding();
 });
 document.getElementById('ob-act-pair')?.addEventListener('click', () => {
-  const card = document.getElementById('pair-details-card');
-  if (card) {
-    card.open = true;
-    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }
+  if (!listenerReady) return;
+  openPairing();
+  pairCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
   const qr = document.getElementById('qr-box');
   if (qr) {
     qr.style.transition = 'box-shadow 0.25s ease, transform 0.25s ease';
@@ -1574,17 +1668,6 @@ document.getElementById('btn-followup')?.addEventListener('click', async () => {
   }
 });
 
-document.getElementById('btn-copy')?.addEventListener('click', async (ev) => {
-  const txt = document.getElementById('lan-url').textContent;
-  try {
-    await navigator.clipboard.writeText(txt);
-    flashButtonText(ev.currentTarget, '已复制');
-    obState.step1 = true;
-    localStorage.setItem(OB_STEP1_KEY, '1');
-    renderOnboarding();
-  } catch (_) {}
-});
-
 function renderPetBondCard(b) {
   if (!b) return;
   const bHl = document.getElementById('pet-bond-headline');
@@ -1691,53 +1774,39 @@ async function refreshDailyReportCard() {
   } catch (_) {}
 }
 
-document.getElementById('chk-lan-auth')?.addEventListener('change', async (ev) => {
-  const enabled = !!ev.currentTarget.checked;
+async function updatePairingAuth(rotate) {
+  const enabled = pairAuth.checked;
+  pairAuth.disabled = pairRotate.disabled = true;
+  clearPairingContent();
+  // Invalidate pre-change responses even if they arrive after the write.
+  summaryApplied = ++summaryRequest;
+  const previousReveal = revealFor;
+  revealFor = null;
   try {
-    const cfg = await invoke?.('save_lan_auth_enabled', { enabled });
-    window.__xiaojuLanPairToken = cfg?.lan_pair_token || '';
-    const copyTokBtn = document.getElementById('btn-copy-lan-token');
-    const rotateBtn = document.getElementById('btn-rotate-lan-token');
-    const desc = document.getElementById('lan-auth-desc');
-    if (copyTokBtn) copyTokBtn.style.display = enabled ? '' : 'none';
-    if (rotateBtn) rotateBtn.style.display = enabled ? '' : 'none';
-    if (desc) {
-      const p = cfg?.lan_pair_token || '';
-      const disp = p.length === 6 ? `${p.slice(0, 3)} ${p.slice(3)}` : p;
-      desc.textContent = enabled && p
-        ? `已开启 · 配对码 ${disp}（手机扫码或输一次即永久记住）`
-        : '开启后仅已扫码配对的设备可访问局域网接口（防公共 Wi-Fi 误连/越权）';
-    }
-    refreshSummary();
-  } catch (_) {}
-});
-
-document.getElementById('btn-copy-lan-token')?.addEventListener('click', async (ev) => {
-  const btn = ev.currentTarget;
-  const tok = window.__xiaojuLanPairToken || '';
-  if (!tok) return;
-  try {
-    await navigator.clipboard.writeText(tok);
-    flashButtonText(btn, '已复制');
+    const cfg = rotate ? await invoke('rotate_lan_pair_token') : await invoke('save_lan_auth_enabled', { enabled });
+    pairAuth.checked = !!cfg.lan_auth_enabled;
+    if (pairCard.open && listenerReady && previousReveal === pairClients) revealFor = previousReveal;
+    await refreshSummary();
   } catch (_) {
-    flashButtonText(btn, tok.slice(0, 8));
-  }
-});
-
-document.getElementById('btn-rotate-lan-token')?.addEventListener('click', async (ev) => {
-  const btn = ev.currentTarget;
-  try {
-    const cfg = await invoke?.('rotate_lan_pair_token');
-    window.__xiaojuLanPairToken = cfg?.lan_pair_token || '';
-    const desc = document.getElementById('lan-auth-desc');
-    if (desc && cfg?.lan_pair_token) {
-      const p = cfg.lan_pair_token;
-      const disp = p.length === 6 ? `${p.slice(0, 3)} ${p.slice(3)}` : p;
-      desc.textContent = `已轮换 · 新配对码 ${disp}（旧设备已断开，请重新配对）`;
+    if (!rotate) pairAuth.checked = !enabled;
+    if (pairCard.open) {
+      pairQr.textContent = pairUrl.textContent = '未显示';
+      pairDescription.textContent = '操作失败，请收起后重新展开查看';
     }
-    flashButtonText(btn, '已轮换');
-    refreshSummary();
-  } catch (_) {}
+  } finally {
+    pairAuth.disabled = pairRotate.disabled = false;
+  }
+}
+pairAuth.addEventListener('change', () => updatePairingAuth(false));
+pairRotate.addEventListener('click', () => updatePairingAuth(true));
+pairCopy.addEventListener('click', async () => {
+  if (!listenerReady || !pairCard.open || !visiblePin) return;
+  try {
+    await navigator.clipboard.writeText(visiblePin);
+    flashButtonText(pairCopy, '已复制');
+  } catch (_) {
+    flashButtonText(pairCopy, '复制失败');
+  }
 });
 
 async function saveNodeAlertSettings() {
@@ -1832,7 +1901,7 @@ function renderUpdateResult(res) {
       installBtn.style.display = isDirectPkg ? '' : 'none';
     }
     if (link) {
-      link.href = dlUrl || res.release_url || '';
+      link.href = 'https://github.com/fang-unknown/xiaoju-desk-app/releases/latest';
       // 直链支持“立即更新”时不堆砌第三个按钮，仅在非直链或自动更新失败时显示“手动下载”
       link.style.display = (!isDirectPkg && (dlUrl || res.release_url)) ? '' : 'none';
     }
@@ -1872,12 +1941,55 @@ document.getElementById('btn-install-update')?.addEventListener('click', async (
   }
 });
 
-document.getElementById('telemetry-enabled')?.addEventListener('change', async (ev) => {
-  if (!invoke) return;
+const updateSwitch = document.getElementById('telemetry-enabled');
+const statisticsSwitch = document.getElementById('statistics-enabled');
+const statisticsNotice = document.getElementById('statistics-notice');
+let noticeTimer;
+let savingPreference = false;
+
+async function savePreference(toggle, value, error) {
+  if (savingPreference) return;
+  savingPreference = true;
+  error.textContent = '';
+  updateSwitch.disabled = statisticsSwitch.disabled = true;
+  const stats = toggle === statisticsSwitch;
+  if (stats) clearTimeout(noticeTimer);
   try {
-    await invoke('save_telemetry_enabled', { enabled: !!ev.target.checked });
-  } catch (_) {}
-});
+    await invoke('save_telemetry_enabled', stats ? { statistics: value } : { enabled: value });
+    toggle.checked = value;
+    if (stats) statisticsNotice.style.display = 'none';
+  } catch (e) {
+    toggle.checked = !value;
+    error.textContent = String(e);
+    error.style.display = 'block';
+  } finally {
+    savingPreference = false;
+    updateSwitch.disabled = statisticsSwitch.disabled = false;
+  }
+}
+
+function showStatisticsNotice() {
+  statisticsNotice.style.display = '';
+  const decide = value => savePreference(statisticsSwitch, value, document.getElementById('statistics-error'));
+  document.getElementById('statistics-disable').onclick = () => decide(false);
+  document.getElementById('statistics-accept').onclick = () => decide(true);
+  const schedule = () => {
+    clearTimeout(noticeTimer);
+    if (!document.hidden && document.hasFocus() && statisticsNotice.style.display !== 'none') {
+      noticeTimer = setTimeout(() => {
+        if (!document.hidden && document.hasFocus()) decide(true);
+      }, 30000);
+    }
+  };
+  document.addEventListener('visibilitychange', schedule);
+  window.addEventListener('focus', schedule);
+  window.addEventListener('blur', schedule);
+  schedule();
+}
+
+for (const toggle of [updateSwitch, statisticsSwitch]) {
+  toggle.addEventListener('change', () => savePreference(toggle, toggle.checked, document.getElementById('update-inline-err')));
+}
 
 document.getElementById('btn-check-update')?.addEventListener('click', async (ev) => {
   if (!invoke) return;
@@ -1918,7 +2030,7 @@ async function refreshPomodoro() {
   const el = document.getElementById('pomo-status');
   if (!el) return;
   try {
-    const r = await fetch(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, { cache: 'no-store' });
+    const r = await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, { cache: 'no-store' });
     const p = await r.json();
     if (p && p.active && p.ends_at) {
       const dur = Math.max(1, Number(p.duration) || 1500);
@@ -1941,7 +2053,7 @@ document.querySelectorAll('button[data-pomo-min]').forEach((btn) => {
   btn.addEventListener('click', async () => {
     const mins = parseInt(btn.getAttribute('data-pomo-min') || '25', 10);
     try {
-      await fetch(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, {
+      await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'start', minutes: mins, label: '专注' }),
@@ -1953,7 +2065,7 @@ document.querySelectorAll('button[data-pomo-min]').forEach((btn) => {
 
 document.querySelector('button[data-pomo-stop]')?.addEventListener('click', async () => {
   try {
-    await fetch(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, {
+    await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/pomodoro`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'stop' }),
@@ -2006,6 +2118,7 @@ let campPushOs = 'unix';
 function updateCampPushCommand() {
   const pre = document.getElementById('camp-push-cmd');
   if (!pre) return;
+  if (!listenerReady) { pre.value = ''; return; }
   const customName = (document.getElementById('camp-push-name')?.value || '').trim();
   const escName = customName.replace(/"/g, '\\"');
   if (campPushOs === 'windows') {
@@ -2110,7 +2223,7 @@ function bindCampNodeRowEvents(box) {
     btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-id') || '';
       try {
-        await fetch(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/delete_pushed`, {
+        await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/delete_pushed`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id }),
@@ -2188,8 +2301,8 @@ function renderCampNodesList() {
 async function loadCampNodes(isPoll = false) {
   try {
     const [r, sr] = await Promise.all([
-      fetch(`http://127.0.0.1:${activeServerPort}/api/camp_nodes`, { cache: 'no-store' }),
-      fetch(`http://127.0.0.1:${activeServerPort}/api/status`, { cache: 'no-store' }).catch(() => null),
+      fetchLocal(`http://127.0.0.1:${activeServerPort}/api/camp_nodes`, { cache: 'no-store' }),
+      fetchLocal(`http://127.0.0.1:${activeServerPort}/api/status`, { cache: 'no-store' }).catch(() => null),
     ]);
     const d = await r.json();
     if (sr && sr.ok) {
@@ -2312,7 +2425,7 @@ document.getElementById('btn-camp-discover')?.addEventListener('click', async ()
   }
 
   try {
-    const r = await fetch(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/discover`, { method: 'POST' });
+    const r = await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/discover`, { method: 'POST' });
     const d = await r.json();
     const rawList = Array.isArray(d.found) ? d.found : [];
     // Filter out already-configured URLs so only new services appear in discovery results
@@ -2354,7 +2467,7 @@ document.getElementById('btn-camp-discover')?.addEventListener('click', async ()
 
 async function saveCampNodes() {
   try {
-    const r = await fetch(`http://127.0.0.1:${activeServerPort}/api/camp_nodes`, {
+    const r = await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/camp_nodes`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ nodes: campNodesCache }),
@@ -2390,7 +2503,7 @@ document.getElementById('btn-camp-node-test')?.addEventListener('click', async (
   }
   if (msg) msg.textContent = '测试中…';
   try {
-    const r = await fetch(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/test`, {
+    const r = await fetchLocal(`http://127.0.0.1:${activeServerPort}/api/camp_nodes/test`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

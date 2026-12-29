@@ -27,3 +27,9 @@ AGENTS.md
 
 # Local promo video render workspace
 video_build_p09/
+apps/mobile-android/.kotlin/
+*.keystore
+*.jks
+*.p12
+*.pem
+!/scripts/release-key.pem

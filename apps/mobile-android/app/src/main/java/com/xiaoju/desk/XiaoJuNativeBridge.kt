@@ -49,7 +49,8 @@ class XiaoJuNativeBridge(
     private val onStopMicStream: () -> Unit,
     private val onStartFaceTrack: ((Long) -> Boolean)? = null,
     private val onStopFaceTrack: (() -> Unit)? = null,
-    private val pairedMicEnabledProvider: () -> Boolean = { true },
+    private val pairedMicEnabledProvider: () -> Boolean = { false },
+    private val onRequestMicrophone: () -> Unit,
     private val onSetPairedMicEnabled: ((Boolean) -> Unit)? = null,
     private val onConfigureStandaloneVoice: ((String) -> Unit)? = null,
     private val onTriggerStandaloneListen: (() -> Unit)? = null,
@@ -336,6 +337,26 @@ class XiaoJuNativeBridge(
     }
 
     @JavascriptInterface
+    fun requestMicrophone() = onRequestMicrophone()
+
+    @JavascriptInterface
+    fun hasMicrophonePermission(): Boolean =
+        activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    @JavascriptInterface
+    fun openMicrophoneSettings() {
+        activity.runOnUiThread {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${activity.packageName}"))
+            try {
+                activity.startActivity(intent)
+            } catch (_: android.content.ActivityNotFoundException) {
+                android.widget.Toast.makeText(activity, "请在系统设置中允许小橘使用麦克风", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    @JavascriptInterface
     fun triggerStandaloneListen() {
         onTriggerStandaloneListen?.invoke()
     }
@@ -369,6 +390,23 @@ class XiaoJuNativeBridge(
 
     @JavascriptInterface
     fun isTelemetryEnabled(): Boolean = telemetry?.isEnabled() ?: true
+
+    @Volatile var statisticsWindowFocused = false
+
+    @JavascriptInterface
+    fun isStatisticsWindowFocused(): Boolean = statisticsWindowFocused
+
+    @JavascriptInterface
+    fun statisticsAvailable(): Boolean = telemetry?.statisticsAvailable() == true
+
+    @JavascriptInterface
+    fun needsStatisticsNotice(): Boolean = telemetry?.needsStatisticsNotice() == true
+
+    @JavascriptInterface
+    fun isStatisticsEnabled(): Boolean = telemetry?.statisticsEnabled() == true
+
+    @JavascriptInterface
+    fun setStatisticsEnabled(enabled: Boolean) { telemetry?.setStatisticsEnabled(enabled) }
 
     @JavascriptInterface
     fun checkForUpdates() {

@@ -159,6 +159,12 @@ pub fn build_diagnostics_markdown(state: &AppState) -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
+    let listener = match &*state.listener_status.read().unwrap() {
+        crate::server::ListenerStatus::Starting => "正在启动".to_string(),
+        crate::server::ListenerStatus::Running => "运行中".to_string(),
+        crate::server::ListenerStatus::Failed(reason) => format!("启动失败，{reason}"),
+    };
+    md.push_str(&format!("- **副屏服务**: {}\n", listener));
     md.push_str(&format!("- **本地服务端口**: `{}`\n", state.port));
     md.push_str(&format!("- **活跃副屏连接数**: `{}`\n", connected_clients));
     md.push_str(&format!(

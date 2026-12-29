@@ -34,7 +34,9 @@ pub fn config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".xiaoju-desk").join("config.json"))
 }
 
+#[cfg(target_os = "windows")]
 const ENC_DPAPI_PREFIX: &str = "enc:dpapi:";
+#[cfg(target_os = "macos")]
 const ENC_KEYCHAIN_PREFIX: &str = "enc:keychain:";
 
 #[cfg(target_os = "windows")]
@@ -475,6 +477,10 @@ pub fn load_config() -> AppConfig {
             .unwrap_or_default()
     };
 
+    // A previous opt-out from the combined switch must survive migration.
+    if !cfg.telemetry.enabled && cfg.telemetry.statistics.is_none() {
+        cfg.telemetry.statistics = Some(false);
+    }
     let mut dirty = unprotect_config_secrets(&mut cfg);
     if cfg.workspace_root.trim().is_empty() {
         if let Some(h) = dirs::home_dir() {
@@ -496,6 +502,21 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
+// Only update the telemetry field on disk, keeping encrypted credentials intact.
+pub fn edit_telemetry(edit: impl FnOnce(&mut xiaoju_core::TelemetryConfig)) -> Result<(), String> {
+    let _guard = config_io_lock().lock().map_err(|e| e.to_string())?;
+    let path = config_path().ok_or("无法定位配置")?;
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let mut doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    let mut prefs: xiaoju_core::TelemetryConfig = serde_json::from_value(
+        doc.get("telemetry").cloned().unwrap_or_else(|| serde_json::json!({}))
+    ).map_err(|e| e.to_string())?;
+    if !prefs.enabled && prefs.statistics.is_none() { prefs.statistics = Some(false); }
+    edit(&mut prefs);
+    doc["telemetry"] = serde_json::to_value(prefs).map_err(|e| e.to_string())?;
+    write_config_bytes(&path, &serde_json::to_vec_pretty(&doc).map_err(|e|e.to_string())?)
+}
+
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     let _guard = config_io_lock().lock().ok();
     let path = config_path().ok_or("无法定位用户主目录")?;
@@ -504,8 +525,12 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     }
     let disk_cfg = protect_config_for_disk(cfg);
     let body = serde_json::to_string_pretty(&disk_cfg).map_err(|e| e.to_string())?;
+    write_config_bytes(&path, body.as_bytes())
+}
+
+fn write_config_bytes(path: &std::path::Path, body: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    fs::write(&tmp, body).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

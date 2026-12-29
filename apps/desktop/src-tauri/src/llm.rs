@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use xiaoju_core::LlmConfig;

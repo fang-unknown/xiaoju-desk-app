@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use xiaoju_core::{
 
 use crate::state::{now_secs, AppState};
 
+#[cfg(not(target_os = "windows"))]
 fn now_playing_json_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -32,6 +34,7 @@ fn now_playing_art_path() -> PathBuf {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn live_beat_json_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -1732,6 +1735,7 @@ pub fn send_media_command(_action: &str) -> bool {
 
 /// Parse macOS `osascript -e 'get volume settings'` output:
 /// `output volume:56, input volume:100, alert volume:100, output muted:false`
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_volume_settings(raw: &str) -> Option<(u8, bool)> {
     let mut vol: Option<u8> = None;
     let mut muted: bool = false;
@@ -1753,6 +1757,7 @@ pub fn parse_macos_volume_settings(raw: &str) -> Option<(u8, bool)> {
 }
 
 /// Parse macOS `osascript -e 'get volume settings'` output for input volume (0..=100).
+#[cfg(target_os = "macos")]
 pub fn parse_macos_input_volume(raw: &str) -> Option<u8> {
     for part in raw.split(',') {
         let Some((k, v)) = part.split_once(':') else {
@@ -1767,6 +1772,7 @@ pub fn parse_macos_input_volume(raw: &str) -> Option<u8> {
     None
 }
 
+#[cfg(target_os = "macos")]
 static LAST_NONZERO_INPUT_VOL: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(75);
 
@@ -3367,6 +3373,7 @@ pub fn classify_foreground_app(app: &str, bundle: &str) -> &'static str {
 }
 
 /// Parse `/usr/bin/lsappinfo info -only name,bundleid,pid <asn>` output.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_lsappinfo(raw: &str) -> Option<(String, String, i32)> {
     let mut name = String::new();
     let mut bundle = String::new();
@@ -3753,6 +3760,7 @@ fn read_windows_foreground_app() -> Option<ForegroundAppState> {
 
 /// Parse macOS `~/Library/DoNotDisturb/DB/Assertions.json` (and optional `ModeConfigurations.json`)
 /// into `Some((mode, label))` when any Focus / Do Not Disturb assertion is active.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_macos_dnd_assertions(
     assertions_json: &str,
     configs_json: Option<&str>,

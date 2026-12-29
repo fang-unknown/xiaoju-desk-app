@@ -1,8 +1,12 @@
+#[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
 use std::process::Stdio;
+#[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
 use tokio::process::Command;
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub const MDNS_SERVICE_TYPE: &str = "_xiaoju-desk._tcp";
 
+#[cfg(any(target_os = "macos", test))]
 pub fn build_mdns_register_args(instance_name: &str, port: u16) -> Vec<String> {
     vec![
         "-R".into(),
@@ -27,7 +31,7 @@ pub fn build_avahi_register_args(instance_name: &str, port: u16) -> Vec<String> 
 /// Build a minimal unsolicited mDNS response packet advertising `_xiaoju-desk._tcp.local`
 /// (PTR + SRV + TXT + A) so Android `NsdManager` and iOS `NWBrowser` can discover the Windows hub
 /// without needing Apple Bonjour installed.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 pub fn build_mdns_announce_packet(instance: &str, host_label: &str, ip: [u8; 4], port: u16) -> Vec<u8> {
     fn push_name(buf: &mut Vec<u8>, labels: &[&str]) {
         for lbl in labels {
@@ -82,6 +86,7 @@ pub fn build_mdns_announce_packet(instance: &str, host_label: &str, ip: [u8; 4],
 /// Advertises the desktop hub on LAN via native mDNS (`dns-sd` on macOS,
 /// `avahi-publish-service` on Linux, built-in UDP multicast mDNS announcer on Windows)
 /// so mobile shells can auto-pair without scanning a QR code.
+#[cfg(not(test))]
 pub fn spawn_mdns_advertiser(port: u16) {
     #[cfg(target_os = "macos")]
     {

@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "libs/onnxruntime.dll": "onnxruntime.dll",
+      "libs/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "libs/sherpa-onnx-c-api.dll": "sherpa-onnx-c-api.dll"
+    }
+  }
+}

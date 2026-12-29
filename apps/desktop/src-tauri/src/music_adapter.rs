@@ -128,188 +128,6 @@ fn has_macos_app(names: &[&str]) -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
-fn win_registry_has_any_keyword(keywords: &[&str]) -> bool {
-    use std::ffi::c_void;
-
-    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
-    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
-    const KEY_READ: u32 = 0x20019;
-    const REG_SZ: u32 = 1;
-    const REG_EXPAND_SZ: u32 = 2;
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(
-            h_key: *mut c_void,
-            lp_sub_key: *const u16,
-            ul_options: u32,
-            sam_desired: u32,
-            phk_result: *mut *mut c_void,
-        ) -> i32;
-        fn RegEnumKeyExW(
-            h_key: *mut c_void,
-            dw_index: u32,
-            lp_name: *mut u16,
-            lpcch_name: *mut u32,
-            lp_reserved: *mut u32,
-            lp_class: *mut u16,
-            lpcch_class: *mut u32,
-            lpft_last_write_time: *mut c_void,
-        ) -> i32;
-        fn RegQueryValueExW(
-            h_key: *mut c_void,
-            lp_value_name: *const u16,
-            lp_reserved: *mut u32,
-            lp_type: *mut u32,
-            lp_data: *mut u8,
-            lpcb_data: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(h_key: *mut c_void) -> i32;
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    unsafe fn read_reg_string(hkey: *mut c_void, val_name: &[u16]) -> Option<String> {
-        let mut rtype: u32 = 0;
-        let mut len: u32 = 0;
-        if RegQueryValueExW(
-            hkey,
-            val_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut rtype,
-            std::ptr::null_mut(),
-            &mut len,
-        ) != 0
-            || len < 2
-            || len > 2048
-            || (rtype != REG_SZ && rtype != REG_EXPAND_SZ)
-        {
-            return None;
-        }
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        if RegQueryValueExW(
-            hkey,
-            val_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut rtype,
-            buf.as_mut_ptr() as *mut u8,
-            &mut len,
-        ) != 0
-        {
-            return None;
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..end]))
-    }
-
-    let roots: [(*mut c_void, &str); 4] = [
-        (HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\App Paths"),
-    ];
-    let disp_w = to_wide("DisplayName");
-
-    for (hive, sub) in roots {
-        let sub_w = to_wide(sub);
-        let mut hparent: *mut c_void = std::ptr::null_mut();
-        let opened = unsafe { RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &mut hparent) };
-        if opened != 0 || hparent.is_null() {
-            continue;
-        }
-        let mut idx = 0u32;
-        let mut name_buf = [0u16; 256];
-        let mut found = false;
-        loop {
-            let mut nlen = name_buf.len() as u32;
-            let rc = unsafe {
-                RegEnumKeyExW(
-                    hparent,
-                    idx,
-                    name_buf.as_mut_ptr(),
-                    &mut nlen,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if rc != 0 {
-                break;
-            }
-            idx += 1;
-            let key_name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
-            let key_low = key_name.to_lowercase();
-            if keywords.iter().any(|k| key_low.contains(k)) {
-                found = true;
-                break;
-            }
-            let kw = to_wide(&key_name);
-            let mut hsub: *mut c_void = std::ptr::null_mut();
-            if unsafe { RegOpenKeyExW(hparent, kw.as_ptr(), 0, KEY_READ, &mut hsub) } == 0
-                && !hsub.is_null()
-            {
-                if let Some(dn) = unsafe { read_reg_string(hsub, &disp_w) } {
-                    let dn_low = dn.to_lowercase();
-                    if keywords.iter().any(|k| dn_low.contains(k)) {
-                        found = true;
-                    }
-                }
-                unsafe { RegCloseKey(hsub) };
-            }
-            if found {
-                break;
-            }
-        }
-        unsafe { RegCloseKey(hparent) };
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn win_has_any_path(rel_paths: &[&str]) -> bool {
-    let mut bases: Vec<PathBuf> = Vec::new();
-    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"] {
-        if let Ok(v) = std::env::var(env_key) {
-            bases.push(PathBuf::from(v));
-        }
-    }
-    bases.push(PathBuf::from(r"C:\"));
-    bases.push(PathBuf::from(r"D:\"));
-    for b in bases {
-        for r in rel_paths {
-            if b.join(r).exists() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn win_has_msix_prefix(prefix: &str) -> bool {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let pkgs = PathBuf::from(local).join("Packages");
-        if let Ok(rd) = fs::read_dir(pkgs) {
-            let p_low = prefix.to_lowercase();
-            for ent in rd.flatten() {
-                if let Some(name) = ent.file_name().to_str() {
-                    if name.to_lowercase().starts_with(&p_low) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Detect which desktop players with true one-shot autoplay support are actually installed.
 /// (Currently Apple Music via AppleScript & Metrolist via deep link on macOS; other players
 /// are still automatically mirrored to OLED via system MediaRemote / SMTC when playing.)
@@ -509,11 +327,11 @@ async fn play_qqmusic(query: &str, is_album: bool) -> Value {
     json!({ "ok": true, "player": "qqmusic", "query": query, "message": "已为你打开 QQ 音乐搜索页" })
 }
 
-async fn play_apple_music(query: &str, is_album: bool) -> Value {
+async fn play_apple_music(query: &str, _is_album: bool) -> Value {
     #[cfg(target_os = "macos")]
     {
         let safe_q = query.replace('"', "").replace('\\', "");
-        let cond = if is_album {
+        let cond = if _is_album {
             format!("album contains \"{q}\" or artist contains \"{q}\"", q = safe_q)
         } else {
             format!("name contains \"{q}\" or artist contains \"{q}\"", q = safe_q)
@@ -643,18 +461,17 @@ pub async fn favorite_current_track(state: &AppState) -> Value {
         return json!({ "ok": false, "error": "当前没有正在播放的歌曲" });
     }
 
-    let mut native_loved = false;
+    #[cfg(not(target_os = "macos"))]
+    let native_loved = false;
     #[cfg(target_os = "macos")]
-    {
+    let native_loved = {
         let script = "tell application \"Music\" to if player state is playing then set loved of current track to true";
-        if let Ok(out) = Command::new("/usr/bin/osascript")
+        Command::new("/usr/bin/osascript")
             .args(["-e", script])
             .output()
             .await
-        {
-            native_loved = out.status.success();
-        }
-    }
+            .is_ok_and(|out| out.status.success())
+    };
 
     let path = favorites_file_path();
     if let Some(parent) = path.parent() {

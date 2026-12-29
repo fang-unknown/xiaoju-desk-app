@@ -1,0 +1,104 @@
+name: Cross-platform checks
+on:
+  pull_request:
+  push:
+    branches: [main, "qa/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history for credentials
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --log-opts=--all .
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: python3 scripts/check_web.py
+      - run: python3 scripts/check_pairing.py
+      - run: python3 -B scripts/test_release_manifest.py
+      - run: bash -n scripts/install-macos.sh && bash -n scripts/finish-macos-update.sh && bash -n scripts/sign-release.sh
+
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, runtime: macos}
+          - {runner: windows-latest, runtime: windows}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: python scripts/bootstrap.py ${{ matrix.runtime }}
+      - name: Test locked workspace
+        shell: bash
+        run: |
+          export PATH="$PWD/apps/desktop/src-tauri/libs:$PATH"
+          cargo test --locked --workspace
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: python3 scripts/bootstrap.py android
+      - run: ./gradlew test lintDebug assembleDebug --no-daemon
+        working-directory: apps/mobile-android
+
+  ios:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: apps/mobile-ios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate project and preserve privacy declarations
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          git diff --exit-code -- Info.plist
+      - name: Build iOS Simulator app and verify offline resources
+        run: |
+          xcodebuild -project XiaoJuDeskMobile.xcodeproj -scheme XiaoJuDeskMobile \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/ios" CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/ios/Build/Products/Debug-iphonesimulator/XiaoJuDeskMobile.app"
+          for file in index.html bridge.js standalone.js; do
+            cmp "../oled-display/$file" "$app/oled-display/$file"
+          done
+          for key in NSLocalNetworkUsageDescription NSCameraUsageDescription NSMicrophoneUsageDescription; do
+            plutil -extract "$key" raw "$app/Info.plist" >/dev/null
+          done

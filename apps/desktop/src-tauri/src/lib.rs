@@ -75,10 +75,30 @@ fn open_or_focus_settings(app: &AppHandle) {
     let _ = builder.build();
 }
 
+#[derive(serde::Serialize)]
+struct DesktopSnapshot {
+    #[serde(flatten)]
+    summary: DesktopSummary,
+    listener: server::ListenerStatus,
+}
+
 #[tauri::command]
-fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
-    let lan_url = state.lan_url();
-    let mcp_endpoint = format!("{}/mcp", state.local_url());
+fn retry_listener(state: State<AppState>) {
+    let mut status = state.listener_status.write().unwrap();
+    if matches!(*status, server::ListenerStatus::Failed(_)) {
+        *status = server::ListenerStatus::Starting;
+        tauri::async_runtime::spawn(server::run_server(state.inner().clone()));
+    }
+}
+
+#[tauri::command]
+fn get_desktop_summary(state: State<AppState>, pairing_for_clients: Option<usize>) -> DesktopSnapshot {
+    let listener = state.listener_status.read().unwrap().clone();
+    let running = matches!(listener, server::ListenerStatus::Running);
+    let connected_clients = state.active_display_client_count();
+    // Only a deliberate reveal for this connection state may request pairing material.
+    let (lan_url, qr_svg) = pairing_material(&state, running, connected_clients, pairing_for_clients);
+    let mcp_endpoint = if running { format!("{}/mcp", state.local_url()) } else { String::new() };
     let busy = state.active_busy_state();
     let pending_approval = state.current_approval();
     let (ai_quotas, music, last_task, mut voice_state) = state
@@ -102,8 +122,8 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         });
     voice_state.models_ready = voice::model_manager::are_core_models_ready();
     voice_state.mic_level = state.get_mic_level();
-    DesktopSummary {
-        qr_svg: make_qr_svg(&lan_url),
+    let summary = DesktopSummary {
+        qr_svg,
         lan_url,
         mcp_endpoint,
         active_apps: busy.apps,
@@ -113,21 +133,68 @@ fn get_desktop_summary(state: State<AppState>) -> DesktopSummary {
         last_task,
         voice_state,
         port: state.port,
-        connected_clients: state.active_display_client_count(),
+        connected_clients,
+    };
+    DesktopSnapshot { summary, listener }
+}
+
+fn pairing_material(
+    state: &AppState,
+    running: bool,
+    connected: usize,
+    requested: Option<usize>,
+) -> (String, String) {
+    if !running || requested != Some(connected) {
+        return Default::default();
     }
+    let url = state.lan_url();
+    let qr = make_qr_svg(&url);
+    (url, qr)
+}
+
+#[cfg(test)]
+#[test]
+fn pairing_material_requires_explicit_reveal_for_current_connection() {
+    let state = AppState::new(8089, "127.0.0.1".into());
+    state.set_lan_auth(true, "123456".into());
+    for (running, connected, requested) in [
+        (true, 0, None),
+        (true, 1, None),
+        (false, 0, Some(0)),
+        (true, 0, Some(1)),
+        (true, 1, Some(0)),
+        (true, 1, Some(2)),
+    ] {
+        assert_eq!(pairing_material(&state, running, connected, requested), Default::default());
+    }
+    let (url, svg) = pairing_material(&state, true, 0, Some(0));
+    assert!(url.ends_with("?token=123456"));
+    assert!(svg.contains("<svg"));
 }
 
 #[tauri::command]
 fn get_app_config() -> AppConfig {
-    config::load_config()
+    let mut cfg = config::load_config();
+    cfg.lan_pair_token.clear();
+    cfg
 }
 
 #[tauri::command]
-fn save_telemetry_enabled(enabled: bool) -> Result<AppConfig, String> {
-    let mut cfg = config::load_config();
-    cfg.telemetry.enabled = enabled;
-    config::save_config(&cfg)?;
-    Ok(cfg)
+fn statistics_available() -> (bool, bool) {
+    let prefs = config::load_config().telemetry;
+    let available = telemetry::resolve_endpoint(&prefs.endpoint)
+        .is_some_and(|s| s.starts_with("https://")) && !telemetry::is_do_not_track();
+    (available, available && telemetry::official_statistics() && prefs.statistics.is_none() && prefs.endpoint.is_empty())
+}
+
+#[tauri::command]
+fn save_telemetry_enabled(enabled: Option<bool>, statistics: Option<bool>) -> Result<(), String> {
+    config::edit_telemetry(|prefs| {
+        if let Some(value) = enabled { prefs.enabled = value; }
+        if let Some(value) = statistics { prefs.statistics = Some(value); }
+    })?;
+    if statistics == Some(true) { telemetry::request_heartbeat(); }
+    Ok(())
 }
 
 #[tauri::command]
@@ -705,7 +772,7 @@ fn save_lan_auth_enabled(state: State<AppState>, enabled: bool) -> Result<AppCon
         cfg.lan_pair_token = config::generate_lan_token();
     }
     config::save_config(&cfg)?;
-    state.set_lan_auth(cfg.lan_auth_enabled, cfg.lan_pair_token.clone());
+    state.set_lan_auth(cfg.lan_auth_enabled, std::mem::take(&mut cfg.lan_pair_token));
     Ok(cfg)
 }
 
@@ -714,7 +781,7 @@ fn rotate_lan_pair_token(state: State<AppState>) -> Result<AppConfig, String> {
     let mut cfg = config::load_config();
     cfg.lan_pair_token = config::generate_lan_token();
     config::save_config(&cfg)?;
-    state.set_lan_auth(cfg.lan_auth_enabled, cfg.lan_pair_token.clone());
+    state.set_lan_auth(cfg.lan_auth_enabled, std::mem::take(&mut cfg.lan_pair_token));
     Ok(cfg)
 }
 
@@ -781,7 +848,6 @@ pub fn run() {
                 media::spawn_media_watchers(media_state);
                 sysmon::spawn_sysmon_watcher(sysmon_state);
                 sensors::spawn_ambient_sensors(sensor_state);
-                discovery::spawn_mdns_advertiser(port);
                 telemetry::spawn_startup_check();
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 voice::daemon::restart_voice_daemon(voice_state);
@@ -850,11 +916,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_summary,
+            retry_listener,
             get_app_config,
             get_autostart_enabled,
             set_autostart_enabled,
             get_installed_music_players,
             save_preferred_music_player,
+            statistics_available,
             save_telemetry_enabled,
             check_for_updates,
             get_update_status,
@@ -904,10 +972,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building XiaoJu Desk");
 
-    app.run(|app_handle, event| match event {
+    app.run(|_app_handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => {
-            open_or_focus_settings(app_handle);
+            open_or_focus_settings(_app_handle);
         }
         tauri::RunEvent::ExitRequested { api, code, .. } => {
             // Closing the settings window destroys WebView to save RAM, but keeps the tray app alive.
