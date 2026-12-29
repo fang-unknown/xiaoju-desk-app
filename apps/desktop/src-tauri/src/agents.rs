@@ -156,6 +156,45 @@ fn basename_of(path_str: &str) -> &str {
         .unwrap_or(path_str)
 }
 
+fn is_agent_jsonl_turn_end(app: &str, line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match app {
+        "antigravity" => {
+            if v.get("type").and_then(|x| x.as_str()) != Some("PLANNER_RESPONSE") {
+                return false;
+            }
+            let has_tools = v
+                .get("tool_calls")
+                .and_then(|x| x.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let has_content = v
+                .get("content")
+                .and_then(|x| x.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            !has_tools && has_content
+        }
+        "claude" => {
+            if v.get("type").and_then(|x| x.as_str()) != Some("assistant") {
+                return false;
+            }
+            let stop_reason = v
+                .pointer("/message/stop_reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            matches!(stop_reason, "end_turn" | "stop_sequence")
+        }
+        "codex" => {
+            v.get("type").and_then(|x| x.as_str()) == Some("event_msg")
+                && v.pointer("/payload/type").and_then(|x| x.as_str()) == Some("task_complete")
+        }
+        _ => false,
+    }
+}
+
 fn parse_agent_jsonl_line(app: &str, line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -434,15 +473,25 @@ pub fn spawn_busy_watcher(state: AppState) {
                     if mtime_advanced {
                         last_seen_mtime.insert((*app).to_string(), mt);
                     }
-                    if mtime_advanced && (now - mt) <= 8.0 {
-                        state.set_app_busy(app, true, 10.0);
-                    }
+                    let mut turn_ended = false;
                     if *app != "gemini" && mtime_advanced {
                         let lines = tail_new_lines(&path, &mut offsets);
                         for ln in lines {
+                            if is_agent_jsonl_turn_end(app, &ln) {
+                                turn_ended = true;
+                            } else if !ln.trim().is_empty() {
+                                turn_ended = false;
+                            }
                             for (kind, msg) in parse_agent_jsonl_line(app, &ln) {
                                 state.push_agent_log(app, &kind, &msg);
                             }
+                        }
+                    }
+                    if mtime_advanced && (now - mt) <= 8.0 {
+                        if turn_ended {
+                            state.set_app_busy(app, false, 18.0);
+                        } else {
+                            state.set_app_busy(app, true, 18.0);
                         }
                     }
                 }
@@ -465,7 +514,7 @@ pub fn spawn_busy_watcher(state: AppState) {
                         let ext_refs: Vec<&str> = wt.exts.iter().map(|s| s.as_str()).collect();
                         if let Some((mt, _)) = newest_mtime_in(&wt.path, &ext_refs, wt.depth) {
                             if (now - mt) <= 8.0 {
-                                state.set_app_busy(&ag.key, true, 10.0);
+                                state.set_app_busy(&ag.key, true, 18.0);
                                 break;
                             }
                         }
@@ -1237,5 +1286,33 @@ mod tests {
         let m4 = parse_codex_rate_limits(&only_5h).unwrap();
         assert_eq!(m4.get("rem_5h").and_then(|v| v.as_f64()), Some(80.0));
         assert!(m4.get("rem_7d").is_none());
+    }
+
+    #[test]
+    fn test_is_agent_jsonl_turn_end() {
+        assert!(is_agent_jsonl_turn_end(
+            "antigravity",
+            r#"{"type":"PLANNER_RESPONSE","content":"搞定了！"}"#
+        ));
+        assert!(!is_agent_jsonl_turn_end(
+            "antigravity",
+            r#"{"type":"PLANNER_RESPONSE","content":"先看下文件","tool_calls":[{"name":"read_file"}]}"#
+        ));
+        assert!(is_agent_jsonl_turn_end(
+            "claude",
+            r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#
+        ));
+        assert!(!is_agent_jsonl_turn_end(
+            "claude",
+            r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[]}}"#
+        ));
+        assert!(is_agent_jsonl_turn_end(
+            "codex",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"ok"}}"#
+        ));
+        assert!(!is_agent_jsonl_turn_end(
+            "codex",
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"shell"}}"#
+        ));
     }
 }
