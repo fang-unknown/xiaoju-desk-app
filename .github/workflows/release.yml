@@ -177,6 +177,10 @@ jobs:
             grep -Fx 'Signer #1 certificate SHA-256 digest: fd3adde5eb5276bb728b2346437986b1c49959580b2b39a9ebeafce773073194' "$RUNNER_TEMP/cert.txt"
             "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
             grep -F "package: name='com.xiaoju.desk' versionCode='$code' versionName='${TAG#v}'" "$RUNNER_TEMP/badging.txt"
+            # SCREEN_ORIENTATION_SENSOR_LANDSCAPE = 6, including rotation lock.
+            "$tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/manifest.txt"
+            awk '/E: activity / { main=0 } /android:name.*="com[.]xiaoju[.]desk[.]MainActivity"/ { main=1 }
+                 main && /android:screenOrientation.*[)]0x6$/ { ok=1 } END { exit !ok }' "$RUNNER_TEMP/manifest.txt"
             python3 ../../scripts/release_manifest.py "$apk" --apk "$variant"
             suffix=""
             if [[ "$variant" == universal ]]; then suffix="-x86_64"; fi

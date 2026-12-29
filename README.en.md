@@ -13,7 +13,7 @@
 **Want a second screen for your computer?**
 
 1. Open the Mac disk image and drag XiaoJu Desk into Applications. On Windows, run the installer or extract the entire portable ZIP before launching the app.
-2. Connect both devices to the same trusted local network. On the computer, find Connect display (连接副屏) in Overview (总览). The upcoming v0.1.3 hides pairing details by default. Wait for 运行中, then click 连接副屏 or the onboarding button 查看二维码. In the Android app, tap the screen, then the gear in the upper right → 总览 → 扫码配对. On iPhone, iPad or another phone, scan the QR code with the system camera and open the link in a browser.
+2. Connect both devices to the same trusted local network. On the computer, find Connect display (连接副屏) in Overview (总览). Version 0.1.3 hides pairing details by default. Wait for 运行中, then click 连接副屏 or the onboarding button 查看二维码. In the Android app, tap the screen, then the gear in the upper right → 总览 → 扫码配对. On iPhone, iPad or another phone, scan the QR code with the system camera and open the link in a browser.
 3. Tap the eyes on the phone. To try agent monitoring, open Agent 与 MCP on the computer, find your installed tool under 本机编程工具接入, click 接入 and start a new task. You can also try playing a song on the computer.
 
 If the panel stays open after pairing, collapse it. In v0.1.2 it may open automatically on startup or disconnection. Hide the QR code, pairing code and full connection URL before sharing screenshots or recordings.
@@ -45,7 +45,7 @@ Open **Assets** on the [release page](https://github.com/fang-unknown/xiaoju-des
 
 ## Troubleshooting
 
-[See the v0.1.3 candidate release notes and upgrade instructions in Chinese](docs/RELEASE_NOTES.md).
+[See the v0.1.4 release notes and upgrade instructions in Chinese](docs/RELEASE_NOTES.md).
 
 **The Mac app won't open.** Current release builds use ad hoc signing and have no Apple notarization. Drag XiaoJu Desk to Applications and try opening it once. If macOS only says it cannot verify the developer or check the app for malware, verify the source and SHA-256 digest first. If you trust the download, go to **System Settings → Privacy & Security**, find XiaoJu Desk, select **Open Anyway** and confirm. [Apple's instructions](https://support.apple.com/en-us/102445)
 

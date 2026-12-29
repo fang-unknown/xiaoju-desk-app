@@ -11,8 +11,8 @@ android {
         applicationId = "com.xiaoju.desk"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
 
         buildConfigField("boolean", "OFFICIAL_BUILD", (System.getenv("XIAOJU_OFFICIAL_BUILD") == "1").toString())
         val updateEndpoint = (project.findProperty("XIAOJU_UPDATE_ENDPOINT") as String?)
