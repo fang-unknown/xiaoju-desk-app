@@ -103,6 +103,11 @@ jobs:
             cp "$out/xiaoju-desk-hook.exe" apps/desktop/src-tauri/libs/{onnxruntime,onnxruntime_providers_shared,sherpa-onnx-c-api}.dll portable/
             python -c 'import shutil,os; shutil.make_archive("packages/XiaoJu-Desk-"+os.environ["TAG"]+"-windows-x64-portable","zip","portable")'
           fi
+      - name: Launch NSIS and portable builds on Windows
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        env:
+          XIAOJU_TEST_RUNNER: ${{ runner.environment }}
+        run: python scripts/test_windows_packages.py
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.target }}

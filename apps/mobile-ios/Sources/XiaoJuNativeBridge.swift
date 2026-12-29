@@ -96,7 +96,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             telemetryEnabled: \(TelemetryClient.shared.isEnabled),
             statisticsAvailable: \(TelemetryClient.shared.statisticsAvailable),
             statisticsEnabled: \(TelemetryClient.shared.statisticsEnabled),
-            safeArea: { left: 0, right: 0, top: 0, bottom: 0 },
+            safeArea: { safeLeft: 0, safeRight: 0, safeTop: 0, safeBottom: 0, cutouts: [] },
             model: "\(UIDevice.current.model)",
             os: "iOS \(UIDevice.current.systemVersion)"
           };
@@ -124,7 +124,7 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
             reconnectDesktop() { post("reconnectDesktop", true); return true; },
             scanDesktops() { post("scanDesktops", true); return true; },
             probeCampEndpoints(endpointsJson) { post("probeCampEndpoints", String(endpointsJson || "[]")); return true; },
-            getDisplayCutout() { return JSON.stringify(window.__xiaojuNativeState.safeArea || { left: 0, right: 0, top: 0, bottom: 0 }); },
+            getDisplayCutout() { return JSON.stringify(window.__xiaojuNativeState.safeArea || { safeLeft: 0, safeRight: 0, safeTop: 0, safeBottom: 0, cutouts: [] }); },
             getLanToken() { return window.__xiaojuNativeState.lanToken || ""; },
             setLanToken(tok) {
               const clean = String(tok || "").trim();
@@ -362,12 +362,10 @@ final class XiaoJuNativeBridge: NSObject, WKScriptMessageHandler {
         return (pct, freeGb)
     }
 
-    private func currentSafeAreaDict() -> [String: Int] {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-              let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first else {
-            return ["left": 0, "right": 0, "top": 0, "bottom": 0]
-        }
-        let insets = win.safeAreaInsets
+    private func currentSafeAreaDict() -> [String: Any] {
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let win = scene?.windows.first(where: { $0.isKeyWindow }) ?? scene?.windows.first
+        let insets = win?.safeAreaInsets ?? .zero
         return [
             "safeLeft": Int(insets.left.rounded()),
             "safeRight": Int(insets.right.rounded()),

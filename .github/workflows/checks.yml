@@ -102,3 +102,23 @@ jobs:
           for key in NSLocalNetworkUsageDescription NSCameraUsageDescription NSMicrophoneUsageDescription; do
             plutil -extract "$key" raw "$app/Info.plist" >/dev/null
           done
+      - name: Install and launch the iOS app on an available simulator
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime in reversed(sorted(devices))
+                     if ".iOS-" in runtime for d in devices[runtime] if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "$RUNNER_TEMP/ios/Build/Products/Debug-iphonesimulator/XiaoJuDeskMobile.app"
+          xcrun simctl launch "$device" com.xiaoju.desk
+          sleep 8
+          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/ios-screen.png"
+          xcrun simctl terminate "$device" com.xiaoju.desk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-screen
+          path: ${{ runner.temp }}/ios-screen.png
+          if-no-files-found: error

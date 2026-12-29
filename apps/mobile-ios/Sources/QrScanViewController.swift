@@ -71,12 +71,13 @@ final class QrScanViewController: UIViewController, AVCaptureMetadataOutputObjec
         hint.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(hint)
 
-        let cancel = UIButton(type: .system)
-        cancel.setTitle("取消", for: .normal)
-        cancel.setTitleColor(.white, for: .normal)
-        cancel.backgroundColor = UIColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.85)
-        cancel.layer.cornerRadius = 22
-        cancel.contentEdgeInsets = UIEdgeInsets(top: 10, left: 28, bottom: 10, right: 28)
+        var config = UIButton.Configuration.filled()
+        config.title = "取消"
+        config.baseForegroundColor = .white
+        config.baseBackgroundColor = UIColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.85)
+        config.cornerStyle = .capsule
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 28, bottom: 10, trailing: 28)
+        let cancel = UIButton(configuration: config)
         cancel.translatesAutoresizingMaskIntoConstraints = false
         cancel.addTarget(self, action: #selector(onCancel), for: .touchUpInside)
         view.addSubview(cancel)
