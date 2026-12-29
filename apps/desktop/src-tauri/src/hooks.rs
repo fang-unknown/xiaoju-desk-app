@@ -166,7 +166,7 @@ pub fn get_all_hook_statuses() -> Vec<HookStatus> {
     let codex_cfg = codex_dir.join("config.toml");
     let codex_content = fs::read_to_string(&codex_cfg).unwrap_or_default();
     let notify = codex_notify(&codex_content);
-    let codex_installed = notify.is_some_and(is_codex_hook);
+    let codex_installed = notify.is_some_and(|(_, line)| is_codex_hook(line));
     let codex_has_custom_notify = notify.is_some() && !codex_installed;
     let codex_status = HookStatus {
         tool: "codex".into(),
@@ -281,15 +281,21 @@ fn codex_notify_line(exe: &str) -> String {
     format!("notify = {command}\n")
 }
 
-fn codex_notify(raw: &str) -> Option<&str> {
-    raw.strip_prefix('\u{feff}').unwrap_or(raw)
-        .split_inclusive('\n')
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .find(|line| {
-            line.split_once('=').is_some_and(|(key, _)| {
-                matches!(key.trim(), "notify" | "\"notify\"" | "'notify'")
-            })
-        })
+fn codex_notify(raw: &str) -> Option<(usize, &str)> {
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut offset = raw.len() - body.len();
+    for line in body.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            break;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            if matches!(key.trim(), "notify" | "\"notify\"" | "'notify'") {
+                return Some((offset, line));
+            }
+        }
+        offset += line.len();
+    }
+    None
 }
 
 fn is_codex_hook(line: &str) -> bool {
@@ -315,7 +321,7 @@ fn install_codex_hook(dir: &Path, exe: &str) -> Result<String, String> {
         return Ok("已创建 Codex 配置并接入完成通知".into());
     }
     let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
-    if let Some(line) = codex_notify(&raw) {
+    if let Some((_, line)) = codex_notify(&raw) {
         return Ok(if is_codex_hook(line) {
             "Codex 已接入"
         } else {
@@ -343,20 +349,12 @@ fn uninstall_codex_hook(dir: &Path) -> Result<String, String> {
         return Ok("无需还原".into());
     }
     let raw = fs::read_to_string(&cfg).map_err(|e| e.to_string())?;
-    let Some(line) = codex_notify(&raw).filter(|line| is_codex_hook(line)) else {
+    let Some((offset, line)) = codex_notify(&raw).filter(|(_, line)| is_codex_hook(line)) else {
         return Ok("无需还原".into());
     };
     if raw.strip_prefix(CODEX_CREATED) == Some(line) {
         fs::remove_file(&cfg).map_err(|e| e.to_string())?;
     } else {
-        let start = raw.len() - raw.strip_prefix('\u{feff}').unwrap_or(&raw).len();
-        let mut offset = start;
-        for part in raw[start..].split_inclusive('\n') {
-            if part == line {
-                break;
-            }
-            offset += part.len();
-        }
         let end = offset + line.len();
         let mut updated = raw;
         updated.replace_range(offset..end, "");
